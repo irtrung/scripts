@@ -833,6 +833,149 @@ class TestPlaywrightLunaDomIntegration(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_product_blur_and_ajax_reset_before_review_preserves_qty_and_rx(self) -> None:
+        from playwright.sync_api import sync_playwright
+
+        from cl_trials_orderer.models import ExpandedOrderLine, TrialOrderLineInput, TrialOrderRequest
+        from cl_trials_orderer.runner import StoppedAtReviewNotice
+
+        create_html = """<!doctype html>
+        <html>
+        <body>
+          <header>
+            Trials Lens - New Order
+            <select id="locationSelect"><option value="2135">Target - 9669</option></select>
+          </header>
+          <div id="validation-banner" style="display:none">Quantity: Please select a number between 1 and 99 for QTY.</div>
+          <input name="Products[0].ProductName" type="text" oninput="showAc()" onblur="onProdBlur()" />
+          <select name="Products[0].Quantity">
+            <option value="0">0</option>
+            <option value="1">1</option>
+          </select>
+          <select name="Products[0].Power" onchange="cascadeResetQty()">
+            <option value="-0.50">-0.50</option>
+            <option value="-4.00">-4.00</option>
+          </select>
+          <select name="Products[0].BaseCurve" onchange="cascadeResetQty()">
+            <option value="">--</option>
+            <option value="8.5">8.5</option>
+          </select>
+          <select name="Products[0].Diameter" onchange="cascadeResetQty()">
+            <option value="14.3">14.3</option>
+          </select>
+          <input name="Products[0].PatientName" type="text" />
+          <ul id="ac-list" class="ui-autocomplete" style="display:none">
+            <li><a href="#" onclick="pickProd(event)">Acuvue Oasys 1-Day Trial 5pk (Dx)</a></li>
+          </ul>
+          <select id="shippingMethod"><option value="25" selected>Economy</option></select>
+          <textarea id="Note"></textarea>
+          <button id="reviewOrderBtn" type="button" onclick="goReview()">Review Order &gt;</button>
+          <script>
+            window.jQuery = { active: 0 };
+            function showAc() {
+              document.getElementById('ac-list').style.display = 'block';
+            }
+            function pickProd(e) {
+              e.preventDefault();
+              document.querySelector("input[name='Products[0].ProductName']").value = 'Acuvue Oasys 1-Day Trial 5pk (Dx)';
+              document.getElementById('ac-list').style.display = 'none';
+            }
+            function onProdBlur() {
+              // Simulate Luna jQuery UI autocomplete change/blur resetting row to defaults
+              document.querySelector("select[name='Products[0].Quantity']").value = '0';
+              document.querySelector("select[name='Products[0].Power']").value = '-0.50';
+              document.querySelector("select[name='Products[0].BaseCurve']").value = '';
+            }
+            function cascadeResetQty() {
+              window.jQuery.active = 1;
+              setTimeout(() => {
+                document.querySelector("select[name='Products[0].Quantity']").value = '0';
+                window.jQuery.active = 0;
+              }, 20);
+            }
+            function goReview() {
+              const qty = document.querySelector("select[name='Products[0].Quantity']").value;
+              const sph = document.querySelector("select[name='Products[0].Power']").value;
+              const bc = document.querySelector("select[name='Products[0].BaseCurve']").value;
+              const dia = document.querySelector("select[name='Products[0].Diameter']").value;
+              if (qty !== '1' || sph !== '-4.00' || bc !== '8.5' || dia !== '14.3') {
+                document.getElementById('validation-banner').style.display = 'block';
+                return;
+              }
+              localStorage.setItem('mockOrderPayload', JSON.stringify({
+                lines: [{
+                  product: document.querySelector("input[name='Products[0].ProductName']").value,
+                  qty, sph, bc, dia,
+                  comments: document.querySelector("input[name='Products[0].PatientName']").value,
+                }]
+              }));
+              window.location.href = 'https://mock.local/PartnerOrderPortal/1/StoreOrder/Review';
+            }
+          </script>
+        </body>
+        </html>
+        """
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route(
+                "https://mock.local/**",
+                lambda r: r.fulfill(
+                    status=200,
+                    content_type="text/html",
+                    body=MOCK_LUNA_REVIEW_HTML if "/StoreOrder/Review" in r.request.url else create_html,
+                ),
+            )
+            try:
+                page.goto("https://mock.local/PartnerOrderPortal/1/StoreOrder/Create")
+                backend = PlaywrightLunaBackend(
+                    page,
+                    selectors=_mock_selectors(),
+                    pause_callback=lambda _: "",
+                    stop_at_review=True,
+                    allowed_pack_sizes={1, 5},
+                )
+                line = ExpandedOrderLine(
+                    product_rx="Acuvue Oasys 1-Day",
+                    product_luna="Acuvue Oasys 1-Day Trial 5pk (Dx)",
+                    eye="OD",
+                    sph=-4.0,
+                    cyl=None,
+                    axis=None,
+                    add=None,
+                    bc=8.5,
+                    dia=14.3,
+                    quantity_lenses=1,
+                    comments="",
+                )
+                res = backend.enter_order_line(line)
+                self.assertEqual(res.status, "ordered")
+                req = TrialOrderRequest(
+                    order_type="stock",
+                    instruction_source="stock_test",
+                    lines=[
+                        TrialOrderLineInput(
+                            product_rx="Acuvue Oasys 1-Day",
+                            eye="OD",
+                            sph=-4.0,
+                            bc=8.5,
+                            dia=14.3,
+                            quantity_lenses=1,
+                        )
+                    ],
+                )
+                with self.assertRaises(StoppedAtReviewNotice):
+                    backend.submit_order(req)
+                self.assertIn("/StoreOrder/Review", page.url)
+                self.assertTrue(page.locator("#saveOrderBtn").is_visible())
+                review_text = page.locator("body").inner_text()
+                self.assertIn("Acuvue Oasys 1-Day Trial 5pk (Dx)", review_text)
+                self.assertIn("-4.00", review_text)
+                self.assertIn("For Office Stock", review_text)
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

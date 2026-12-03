@@ -180,6 +180,7 @@ class PlaywrightLunaBackend:
         self.allowed_pack_sizes = set(allowed_pack_sizes) if allowed_pack_sizes is not None else {1}
         self.interactive_pack_confirm = interactive_pack_confirm
         self._row_index = 0
+        self._entered_lines: list[tuple[int, ExpandedOrderLine]] = []
         self._review_line_notices: list[dict[str, str | None]] = []
 
     def consume_review_line_notices(self) -> list[dict[str, str | None]]:
@@ -447,6 +448,7 @@ class PlaywrightLunaBackend:
         self.page.wait_for_load_state("domcontentloaded", timeout=self.timeout_ms)
         self._check_portal_health_and_store()
         self._row_index = 0
+        self._entered_lines = []
         self._review_line_notices = []
 
     def check_order_history(
@@ -514,6 +516,18 @@ class PlaywrightLunaBackend:
         self.begin_new_trials_order()
         return records
 
+    @staticmethod
+    def _parse_opt_float(raw: str) -> float | None:
+        s = str(raw).strip()
+        if not s or s == "-":
+            return None
+        if s.lower() == "plano":
+            return 0.0
+        try:
+            return float(s.replace("+", ""))
+        except ValueError:
+            return None
+
     def _select_exact_option(
         self,
         select_locator: Any,
@@ -531,17 +545,8 @@ class PlaywrightLunaBackend:
         if float_target is not None:
             for opt in options:
                 for raw in (opt["value"], opt["text"]):
-                    s = str(raw).strip()
-                    if not s or s == "-":
-                        continue
-                    if s.lower() == "plano":
-                        val = 0.0
-                    else:
-                        try:
-                            val = float(s.replace("+", ""))
-                        except ValueError:
-                            continue
-                    if abs(val - float_target) < 1e-6:
+                    val = self._parse_opt_float(str(raw))
+                    if val is not None and abs(val - float_target) < 1e-6:
                         select_locator.select_option(opt["value"])
                         return True
             return False
@@ -552,6 +557,164 @@ class PlaywrightLunaBackend:
                 select_locator.select_option(opt["value"])
                 return True
         return False
+
+    def _wait_for_ajax_idle(self, settle_ms: int = 150) -> None:
+        """Wait for fixed settle interval and any active jQuery AJAX requests to finish."""
+        if settle_ms > 0:
+            self.page.wait_for_timeout(settle_ms)
+        try:
+            self.page.wait_for_function(
+                "() => typeof window.jQuery === 'undefined' || window.jQuery.active === 0",
+                timeout=min(self.timeout_ms, 5000),
+            )
+        except Exception:
+            pass
+
+    def _read_row_state(self, row_idx: int) -> dict[str, str]:
+        """Safely read current DOM input/select values for row `row_idx`."""
+        selectors_map = {
+            "ProductName": self.selectors.row_product_input_template.format(i=row_idx),
+            "Quantity": self.selectors.row_qty_select_template.format(i=row_idx),
+            "Power": self.selectors.row_sph_select_template.format(i=row_idx),
+            "BaseCurve": self.selectors.row_bc_select_template.format(i=row_idx),
+            "Diameter": self.selectors.row_dia_select_template.format(i=row_idx),
+            "Cylinder": self.selectors.row_cyl_select_template.format(i=row_idx),
+            "Axis": self.selectors.row_axis_select_template.format(i=row_idx),
+            "Add": self.selectors.row_add_select_template.format(i=row_idx),
+            "PatientName": self.selectors.row_comments_input_template.format(i=row_idx),
+        }
+        return self.page.evaluate(
+            """mapping => {
+                const out = {};
+                for (const [key, sel] of Object.entries(mapping)) {
+                    try {
+                        const el = sel ? document.querySelector(sel) : null;
+                        out[key] = el && el.value !== undefined && el.value !== null ? String(el.value) : "";
+                    } catch (_) {
+                        out[key] = "";
+                    }
+                }
+                return out;
+            }""",
+            selectors_map,
+        )
+
+    def _row_matches_line(self, row_idx: int, line: ExpandedOrderLine) -> bool:
+        """Return True iff row `row_idx` DOM values still match all parameters of `line`."""
+        state = self._read_row_state(row_idx)
+        if state.get("Quantity", "").strip() != str(line.quantity_lenses):
+            return False
+
+        sph_val = self._parse_opt_float(state.get("Power", ""))
+        bc_val = self._parse_opt_float(state.get("BaseCurve", ""))
+        dia_val = self._parse_opt_float(state.get("Diameter", ""))
+        if sph_val is None or abs(sph_val - line.sph) >= 1e-6:
+            return False
+        if bc_val is None or abs(bc_val - line.bc) >= 1e-6:
+            return False
+        if dia_val is None or abs(dia_val - line.dia) >= 1e-6:
+            return False
+
+        cyl_sel = self.selectors.row_cyl_select_template.format(i=row_idx)
+        if line.cyl is not None and self._is_visible(cyl_sel):
+            cyl_val = self._parse_opt_float(state.get("Cylinder", ""))
+            if cyl_val is None or abs(cyl_val - line.cyl) >= 1e-6:
+                return False
+
+        axis_sel = self.selectors.row_axis_select_template.format(i=row_idx)
+        if line.axis is not None and self._is_visible(axis_sel):
+            axis_raw = state.get("Axis", "").strip()
+            axis_val = self._parse_opt_float(axis_raw)
+            axis_str = format_axis_portal(line.axis, zero_padded=self.selectors.axis_zero_padded)
+            if (axis_val is None or abs(axis_val - float(line.axis)) >= 1e-6) and axis_raw != axis_str:
+                return False
+
+        add_sel = self.selectors.row_add_select_template.format(i=row_idx)
+        if line.add and self._is_visible(add_sel):
+            if state.get("Add", "").strip().lower() != line.add.strip().lower():
+                return False
+
+        return True
+
+    def _apply_row_dropdowns(
+        self,
+        row_idx: int,
+        line: ExpandedOrderLine,
+        product_input: Any,
+    ) -> LunaOrderLineResult | None:
+        """Select SPH, BC, DIA, CYL, Axis, Add, and Quantity LAST; returns failure result or None."""
+        qty_sel = self.selectors.row_qty_select_template.format(i=row_idx)
+        sph_sel = self.selectors.row_sph_select_template.format(i=row_idx)
+        bc_sel = self.selectors.row_bc_select_template.format(i=row_idx)
+        dia_sel = self.selectors.row_dia_select_template.format(i=row_idx)
+        cyl_sel = self.selectors.row_cyl_select_template.format(i=row_idx)
+        axis_sel = self.selectors.row_axis_select_template.format(i=row_idx)
+        add_sel = self.selectors.row_add_select_template.format(i=row_idx)
+
+        if not self._select_exact_option(self.page.locator(sph_sel).first, float_target=line.sph):
+            product_input.fill("")
+            return self._not_in_catalog_result(
+                line,
+                f"SPH {format_diopter(line.sph)} not in catalog for {line.product_rx}, no substitute ordered",
+            )
+        self._wait_for_ajax_idle(150)
+
+        if not self._select_exact_option(self.page.locator(bc_sel).first, float_target=line.bc):
+            product_input.fill("")
+            return self._not_in_catalog_result(
+                line,
+                f"BC {format_bc(line.bc)} not in catalog for {line.product_rx}, no substitute ordered",
+            )
+        self._wait_for_ajax_idle(150)
+
+        if not self._select_exact_option(self.page.locator(dia_sel).first, float_target=line.dia):
+            product_input.fill("")
+            return self._not_in_catalog_result(
+                line,
+                f"DIA {format_dia(line.dia)} not in catalog for {line.product_rx}, no substitute ordered",
+            )
+        self._wait_for_ajax_idle(150)
+
+        if line.cyl is not None and self._is_visible(cyl_sel):
+            if not self._select_exact_option(self.page.locator(cyl_sel).first, float_target=line.cyl):
+                product_input.fill("")
+                return self._not_in_catalog_result(
+                    line,
+                    f"CYL {format_diopter(line.cyl)} not in catalog for {line.product_rx}, no substitute ordered",
+                )
+            self._wait_for_ajax_idle(150)
+
+        if line.axis is not None and self._is_visible(axis_sel):
+            axis_str = format_axis_portal(line.axis, zero_padded=self.selectors.axis_zero_padded)
+            if not self._select_exact_option(
+                self.page.locator(axis_sel).first, float_target=float(line.axis), text_targets=(axis_str,)
+            ):
+                product_input.fill("")
+                return self._not_in_catalog_result(
+                    line,
+                    f"Axis {axis_str} not in catalog for {line.product_rx}, no substitute ordered",
+                )
+            self._wait_for_ajax_idle(100)
+
+        if line.add and self._is_visible(add_sel):
+            if not self._select_exact_option(self.page.locator(add_sel).first, text_targets=(line.add,)):
+                product_input.fill("")
+                return self._not_in_catalog_result(
+                    line,
+                    f"Add {line.add} not in catalog for {line.product_rx}, no substitute ordered",
+                )
+            self._wait_for_ajax_idle(100)
+
+        # Select Quantity LAST because Luna's cascading Rx dropdown AJAX resets QTY back to 0.
+        if not self._select_exact_option(
+            self.page.locator(qty_sel).first, text_targets=(str(line.quantity_lenses),)
+        ):
+            product_input.fill("")
+            return self._not_in_catalog_result(
+                line, f"quantity {line.quantity_lenses} unavailable for {line.product_rx}, no substitute ordered"
+            )
+        self._wait_for_ajax_idle(150)
+        return None
 
     def _ensure_row_visible(self, row_idx: int) -> str:
         """Ensure Products[row_idx].ProductName is visible, clicking #addLensLink if needed."""
@@ -701,9 +864,13 @@ class PlaywrightLunaBackend:
                 )
 
         items.nth(chosen_idx).click()
+        try:
+            product_input.blur()
+        except Exception:
+            pass
+        self._wait_for_ajax_idle(200)
 
         # Fill row parameter dropdowns — exact match only, never substitute (§0 & §2.1)
-        qty_sel = self.selectors.row_qty_select_template.format(i=i)
         sph_sel = self.selectors.row_sph_select_template.format(i=i)
 
         # Wait briefly for live Luna AJAX dropdowns to populate after clicking autocomplete
@@ -718,86 +885,32 @@ class PlaywrightLunaBackend:
             )
         except Exception:
             pass
-        bc_sel = self.selectors.row_bc_select_template.format(i=i)
-        dia_sel = self.selectors.row_dia_select_template.format(i=i)
-        cyl_sel = self.selectors.row_cyl_select_template.format(i=i)
-        axis_sel = self.selectors.row_axis_select_template.format(i=i)
-        add_sel = self.selectors.row_add_select_template.format(i=i)
-        comments_sel = self.selectors.row_comments_input_template.format(i=i)
-
-        if not self._select_exact_option(self.page.locator(sph_sel).first, float_target=line.sph):
-            product_input.fill("")
-            return self._not_in_catalog_result(
-                line,
-                f"SPH {format_diopter(line.sph)} not in catalog for {line.product_rx}, no substitute ordered",
-            )
-        self.page.wait_for_timeout(150)
-
-        if not self._select_exact_option(self.page.locator(bc_sel).first, float_target=line.bc):
-            product_input.fill("")
-            return self._not_in_catalog_result(
-                line,
-                f"BC {format_bc(line.bc)} not in catalog for {line.product_rx}, no substitute ordered",
-            )
-        self.page.wait_for_timeout(150)
-
-        if not self._select_exact_option(self.page.locator(dia_sel).first, float_target=line.dia):
-            product_input.fill("")
-            return self._not_in_catalog_result(
-                line,
-                f"DIA {format_dia(line.dia)} not in catalog for {line.product_rx}, no substitute ordered",
-            )
-        self.page.wait_for_timeout(150)
-
-        if line.cyl is not None and self._is_visible(cyl_sel):
-            if not self._select_exact_option(self.page.locator(cyl_sel).first, float_target=line.cyl):
-                product_input.fill("")
-                return self._not_in_catalog_result(
-                    line,
-                    f"CYL {format_diopter(line.cyl)} not in catalog for {line.product_rx}, no substitute ordered",
-                )
-            self.page.wait_for_timeout(150)
-
-        if line.axis is not None and self._is_visible(axis_sel):
-            axis_str = format_axis_portal(line.axis, zero_padded=self.selectors.axis_zero_padded)
-            if not self._select_exact_option(
-                self.page.locator(axis_sel).first, float_target=float(line.axis), text_targets=(axis_str,)
-            ):
-                product_input.fill("")
-                return self._not_in_catalog_result(
-                    line,
-                    f"Axis {axis_str} not in catalog for {line.product_rx}, no substitute ordered",
-                )
-
-        if line.add and self._is_visible(add_sel):
-            if not self._select_exact_option(self.page.locator(add_sel).first, text_targets=(line.add,)):
-                product_input.fill("")
-                return self._not_in_catalog_result(
-                    line,
-                    f"Add {line.add} not in catalog for {line.product_rx}, no substitute ordered",
-                )
-
-        # Select Quantity LAST because Luna's cascading Rx dropdown AJAX resets QTY back to 0.
-        qty_loc = self.page.locator(qty_sel).first
-        if not self._select_exact_option(qty_loc, text_targets=(str(line.quantity_lenses),)):
-            product_input.fill("")
-            return self._not_in_catalog_result(
-                line, f"quantity {line.quantity_lenses} unavailable for {line.product_rx}, no substitute ordered"
-            )
-        if qty_loc.input_value() != str(line.quantity_lenses):
-            self.page.wait_for_timeout(300)
-            if (
-                not self._select_exact_option(qty_loc, text_targets=(str(line.quantity_lenses),))
-                or qty_loc.input_value() != str(line.quantity_lenses)
-            ):
-                product_input.fill("")
-                return self._not_in_catalog_result(
-                    line,
-                    f"quantity {line.quantity_lenses} did not stick after selection for {line.product_rx}",
-                )
+        self._wait_for_ajax_idle(150)
 
         # §2.4: Patient = '<last 2>,<first 2>', Stock = '' (NEVER '-S')
-        self.page.locator(comments_sel).first.fill(line.comments)
+        # Set comments BEFORE selecting dropdowns so focusing comments cannot fire a late ProductName blur.
+        comments_sel = self.selectors.row_comments_input_template.format(i=i)
+        comments_loc = self.page.locator(comments_sel).first
+        if comments_loc.input_value() != line.comments:
+            comments_loc.fill(line.comments)
+
+        err = self._apply_row_dropdowns(i, line, product_input)
+        if err is not None:
+            return err
+
+        self._wait_for_ajax_idle(200)
+        if not self._row_matches_line(i, line):
+            self._wait_for_ajax_idle(300)
+            err = self._apply_row_dropdowns(i, line, product_input)
+            if err is not None:
+                return err
+            self._wait_for_ajax_idle(200)
+            if not self._row_matches_line(i, line):
+                raise PortalOrderError(
+                    f"Row {i} parameters did not stick after selection: {self._read_row_state(i)}"
+                )
+
+        self._entered_lines.append((i, line))
         self._row_index += 1
 
         # Check pause conditions & any immediate stock/backorder indicators
@@ -886,16 +999,20 @@ class PlaywrightLunaBackend:
 
         # §2.4: Order note field (#Note) MUST remain blank on both order types (never '-S', no patient name)
         if self.selectors.order_note_input_selector:
-            self.page.locator(self.selectors.order_note_input_selector).first.fill("")
+            note_loc = self.page.locator(self.selectors.order_note_input_selector).first
+            if note_loc.input_value() != "":
+                note_loc.fill("")
 
         # §1.3 & §2.1: Economy shipping (#shippingMethod value="25" / label="Economy") to store 9669
         if self.selectors.shipping_select_selector:
             ship_loc = self.page.locator(self.selectors.shipping_select_selector).first
-            if not self._select_exact_option(
-                ship_loc,
-                text_targets=(self.selectors.shipping_economy_value, "Economy"),
-            ):
-                ship_loc.select_option("Economy")
+            if ship_loc.input_value() != self.selectors.shipping_economy_value:
+                if not self._select_exact_option(
+                    ship_loc,
+                    text_targets=(self.selectors.shipping_economy_value, "Economy"),
+                ):
+                    ship_loc.select_option("Economy")
+                self._wait_for_ajax_idle(150)
 
         # §3.7 & §3.8: Pause before Review if doctor override or payment approval appears
         if self._is_visible(self.selectors.doctor_override_modal_selector):
@@ -913,6 +1030,19 @@ class PlaywrightLunaBackend:
         if self.selectors.review_order_button_selector and self._is_visible(
             self.selectors.review_order_button_selector
         ):
+            self._wait_for_ajax_idle(150)
+            for row_idx, entered_line in self._entered_lines:
+                if not self._row_matches_line(row_idx, entered_line):
+                    row_product_loc = self.page.locator(
+                        self.selectors.row_product_input_template.format(i=row_idx)
+                    ).first
+                    err = self._apply_row_dropdowns(row_idx, entered_line, row_product_loc)
+                    if err is not None:
+                        raise PortalOrderError(
+                            f"Row {row_idx} could not be re-applied before Review Order: {err.note}"
+                        )
+                    self._wait_for_ajax_idle(200)
+            pre_review_states = [self._read_row_state(idx) for idx, _ in self._entered_lines]
             self.page.locator(self.selectors.review_order_button_selector).first.click()
             self.page.wait_for_load_state("domcontentloaded", timeout=self.timeout_ms)
             if self.selectors.place_order_button_selector:
@@ -921,9 +1051,11 @@ class PlaywrightLunaBackend:
                         state="visible", timeout=self.timeout_ms
                     )
                 except Exception as exc:
+                    post_states = [self._read_row_state(idx) for idx, _ in self._entered_lines]
                     raise PortalOrderError(
-                        f"Clicking Review Order did not advance to Order Review (url={self.page.url!r}): "
-                        f"{self.capture_raw_page_text()[:300]!r}"
+                        f"Clicking Review Order did not advance to Order Review (url={self.page.url!r}); "
+                        f"pre_review_states={pre_review_states}; post_states={post_states}; "
+                        f"page_text={self.capture_raw_page_text()[:300]!r}"
                     ) from exc
             self._check_portal_health_and_store()
             self._review_line_notices = self._inspect_review_page_notices()
