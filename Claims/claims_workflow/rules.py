@@ -1,0 +1,366 @@
+"""Pure deterministic business rules for EyeMed assignment claims, Rev auth, and payments (§0–§3)."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+from .io_loader import names_match, parse_flexible_date
+from .models import (
+    EyeMedClaimRecord,
+    FilingExtractRow,
+    IgnoreEntry,
+    ProviderInfo,
+    RevInvoice,
+)
+
+_TEN_DOLLARS = Decimal("10.00")
+_EXAM_CHARGE = Decimal("100.00")
+_ASSIGNMENT_PAYOUT_DAYS = 14
+_DETAIL_CHECK_PREFIXES = ("99",)
+_DETAIL_CHECK_CODES = {"92250", "92310", "92311", "92312", "92313", "CL", "CLFIT"}
+
+_EYEMED_CARRIERS = ("eyemed", "humana", "anthem blue view", "microsoft general")
+_ASSIGNMENT_CARRIERS = (
+    "vsp",
+    "spectera",
+    "united healthcare",
+    "uhc",
+    "davis",
+    "metlife",
+    "superior",
+    "fep",
+    "blue cross",
+    "bcbs",
+    "avesis",
+    "nva",
+    "vba",
+)
+
+_DUMMY_NAME_MARKERS = {
+    ("jane", "doe"),
+    ("john", "smith"),
+    ("alice", "roe"),
+    ("bob", "baker"),
+    ("jane", "roe"),
+    ("tom", "baker"),
+    ("test", "patient"),
+    ("fake", "patient"),
+}
+_DUMMY_STRING_MARKERS = ("fake", "dummy", "9001000000", "2001000000", "34400000", "1840999")
+
+
+def is_dummy_test_data(
+    *,
+    patient_name: str = "",
+    member_id: str = "",
+    group_id: str = "",
+    invoice_number: str = "",
+) -> bool:
+    """Detect fictitious/dummy test data so live runs never submit a test claim (§3 hard stop)."""
+    from .io_loader import parse_name_parts
+
+    first, last = parse_name_parts(patient_name)
+    if (first, last) in _DUMMY_NAME_MARKERS:
+        return True
+    combined = " ".join([patient_name, member_id, group_id, invoice_number]).lower()
+    return any(marker in combined for marker in _DUMMY_STRING_MARKERS)
+
+
+def match_ignore_list(
+    ignore_entries: list[IgnoreEntry],
+    *,
+    patient_name: str = "",
+    dos: date | None = None,
+    rev_invoice: str = "",
+) -> IgnoreEntry | None:
+    """Return matching private ignore entry (§3.1), or None.
+
+    Blank placeholder entries (patient, dos, and rev_invoice all empty) never match.
+    """
+    inv_clean = (rev_invoice or "").strip()
+    for entry in ignore_entries:
+        if not entry.is_active_matcher():
+            continue
+
+        entry_inv = entry.rev_invoice.strip()
+        entry_pat = entry.patient.strip()
+        entry_dos = parse_flexible_date(entry.dos) if entry.dos.strip() else None
+
+        if entry_inv:
+            if inv_clean and entry_inv == inv_clean:
+                if entry_dos is not None and dos is not None and entry_dos != dos:
+                    continue
+                return entry
+            # If entry specifies a specific invoice number, don't match an unrelated invoice
+            if inv_clean:
+                continue
+
+        if entry_pat and patient_name:
+            if not names_match(entry_pat, patient_name):
+                continue
+            if entry_dos is not None:
+                if dos is None or entry_dos != dos:
+                    continue
+            if entry_inv and entry_inv != inv_clean:
+                continue
+            return entry
+
+    return None
+
+
+def classify_plan_category(payer_or_plan: str, *, aetna_id_required: bool = False) -> str:
+    """Classify plan as 'eyemed', 'aetna', or 'assignment' (§0)."""
+    text = (payer_or_plan or "").strip().lower()
+    if "aetna" in text:
+        return "aetna" if aetna_id_required else "eyemed"
+    if any(tok in text for tok in _EYEMED_CARRIERS):
+        return "eyemed"
+    if any(tok in text for tok in _ASSIGNMENT_CARRIERS):
+        return "assignment"
+    return "assignment"
+
+
+def resolve_metlife_fallback(plan_name: str, metlife_found: bool, vsp_plan: str) -> str:
+    """If MetLife is requested and no MetLife plan is found, fall back to VSP (§0)."""
+    if "metlife" in (plan_name or "").lower() and not metlife_found:
+        return vsp_plan or "VSP"
+    return plan_name
+
+
+def select_rev_invoice_for_auth(
+    invoices: list[RevInvoice],
+    patient_name: str,
+    dos: date,
+    exam_code: str = "",
+) -> tuple[RevInvoice | None, str]:
+    """Match a Rev invoice strictly by patient name + DOS, using exam code as tiebreaker (§1.4, §3)."""
+    matches = [
+        inv
+        for inv in invoices
+        if inv.active and inv.dos == dos and names_match(inv.patient_name, patient_name)
+    ]
+    if not matches:
+        return (None, "no_rev_invoice")
+    if len(matches) == 1:
+        return (matches[0], "ok")
+
+    if exam_code:
+        by_code = [inv for inv in matches if inv.exam_code == exam_code]
+        if len(by_code) == 1:
+            return (by_code[0], "ok")
+    return (None, "ambiguous_duplicate_invoice")
+
+
+def build_filing_payload(
+    invoice: RevInvoice,
+    extract: FilingExtractRow | None,
+    vcp_detail: FilingExtractRow | None,
+    *,
+    provider: ProviderInfo,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Validate filing prerequisites and build the exact EyeMed assignment claim payload (§2.2, §3).
+
+    Returns (payload_or_None, reasons_or_flags).
+    """
+    flags: list[str] = []
+
+    if invoice.has_secondary_insurance:
+        return (None, ["secondary_insurance_hold"])
+
+    if invoice.exam_code not in ("92004", "92014"):
+        return (None, ["missing_or_invalid_rev_exam_code"])
+
+    source = vcp_detail or extract
+    if source is None:
+        return (None, ["vcp_not_found"])
+
+    if source.vcp_eligible is False:
+        return (None, ["vcp_not_eligible"])
+
+    if source.benefits_unclear:
+        flags.append("needs_assignment_group_search")
+
+    # DOB must come from VCP detail page (or VCP-sourced extract), never TAB/Rev alone (§1.8, §2.2)
+    dob = vcp_detail.dob if (vcp_detail and vcp_detail.dob) else None
+    if dob is None and extract and extract.dob and extract.dob_source == "vcp":
+        dob = extract.dob
+    if dob is None:
+        return (None, ["missing_vcp_dob"])
+
+    plan_name = (vcp_detail.plan_name if vcp_detail and vcp_detail.plan_name else source.plan_name)
+    group_id = (vcp_detail.plan_id if vcp_detail and vcp_detail.plan_id else source.plan_id)
+    if not plan_name or not group_id:
+        return (None, ["missing_vcp_plan_or_group_id"])
+
+    carrier = (vcp_detail.carrier if vcp_detail and vcp_detail.carrier else source.carrier) or plan_name
+    carrier_lower = carrier.lower()
+    if "vsp" in carrier_lower or "vsp" in plan_name.lower():
+        auth = "1"
+    else:
+        auth = (vcp_detail.auth if vcp_detail and vcp_detail.auth else source.auth).strip()
+        if "spectera" in carrier_lower and not auth:
+            return (None, ["missing_spectera_auth"])
+
+    member_id = (vcp_detail.member_id if vcp_detail and vcp_detail.member_id else source.member_id).strip()
+    if not member_id:
+        return (None, ["missing_member_id"])
+
+    if source.tab_member_id and source.tab_member_id != member_id:
+        flags.append(f"tab_member_id_mismatch:{source.tab_member_id}!={member_id}")
+
+    gender = invoice.gender.strip() if invoice.gender.strip() else "Female"
+    subscriber = source.subscriber_name or invoice.subscriber_name
+    if source.is_dependent and subscriber:
+        relation = "Dependent"
+    else:
+        relation = "Self"
+        subscriber = ""
+
+    payload = {
+        "provider_name": provider.name,
+        "provider_address": provider.address,
+        "patient_name": invoice.patient_name,
+        "dos": invoice.dos,
+        "dob": dob,
+        "exam_code": invoice.exam_code,
+        "exam_charge": _EXAM_CHARGE,
+        "usual_charge": _EXAM_CHARGE,
+        "diagnosis": "H52.13",
+        "gender": gender,
+        "relation": relation,
+        "subscriber_name": subscriber,
+        "auth": auth,
+        "member_id": member_id,
+        "plan_name": plan_name,
+        "group_id": group_id,
+        "carrier": carrier,
+        "rev_invoice_number": invoice.invoice_number,
+    }
+    return (payload, flags)
+
+
+def check_wrong_plan(filed_claim: EyeMedClaimRecord, vcp_detail: FilingExtractRow) -> bool:
+    """Return True if an already-filed claim used a different group/Plan ID than VCP (§2.5)."""
+    filed_group = (filed_claim.group_id or "").strip()
+    vcp_group = (vcp_detail.plan_id or "").strip()
+    if not filed_group or not vcp_group:
+        return False
+    return filed_group != vcp_group
+
+
+def invoice_requires_detail_check(invoice: RevInvoice) -> bool:
+    """Return True if invoice has CL fitting, 99xxx, or 92250 codes (§2.4)."""
+    for code in invoice.other_codes:
+        upper = code.strip().upper()
+        if upper in _DETAIL_CHECK_CODES or any(upper.startswith(p) for p in _DETAIL_CHECK_PREFIXES):
+            return True
+    return False
+
+
+def evaluate_payment_match(
+    claim: EyeMedClaimRecord,
+    authorized_invoices: list[RevInvoice],
+) -> dict[str, Any]:
+    """Evaluate a Claim Search record against active Authorized Rev invoices (§2.4, §3)."""
+    status_norm = claim.status.strip().lower()
+    if status_norm in ("denied", "rejected"):
+        return {"action": "hold_denied_or_rejected", "claim": claim}
+    if status_norm != "paid":
+        return {"action": "skip_not_paid", "claim": claim}
+
+    if claim.dos is None:
+        return {"action": "no_matching_invoice", "claim": claim}
+
+    matches = [
+        inv
+        for inv in authorized_invoices
+        if inv.active
+        and inv.status.strip().lower() == "authorized"
+        and inv.dos == claim.dos
+        and names_match(inv.patient_name, claim.patient_name)
+    ]
+    if not matches:
+        return {"action": "no_matching_invoice", "claim": claim}
+
+    if len(matches) > 1:
+        return {"action": "hold_ambiguous_invoice", "claim": claim, "matches": matches}
+
+    invoice = matches[0]
+    if invoice.has_secondary_insurance:
+        return {"action": "hold_secondary", "claim": claim, "invoice": invoice}
+
+    needs_detail = invoice_requires_detail_check(invoice)
+    diff = abs(claim.eyemed_paid - invoice.balance_due)
+    signed_diff = invoice.balance_due - claim.eyemed_paid
+
+    if diff > _TEN_DOLLARS:
+        return {
+            "action": "hold_variance_over_10",
+            "claim": claim,
+            "invoice": invoice,
+            "diff": diff,
+            "needs_detail_check": needs_detail,
+        }
+
+    note = ""
+    if diff > Decimal("0.00"):
+        direction = "below" if signed_diff > Decimal("0.00") else "above"
+        note = (
+            f"{invoice.patient_name.split(',')[0]}: EyeMed paid was ${diff:.2f} {direction} "
+            f"the Rev balance — within the $10 rule, so the full Rev balance was posted."
+        )
+
+    return {
+        "action": "post_rev_balance",
+        "claim": claim,
+        "invoice": invoice,
+        "amount_to_post": invoice.balance_due,
+        "within_ten_dollar_note": note,
+        "needs_detail_check": needs_detail,
+    }
+
+
+def is_assignment_claim_overdue(claim: EyeMedClaimRecord, as_of: date) -> bool:
+    """Assignment claims take ~2 weeks; do not flag overdue before 14 days (§0)."""
+    if claim.plan_type != "assignment":
+        return False
+    if claim.status.strip().lower() == "paid":
+        return False
+    ref_date = claim.entry_date or claim.dos
+    if ref_date is None:
+        return False
+    return (as_of - ref_date).days >= _ASSIGNMENT_PAYOUT_DAYS
+
+
+def compute_assignment_detail_totals(
+    usual: Decimal,
+    discount: Decimal,
+    eyemed_reimbursement: Decimal,
+) -> dict[str, Decimal]:
+    """Compute Assignment detail totals (§1.6 step 5)."""
+    total_payment_to_provider = (usual - discount).quantize(Decimal("0.01"))
+    calculated_member_payment = (total_payment_to_provider - eyemed_reimbursement).quantize(
+        Decimal("0.01")
+    )
+    return {
+        "total_payment_to_provider": total_payment_to_provider,
+        "calculated_member_payment": calculated_member_payment,
+    }
+
+
+def find_extract_no_shows(
+    extract_rows: list[FilingExtractRow],
+    rev_invoices: list[RevInvoice],
+) -> list[FilingExtractRow]:
+    """Identify patients in extract/printouts who have NO Rev CSV invoice (never bill, §1.9, §3)."""
+    no_shows: list[FilingExtractRow] = []
+    for row in extract_rows:
+        has_inv = any(
+            inv.dos == row.dos and names_match(inv.patient_name, row.patient_name)
+            for inv in rev_invoices
+        )
+        if not has_inv:
+            no_shows.append(row)
+    return no_shows

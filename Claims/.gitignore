@@ -1,0 +1,25 @@
+# Never commit live patient inputs, outputs, browser profiles, screenshots, ignore lists, or run logs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+*.env
+
+# Runtime data & PHI protection
+runs/
+logs/
+output/
+inputs/
+ignore-list.json
+browser_state/
+screenshots/
+*.log
+*.csv
+claims-filed-*.md
+filing-extract-*.md
+
+# Allow strictly fictitious fixtures
+!fixtures/
+!fixtures/*

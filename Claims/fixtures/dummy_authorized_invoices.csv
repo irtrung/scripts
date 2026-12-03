@@ -1,0 +1,3 @@
+Invoice #,Patient,DOS,Status,Active,Payer,CPT,Balance Due,Write-off,Total,Gender,Subscriber,Secondary Insurance
+344000101,"Doe, Jane",2026-11-24,Authorized,Yes,Eyemed,92004,$35.00,-$55.00,$90.00,Female,,No
+344000102,"Smith, John",2026-11-24,Authorized,Yes,Eyemed,92004,$45.00,-$55.00,$100.00,Male,,No

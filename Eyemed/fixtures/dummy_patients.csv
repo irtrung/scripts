@@ -1,0 +1,4 @@
+first_name,last_name,dob,member_id,tab_insurer,is_returning_patient,existing_tab_status,existing_note
+Jane,Roe,04/12/1985,12345678901,EyeMed,false,,
+Tom,Baker,08/22/1990,12345678902,Humana Vision,true,,
+Mei,Lin,11/03/1978,12345678903,Anthem Blue View,false,,

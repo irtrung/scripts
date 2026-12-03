@@ -1,0 +1,177 @@
+"""JSON loader and writer for TAB Notes input (§4.1) and output (§4.2) records."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .models import (
+    NsRsFlag,
+    PatientFlags,
+    SameDayCancelFlag,
+    TabNoteInput,
+    TabNoteOutput,
+    TabState,
+    TextSentRecord,
+    VerificationRecord,
+    WithPatientFlag,
+)
+
+
+def _parse_verification(raw: dict[str, Any] | None) -> VerificationRecord | None:
+    if not raw:
+        return None
+    return VerificationRecord(
+        status=str(raw.get("status", "needs_review")).strip(),
+        carrier=raw.get("carrier"),
+        appointment_note=raw.get("appointment_note"),
+        notes_column_note=raw.get("notes_column_note"),
+        tab_status=raw.get("tab_status"),
+        source=raw.get("source"),
+    )
+
+
+def _parse_tab_state(raw: dict[str, Any] | None) -> TabState | None:
+    if not raw:
+        return None
+    return TabState(
+        appointment_status=str(raw.get("appointment_status") or "Confirmed"),
+        symptoms_text=str(raw.get("symptoms_text") or ""),
+        patient_notes_text=str(raw.get("patient_notes_text") or ""),
+        notes_column_text=raw.get("notes_column_text"),
+        primary_insurance_name=raw.get("primary_insurance_name"),
+        member_number=raw.get("member_number"),
+        group_number=raw.get("group_number"),
+        ssn_last4=raw.get("ssn_last4"),
+        intake_forms=raw.get("intake_forms"),
+        text_pref=raw.get("text_pref"),
+        text_number=raw.get("text_number"),
+        phone_number=raw.get("phone_number"),
+        two_way_text=raw.get("two_way_text"),
+        mail=raw.get("mail"),
+        street_address=raw.get("street_address"),
+        will_use_insurance=raw.get("will_use_insurance"),
+        insurance_status=raw.get("insurance_status"),
+        in_check_column=bool(raw.get("in_check_column", False)),
+        has_finished_button=bool(raw.get("has_finished_button", True)),
+        dif_email_available=bool(raw.get("dif_email_available", True)),
+        dif_text_available=bool(raw.get("dif_text_available", True)),
+        audit_history=[str(x) for x in (raw.get("audit_history") or [])],
+        last_audit_timestamp=raw.get("last_audit_timestamp"),
+        raw_page_text=raw.get("raw_page_text"),
+    )
+
+
+def _parse_flags(raw: dict[str, Any] | None) -> PatientFlags:
+    if not raw:
+        return PatientFlags()
+
+    with_raw = raw.get("with_patient")
+    with_flag = (
+        WithPatientFlag(
+            initials=str(with_raw["initials"]),
+            time=str(with_raw["time"]),
+            unsure=bool(with_raw.get("unsure", False)),
+        )
+        if isinstance(with_raw, dict) and with_raw.get("initials") and with_raw.get("time")
+        else None
+    )
+
+    texts_sent = [
+        TextSentRecord(
+            code=str(t["code"]),
+            date=t.get("date"),
+            time=str(t["time"]),
+        )
+        for t in (raw.get("texts_sent") or [])
+        if isinstance(t, dict) and t.get("code") and t.get("time")
+    ]
+
+    cancel_raw = raw.get("same_day_cancel")
+    cancel_flag = (
+        SameDayCancelFlag(
+            action=str(cancel_raw["action"]),
+            at_time=str(cancel_raw["at_time"]),
+            new_date=cancel_raw.get("new_date"),
+            cancel_date=cancel_raw.get("cancel_date"),
+        )
+        if isinstance(cancel_raw, dict) and cancel_raw.get("action") and cancel_raw.get("at_time")
+        else None
+    )
+
+    ns_raw = raw.get("ns_rs")
+    ns_flag = (
+        NsRsFlag(
+            type=str(ns_raw["type"]),
+            confirmed=bool(ns_raw.get("confirmed", True)),
+            came_in_since=bool(ns_raw.get("came_in_since", False)),
+            move_immediately=bool(ns_raw.get("move_immediately", False)),
+            from_staff_notes=bool(ns_raw.get("from_staff_notes", True)),
+            date=ns_raw.get("date"),
+        )
+        if isinstance(ns_raw, dict) and ns_raw.get("type")
+        else None
+    )
+
+    return PatientFlags(
+        rev_duplicate=bool(raw.get("rev_duplicate", False)),
+        duplicate_file_names=[str(x) for x in (raw.get("duplicate_file_names") or [])],
+        id_mismatch=bool(raw.get("id_mismatch", False)),
+        tab_member_id=raw.get("tab_member_id"),
+        portal_member_id=raw.get("portal_member_id"),
+        out_of_state_address=bool(raw.get("out_of_state_address", False)),
+        lee=raw.get("lee"),
+        needs_lee_check=bool(raw.get("needs_lee_check", False)),
+        together_group=list(raw["together_group"]) if raw.get("together_group") else None,
+        with_patient=with_flag,
+        texts_sent=texts_sent,
+        same_day_cancel=cancel_flag,
+        ns_rs=ns_flag,
+        oop_confirmed_by_text=bool(raw.get("oop_confirmed_by_text", False)),
+        subscriber_dob_default_1900=bool(raw.get("subscriber_dob_default_1900", False)),
+        portal_first_name_note=raw.get("portal_first_name_note"),
+        is_medi_cal=bool(raw.get("is_medi_cal", False)),
+        is_recheck=bool(raw.get("is_recheck", False)),
+    )
+
+
+def parse_input_record(raw: dict[str, Any]) -> TabNoteInput:
+    """Parse one §4.1 JSON dict into a TabNoteInput."""
+    return TabNoteInput(
+        patient=str(raw["patient"]).strip(),
+        dob=str(raw.get("dob") or "").strip(),
+        appointment_date=str(raw["appointment_date"]).strip(),
+        appointment_time=str(raw["appointment_time"]).strip(),
+        exam_type=str(raw.get("exam_type") or "NP").strip().upper(),
+        verification=_parse_verification(raw.get("verification")),
+        tab_state=_parse_tab_state(raw.get("tab_state")),
+        flags=_parse_flags(raw.get("flags")),
+        verification_date=raw.get("verification_date"),
+    )
+
+
+def load_inputs(path: str | Path) -> list[TabNoteInput]:
+    """Load a list of §4.1 patient input records from a JSON file."""
+    src = Path(path)
+    payload = json.loads(src.read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        if "patients" in payload and isinstance(payload["patients"], list):
+            items = payload["patients"]
+        else:
+            items = [payload]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        raise ValueError(f"Unsupported JSON root type in {src}: {type(payload).__name__}")
+    return [parse_input_record(item) for item in items]
+
+
+def write_outputs_json(outputs: list[TabNoteOutput], path: str | Path) -> None:
+    """Write §4.2 output records to JSON."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(
+        json.dumps([o.to_dict() for o in outputs], indent=2) + "\n",
+        encoding="utf-8",
+    )

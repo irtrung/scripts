@@ -1,0 +1,6 @@
+first_name,last_name,dob,carrier,appointment_date,member_id,ssn_last4,subscriber_first_name,subscriber_last_name,subscriber_dob,subscriber_ssn_last4,primary_insurance_name,patient_notes,symptoms
+Jordan,Ellis,06/14/1988,VSP,12/01/2026,,5678,,,,,,"",""
+Priya,Nair,03/15/1992,SPECTERA,12/01/2026,987654321,,,,,,SPECTERA,"",""
+David,Chen,09/20/1979,VSP,12/01/2026,,,Maria,Chen,05/04/1980,4321,VSP,"",""
+Alex,Rivera,11/08/1995,VSP,12/01/2026,,,,,,,VSP,"",""
+Sam,Patel,02/19/1984,Cigna,12/01/2026,777666555,,,,,,Cigna,"",""

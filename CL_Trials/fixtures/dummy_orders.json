@@ -1,0 +1,119 @@
+[
+  {
+    "order_type": "patient",
+    "instruction_source": "Order CL trials chat 2026-12-01 09:00",
+    "instruction_text": "order 12 pairs and record on sheet. instructions = MNCL dispense",
+    "patient_first_name": "Jordan",
+    "patient_last_name": "Ellis",
+    "patient_number": "111222333",
+    "instructions": "MNCL dispense",
+    "quantity_pairs": 12,
+    "lines": [
+      {
+        "product_rx": "Biofinity Toric",
+        "eye": "OD",
+        "sph": -4.0,
+        "cyl": -1.25,
+        "axis": 180,
+        "bc": 8.7,
+        "dia": 14.5
+      },
+      {
+        "product_rx": "Biofinity Toric",
+        "eye": "OS",
+        "sph": -3.5,
+        "cyl": -1.25,
+        "axis": 170,
+        "bc": 8.7,
+        "dia": 14.5
+      }
+    ]
+  },
+  {
+    "order_type": "stock",
+    "instruction_source": "WhatsApp stock table 2026-12-01 09:15",
+    "instruction_text": "stock trial order table (5 lines)",
+    "lines": [
+      {
+        "product_rx": "Acuvue Oasys 1-Day with HydraLuxe for Astigmatism",
+        "eye": "OD",
+        "sph": -2.0,
+        "cyl": -0.75,
+        "axis": 180,
+        "bc": 8.5,
+        "dia": 14.3,
+        "quantity_lenses": 1
+      },
+      {
+        "product_rx": "Acuvue Oasys 1-Day with HydraLuxe for Astigmatism",
+        "eye": "OD",
+        "sph": -2.5,
+        "cyl": -1.25,
+        "axis": 90,
+        "bc": 8.5,
+        "dia": 14.3,
+        "quantity_lenses": 1
+      },
+      {
+        "product_rx": "Acuvue Oasys 1-Day with HydraLuxe for Astigmatism",
+        "eye": "OS",
+        "sph": -3.0,
+        "cyl": -0.75,
+        "axis": 10,
+        "bc": 8.5,
+        "dia": 14.3,
+        "quantity_lenses": 1
+      },
+      {
+        "product_rx": "plain Biofinity Toric",
+        "eye": "OD",
+        "sph": -4.0,
+        "cyl": -1.25,
+        "axis": 180,
+        "bc": 8.7,
+        "dia": 14.5,
+        "quantity_lenses": 1
+      },
+      {
+        "product_rx": "plain Biofinity Toric",
+        "eye": "OS",
+        "sph": -4.5,
+        "cyl": -1.25,
+        "axis": 170,
+        "bc": 8.7,
+        "dia": 14.5,
+        "quantity_lenses": 1
+      }
+    ]
+  },
+  {
+    "order_type": "patient",
+    "instruction_source": "Order CL trials chat 2026-12-01 09:30",
+    "instruction_text": "order 2 pairs",
+    "patient_first_name": "Sam",
+    "patient_last_name": "Ortiz",
+    "patient_number": "222333444",
+    "instructions": "",
+    "quantity_pairs": 2,
+    "lines": [
+      {
+        "product_rx": "Biofinity Toric",
+        "eye": "OD",
+        "sph": -6.0,
+        "cyl": -1.75,
+        "axes": [20, 30],
+        "bc": 8.7,
+        "dia": 14.5
+      },
+      {
+        "product_rx": "Biofinity Toric",
+        "eye": "OS",
+        "sph": -6.0,
+        "cyl": -1.75,
+        "axis": 180,
+        "bc": 8.7,
+        "dia": 14.5
+      }
+    ]
+  }
+]

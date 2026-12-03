@@ -1,0 +1,27 @@
+# Secrets & local state
+.env
+*.env
+seen_appointments.json
+browser_profile/
+browser_state/
+playwright_state.json
+state/
+
+# Runtime outputs & PHI protection (root and all subfolders)
+runs/
+inputs/
+output/
+logs/
+screenshots/
+*.jsonl
+*.log
+patients*.csv
+patients*.json
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store

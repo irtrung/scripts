@@ -1,0 +1,26 @@
+[
+  {
+    "first_name": "Jane",
+    "last_name": "Roe",
+    "dob": "1985-04-12",
+    "member_id": "12345678901",
+    "tab_insurer": "EyeMed",
+    "is_returning_patient": false
+  },
+  {
+    "first_name": "Tom",
+    "last_name": "Baker",
+    "dob": "1990-08-22",
+    "member_id": "12345678902",
+    "tab_insurer": "Humana Vision",
+    "is_returning_patient": true
+  },
+  {
+    "first_name": "Mei",
+    "last_name": "Lin",
+    "dob": "1978-11-03",
+    "member_id": "12345678903",
+    "tab_insurer": "Anthem Blue View",
+    "is_returning_patient": false
+  }
+]

@@ -1,0 +1,134 @@
+[
+  {
+    "patient": "Reyes, Jordan",
+    "dob": "1988-04-12",
+    "appointment_date": "2026-12-01",
+    "appointment_time": "10:10 AM",
+    "exam_type": "NP",
+    "verification_date": "2026-12-01",
+    "verification": {
+      "status": "eligible",
+      "carrier": "EM",
+      "appointment_note": "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. Medical (diabetic) exam covered. ID 55500112233. -D",
+      "notes_column_note": "JR EM 10. CLE 40/90%.",
+      "tab_status": "Approved",
+      "source": "eyemed"
+    },
+    "tab_state": {
+      "appointment_status": "Confirmed",
+      "symptoms_text": "",
+      "patient_notes_text": "",
+      "notes_column_text": null,
+      "primary_insurance_name": "EyeMed",
+      "member_number": "55500112233",
+      "group_number": null,
+      "ssn_last4": null,
+      "intake_forms": "Completed",
+      "text_pref": null,
+      "text_number": null,
+      "phone_number": "555-010-1122",
+      "mail": null,
+      "street_address": "100 Fake St",
+      "will_use_insurance": null,
+      "audit_history": []
+    },
+    "flags": {}
+  },
+  {
+    "patient": "Nair, Priya",
+    "dob": "1975-09-03",
+    "appointment_date": "2026-12-03",
+    "appointment_time": "2:40 PM",
+    "exam_type": "EP",
+    "verification_date": "2026-12-01",
+    "verification": {
+      "status": "eligible",
+      "carrier": "EM",
+      "appointment_note": "12/01/26 EM E0. CLE 40/90%. F200. SV0. CLS150. ID 55500112244. -D",
+      "notes_column_note": "PN EM 0. CLE 40/90%.",
+      "tab_status": "Approved",
+      "source": "eyemed"
+    },
+    "tab_state": {
+      "appointment_status": "Confirmed",
+      "symptoms_text": "11/30/26 EM E0. CLE 40/10%. F200. SV0. CLS150. ID 55500112244. -D",
+      "patient_notes_text": "11/30/26 EM E0. CLE 40/10%. F200. SV0. CLS150. ID 55500112244. -D",
+      "notes_column_text": "PN EM 0. CLE 40/10%.",
+      "primary_insurance_name": "EyeMed",
+      "member_number": "55500112244",
+      "intake_forms": "Incomplete",
+      "text_pref": "Yes",
+      "mail": "Yes",
+      "will_use_insurance": "Yes",
+      "insurance_status": "Approved",
+      "audit_history": []
+    },
+    "flags": {
+      "is_recheck": true
+    }
+  },
+  {
+    "patient": "Webb, Marcus",
+    "dob": "1990-01-25",
+    "appointment_date": "2026-12-04",
+    "appointment_time": "11:00 AM",
+    "exam_type": "NP",
+    "verification_date": "2026-12-01",
+    "verification": null,
+    "tab_state": {
+      "appointment_status": "Confirmed",
+      "symptoms_text": "",
+      "patient_notes_text": "",
+      "notes_column_text": null,
+      "primary_insurance_name": "VSP",
+      "member_number": null,
+      "group_number": null,
+      "ssn_last4": null,
+      "intake_forms": "Incomplete",
+      "text_pref": "Yes",
+      "mail": "Yes",
+      "will_use_insurance": null,
+      "audit_history": []
+    },
+    "flags": {}
+  },
+  {
+    "patient": "Torres, Elena",
+    "dob": "1982-06-18",
+    "appointment_date": "2026-12-05",
+    "appointment_time": "9:10 AM",
+    "exam_type": "EP",
+    "verification_date": "2026-12-01",
+    "verification": {
+      "status": "eligible",
+      "carrier": "EM",
+      "appointment_note": "12/01/26 EM E10. CLE 0/90%. F150. SV10. CLS150. ID 55500112255. -D",
+      "notes_column_note": "ET EM 10. CLE 0/90%.",
+      "tab_status": "Approved",
+      "source": "eyemed"
+    },
+    "tab_state": {
+      "appointment_status": "Confirmed",
+      "symptoms_text": "12/01/26 EM E10. CLE 0/90%. F150. SV10. CLS150. ID 55500112255. -D",
+      "patient_notes_text": "12/01/26 EM E10. CLE 0/90%. F150. SV10. CLS150. ID 55500112255. -D",
+      "notes_column_text": "ET EM 10. CLE 0/90%.",
+      "primary_insurance_name": "EyeMed",
+      "member_number": "55500112255",
+      "intake_forms": "Incomplete",
+      "text_pref": "Yes",
+      "mail": "Yes",
+      "will_use_insurance": "Yes",
+      "insurance_status": "Approved",
+      "audit_history": [
+        "12/05/26 8:05 AM User ID: PATIENT@ Role: ONLINE Action: Cancelled via text"
+      ]
+    },
+    "flags": {
+      "same_day_cancel": {
+        "action": "cancel",
+        "at_time": "8:05 AM",
+        "cancel_date": "2026-12-05"
+      }
+    }
+  }
+]

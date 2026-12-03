@@ -1,0 +1,787 @@
+"""Parsers and classifiers for portal text, dates, addresses, insurers, and search rows."""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime
+from typing import Any
+
+from .models import (
+    ClFitBenefit,
+    ContactsBenefit,
+    DecliningBalance,
+    ExamBenefit,
+    FrameBenefit,
+    PatientInput,
+    PlanBenefit,
+    SearchRowSummary,
+    SvBenefit,
+)
+
+# Abbreviations allowed to remain uppercase per §4.2 ("no all caps anywhere")
+ALLOWED_ACRONYMS = frozenset(
+    {
+        "EM",
+        "CLE",
+        "F",
+        "SV",
+        "CLS",
+        "OPT",
+        "OOP",
+        "DIF",
+        "ID",
+        "PPO",
+        "HMO",
+        "EPO",
+        "POS",
+        "BVV",
+        "J&J",
+        "II",
+        "III",
+        "IV",
+        "USA",
+        "US",
+        "CA",
+        "LLC",
+        "INC",
+        "LLP",
+    }
+)
+
+OUT_OF_SCOPE_ASSIGNMENT_INSURERS = (
+    "vsp",
+    "eyefinity",
+    "spectera",
+    "superior",
+    "davis",
+    "metlife",
+)
+
+OCCUPATIONAL_KEYWORDS_RE = re.compile(
+    r"\b(?:occupational|vdt|computer\s+vision|computer\s+glasses|video\s+display)\b",
+    re.IGNORECASE,
+)
+
+ALREADY_VERIFIED_NOTE_RE = re.compile(
+    r"^\s*\d{1,2}/\d{1,2}/\d{2,4}\s+EM\b",
+    re.IGNORECASE,
+)
+
+US_STATE_ABBREVS = frozenset(
+    {
+        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
+        "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
+        "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+        "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
+        "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+        "DC",
+    }
+)
+
+US_STATE_NAMES_NON_CA = frozenset(
+    {
+        "ALABAMA", "ALASKA", "ARIZONA", "ARKANSAS", "COLORADO", "CONNECTICUT",
+        "DELAWARE", "FLORIDA", "GEORGIA", "HAWAII", "IDAHO", "ILLINOIS",
+        "INDIANA", "IOWA", "KANSAS", "KENTUCKY", "LOUISIANA", "MAINE",
+        "MARYLAND", "MASSACHUSETTS", "MICHIGAN", "MINNESOTA", "MISSISSIPPI",
+        "MISSOURI", "MONTANA", "NEBRASKA", "NEVADA", "NEW HAMPSHIRE",
+        "NEW JERSEY", "NEW MEXICO", "NEW YORK", "NORTH CAROLINA",
+        "NORTH DAKOTA", "OHIO", "OKLAHOMA", "OREGON", "PENNSYLVANIA",
+        "RHODE ISLAND", "SOUTH CAROLINA", "SOUTH DAKOTA", "TENNESSEE",
+        "TEXAS", "UTAH", "VERMONT", "VIRGINIA", "WASHINGTON",
+        "WEST VIRGINIA", "WISCONSIN", "WYOMING", "DISTRICT OF COLUMBIA",
+    }
+)
+
+
+def parse_date(value: str | date | None) -> date | None:
+    """Parse common portal and input date strings into a date object."""
+    if value is None:
+        return None
+    if isinstance(value, date):
+        return value
+    text = value.strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"Unrecognized date format: {value!r}")
+
+
+def format_verification_date(d: date) -> str:
+    """Format leading note verification date as MM/DD/YY (matches §4.2 templates & §4.4 examples)."""
+    return d.strftime("%m/%d/%y")
+
+
+def format_future_eligible_date(d: date) -> str:
+    """Format inline future eligibility date as M/D/YY without leading zeros (§4.2 & §4.4)."""
+    return f"{d.month}/{d.day}/{d.strftime('%y')}"
+
+
+def normalize_plan_name_case(name: str) -> str:
+    """Convert ALL-CAPS plan names to normal title/sentence case while preserving acronyms (§4.2)."""
+    cleaned = " ".join(name.strip().split())
+    if not cleaned:
+        return ""
+    tokens = cleaned.split(" ")
+    out: list[str] = []
+    for tok in tokens:
+        stripped = tok.strip("(),-/")
+        if stripped.upper() in ALLOWED_ACRONYMS:
+            # Preserve punctuation around acronym
+            out.append(re.sub(re.escape(stripped), stripped.upper(), tok, count=1))
+        elif stripped.isupper() and len(stripped) > 1:
+            out.append(tok.title())
+        else:
+            out.append(tok)
+    return " ".join(out)
+
+
+def classify_tab_insurer(tab_insurer: str | None) -> str:
+    """Classify input insurer per §0 routing rules.
+
+    Returns:
+      - 'eyemed': EyeMed, Humana Vision, Anthem Blue View, Microsoft General, or blank
+      - 'aetna_check_eyemed_first': TAB says Aetna (check EyeMed first; if not found -> out of scope)
+      - 'out_of_scope': VSP, Spectera, Superior, Davis, MetLife, Eyefinity
+    """
+    if not tab_insurer or not tab_insurer.strip():
+        return "eyemed"
+    lowered = tab_insurer.strip().lower()
+    if "aetna" in lowered:
+        return "aetna_check_eyemed_first"
+    for keyword in OUT_OF_SCOPE_ASSIGNMENT_INSURERS:
+        if keyword in lowered:
+            return "out_of_scope"
+    return "eyemed"
+
+
+def is_already_verified(patient: PatientInput) -> bool:
+    """Detect §3.17: patient is already Approved in TAB with a dated EM note."""
+    if not patient.existing_tab_status or not patient.existing_note:
+        return False
+    if patient.existing_tab_status.strip().lower() != "approved":
+        return False
+    return bool(ALREADY_VERIFIED_NOTE_RE.search(patient.existing_note))
+
+
+def is_occupational_plan(plan_name: str, benefit_level: str | None = None) -> bool:
+    """Detect §2.4 / §3.18 occupational or VDT computer-vision plans to ignore completely."""
+    combined = f"{plan_name or ''} {benefit_level or ''}"
+    return bool(OCCUPATIONAL_KEYWORDS_RE.search(combined))
+
+
+def is_out_of_state_address(address: str | None, home_state: str = "CA") -> bool:
+    """Return True if member address is outside California (§2.3, §3.15)."""
+    if not address or not address.strip():
+        return False
+    upper = address.strip().upper()
+    home = home_state.upper()
+
+    # Match ', ST 12345' or ' ST 12345' or trailing ', ST' / ' ST'
+    state_zip_match = re.search(
+        r"(?:,\s*|\s+)([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?\b|\s*$)", upper
+    )
+    if state_zip_match:
+        st = state_zip_match.group(1)
+        if st in US_STATE_ABBREVS:
+            return st != home
+
+    if "CALIFORNIA" in upper and home == "CA":
+        return False
+    for state_name in US_STATE_NAMES_NON_CA:
+        if re.search(rf"\b{re.escape(state_name)}\b", upper):
+            return True
+    return False
+
+
+def _extract_first_dollar(text: str) -> int | float | None:
+    if re.search(r"\bcovered\s+in\s+full\b|\bno\s+copay\b", text, re.IGNORECASE):
+        return 0
+    m = re.search(r"\$\s*(\d+(?:\.\d+)?)", text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return int(val) if val.is_integer() else val
+
+
+def parse_exam_text(
+    text: str,
+    eligible: bool | None = None,
+    frequency: str | None = None,
+    next_eligible: str | date | None = None,
+) -> ExamBenefit:
+    """Parse raw Exam benefit text from the EyeMed Routine tab."""
+    lower = text.lower()
+    if eligible is None:
+        eligible = not bool(
+            re.search(r"\bnot\s+eligible\b|\bineligible\b|\binactive\b", lower)
+        )
+    next_dt = parse_date(next_eligible)
+    if next_dt is None and not eligible:
+        m_dt = re.search(r"(\d{1,2}/\d{1,2}/\d{2,4})", text)
+        if m_dt:
+            next_dt = parse_date(m_dt.group(1))
+    copay = _extract_first_dollar(text)
+    return ExamBenefit(
+        eligible=eligible,
+        copay=copay,
+        frequency=frequency,
+        next_eligible=next_dt,
+    )
+
+
+def parse_cle_text(standard_text: str, premium_text: str) -> ClFitBenefit:
+    """Parse Contact Lens Fit (CLE) standard and premium strings per §2.4.
+
+    Crucial rule (§2.4):
+      - '10% off retail' means the patient pays 90% -> premium_pct = 90 (NEVER 10).
+      - '10% off retail less $55 allowance' -> premium_pct = 90, premium_allowance = 55.
+      - '$0' / 'Covered in full' on premium -> premium_copay = 0, premium_pct = None ('0/0').
+    """
+    std_copay = _extract_first_dollar(standard_text)
+    if std_copay is None:
+        m_num = re.search(r"\b(\d+(?:\.\d+)?)\b", standard_text)
+        if m_num:
+            v = float(m_num.group(1))
+            std_copay = int(v) if v.is_integer() else v
+
+    prem_pct: int | float | None = None
+    prem_allowance: int | float | None = None
+    prem_copay: int | float | None = None
+
+    # Check '<X>% off retail' -> patient pays (100 - X)%
+    m_off = re.search(r"(\d+(?:\.\d+)?)\s*%\s*off\b", premium_text, re.IGNORECASE)
+    m_of_retail = re.search(
+        r"(\d+(?:\.\d+)?)\s*%\s*of\s+(?:retail|balance)", premium_text, re.IGNORECASE
+    )
+
+    if m_off:
+        discount = float(m_off.group(1))
+        patient_pays = 100.0 - discount
+        prem_pct = int(patient_pays) if patient_pays.is_integer() else patient_pays
+        m_less = re.search(
+            r"(?:less|minus|-)\s*\$\s*(\d+(?:\.\d+)?)", premium_text, re.IGNORECASE
+        )
+        if not m_less:
+            m_less = re.search(
+                r"\$\s*(\d+(?:\.\d+)?)\s*allowance", premium_text, re.IGNORECASE
+            )
+        if m_less:
+            allow_v = float(m_less.group(1))
+            prem_allowance = int(allow_v) if allow_v.is_integer() else allow_v
+    elif m_of_retail:
+        pct_v = float(m_of_retail.group(1))
+        prem_pct = int(pct_v) if pct_v.is_integer() else pct_v
+        m_less = re.search(
+            r"(?:less|minus|-)\s*\$\s*(\d+(?:\.\d+)?)", premium_text, re.IGNORECASE
+        )
+        if m_less:
+            allow_v = float(m_less.group(1))
+            prem_allowance = int(allow_v) if allow_v.is_integer() else allow_v
+    else:
+        prem_copay = _extract_first_dollar(premium_text)
+
+    return ClFitBenefit(
+        standard_copay=std_copay,
+        premium_pct=prem_pct,
+        premium_allowance=prem_allowance,
+        premium_copay=prem_copay,
+    )
+
+
+def parse_frame_text(
+    text: str,
+    eligible: bool = True,
+    next_eligible: str | date | None = None,
+) -> FrameBenefit:
+    """Parse Frame benefit text (§2.3 & §2.4)."""
+    next_dt = parse_date(next_eligible)
+    m_allow = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*allowance", text, re.IGNORECASE)
+    m_copay = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*copay", text, re.IGNORECASE)
+    m_over = re.search(
+        r"(\d+(?:\.\d+)?)\s*%\s*off\s+balance", text, re.IGNORECASE
+    )
+
+    allowance: int | float | None = None
+    if m_allow:
+        v = float(m_allow.group(1))
+        allowance = int(v) if v.is_integer() else v
+
+    copay: int | float | None = 0
+    if m_copay:
+        v = float(m_copay.group(1))
+        copay = int(v) if v.is_integer() else v
+
+    over_pct: int | float | None = None
+    if m_over:
+        v = float(m_over.group(1))
+        over_pct = int(v) if v.is_integer() else v
+
+    discount_only: str | None = None
+    if allowance is None:
+        m_disc = re.search(r"(\d+\s*%\s*off\s+retail)", text, re.IGNORECASE)
+        if m_disc:
+            discount_only = m_disc.group(1).lower()
+
+    return FrameBenefit(
+        allowance=allowance,
+        copay=copay,
+        over_allowance_pct=over_pct,
+        discount_only_text=discount_only,
+        eligible=eligible,
+        next_eligible=next_dt,
+    )
+
+
+def parse_sv_text(
+    text: str,
+    eligible: bool = True,
+    next_eligible: str | date | None = None,
+) -> SvBenefit:
+    """Parse Single Vision (SV) lens benefit text."""
+    copay = _extract_first_dollar(text)
+    discount_only: str | None = None
+    if copay is None:
+        m_disc = re.search(r"(\d+\s*%\s*off\s+retail)", text, re.IGNORECASE)
+        if m_disc:
+            discount_only = m_disc.group(1).lower()
+    return SvBenefit(
+        copay=copay,
+        discount_only_text=discount_only,
+        eligible=eligible,
+        next_eligible=parse_date(next_eligible),
+    )
+
+
+def parse_contacts_text(
+    text: str,
+    conventional: str | None = None,
+    disposable: str | None = None,
+    medically_necessary: str | None = None,
+    eligible: bool = True,
+    next_eligible: str | date | None = None,
+) -> ContactsBenefit:
+    """Parse Contact Lenses (CLS) benefit text (§2.3 & §2.4)."""
+    combined = " ".join(
+        part for part in (text, conventional, disposable) if part
+    )
+    jnj = bool(
+        re.search(
+            r"\b(?:j\s*&\s*j|johnson\s*&\s*johnson)\b.*\bcovered\b|\bannual\s+supply\s+of\s+j\s*&\s*j\b",
+            combined,
+            re.IGNORECASE,
+        )
+    )
+    m_allow = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*allowance", combined, re.IGNORECASE)
+    allowance: int | float | None = None
+    if m_allow:
+        v = float(m_allow.group(1))
+        allowance = int(v) if v.is_integer() else v
+
+    m_copay = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*copay", combined, re.IGNORECASE)
+    copay: int | float | None = 0
+    if m_copay:
+        v = float(m_copay.group(1))
+        copay = int(v) if v.is_integer() else v
+
+    return ContactsBenefit(
+        allowance=allowance,
+        copay=copay,
+        conventional=conventional,
+        disposable=disposable,
+        medically_necessary=medically_necessary,
+        jnj_covered=jnj,
+        eligible=eligible,
+        next_eligible=parse_date(next_eligible),
+    )
+
+
+def _norm_name(s: str) -> str:
+    return re.sub(r"[^a-z0-9 ]+", "", s.strip().lower())
+
+
+def _first_name_compatible(tab_first: str, portal_first: str) -> bool:
+    """Check if portal first name matches TAB first name, accounting for §3.11 two first names.
+
+    Example (§3.11): TAB has 'Tiffany', portal has 'TIFFANY UYEN' -> True.
+    Family twin case: TAB has 'Tiffany', portal has 'BRIAN' -> False.
+    """
+    tf = _norm_name(tab_first)
+    pf = _norm_name(portal_first)
+    if not tf or not pf:
+        return False
+    if tf == pf:
+        return True
+    tf_tokens = tf.split()
+    pf_tokens = pf.split()
+    # First token matches, or one full string is a token-prefix of the other
+    if tf_tokens[0] == pf_tokens[0]:
+        return True
+    if pf.startswith(tf + " ") or tf.startswith(pf + " "):
+        return True
+    return False
+
+
+def filter_matching_rows(
+    patient: PatientInput,
+    rows: list[SearchRowSummary],
+) -> tuple[list[SearchRowSummary], list[str]]:
+    """Filter portal search rows for this patient (§2.1, §2.2, §2.4, §3.7, §3.10, §3.11).
+
+    Rules enforced:
+      - Last name on portal record MUST match patient's TAB last name (§2.1, §2.4, §3.11).
+      - Filter out family members with different DOBs or different first names (§3.7).
+      - If a row matches first+last name (or member ID) with a DIFFERENT DOB and no row
+        matches TAB DOB -> report 'dob_mismatch' (§3.10).
+    """
+    target_last = _norm_name(patient.last_name)
+    exact_matches: list[SearchRowSummary] = []
+    dob_mismatch_candidates: list[SearchRowSummary] = []
+    last_name_mismatch_seen = False
+
+    for row in rows:
+        row_last = _norm_name(row.last_name)
+        if row_last != target_last:
+            if (
+                patient.member_id
+                and row.member_id
+                and row.member_id.strip() == patient.member_id.strip()
+            ):
+                last_name_mismatch_seen = True
+            continue
+
+        # Last name matches. Check DOB and first name (against family members / twins).
+        first_ok = _first_name_compatible(patient.first_name, row.first_name)
+        if row.dob == patient.dob:
+            if first_ok:
+                exact_matches.append(row)
+        else:
+            # Different DOB: if first name ALSO matches (same person, wrong DOB in TAB/portal),
+            # record as potential DOB mismatch (§3.10); otherwise it's a family member (§3.7).
+            if first_ok:
+                dob_mismatch_candidates.append(row)
+
+    flags: list[str] = []
+    if exact_matches:
+        return exact_matches, flags
+
+    if dob_mismatch_candidates:
+        flags.append("dob_mismatch")
+        return [], flags
+
+    if last_name_mismatch_seen:
+        flags.append("last_name_mismatch")
+
+    return [], flags
+
+
+def parse_portal_member_name(full_name: str) -> tuple[str, str]:
+    """Parse EyeMed portal display name into `(first_name, last_name)`.
+
+    Handles `'LAST, FIRST'`, `'LAST, FIRST MIDDLE'` (e.g. `'TRAN, TIFFANY UYEN'` ->
+    `('TIFFANY UYEN', 'TRAN')` per §3.11), and space-separated `'FIRST LAST'`.
+    """
+    cleaned = " ".join((full_name or "").strip().split())
+    if not cleaned:
+        return "", ""
+    if "," in cleaned:
+        last_part, first_part = cleaned.split(",", 1)
+        return first_part.strip(), last_part.strip()
+    parts = cleaned.split(" ")
+    if len(parts) == 1:
+        return parts[0], ""
+    return " ".join(parts[:-1]), parts[-1]
+
+
+def _parse_elig_flag(text: str) -> bool | None:
+    low = " ".join((text or "").strip().lower().split())
+    if not low:
+        return None
+    if low in {"yes", "eligible", "true", "active", "y"}:
+        return True
+    if low in {"no", "not eligible", "ineligible", "false", "inactive", "n"}:
+        return False
+    if "not eligible" in low or "ineligible" in low or "inactive" in low:
+        return False
+    if "eligible" in low or low.startswith("yes"):
+        return True
+    return None
+
+
+def _parse_optional_portal_date(text: str | None) -> date | None:
+    if not text:
+        return None
+    cleaned = " ".join(text.strip().split())
+    if not cleaned or cleaned.lower() in {"n/a", "na", "none", "-", "--"}:
+        return None
+    m = re.search(r"(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})", cleaned)
+    if not m:
+        return None
+    return parse_date(m.group(1))
+
+
+def _classify_elig_service(service_name: str) -> str | None:
+    low = " ".join((service_name or "").strip().lower().split())
+    if not low:
+        return None
+    if "fit" in low or "follow" in low or "cle" in low:
+        return "cle"
+    if "contact" in low or "cls" in low:
+        return "contacts"
+    if "frame" in low:
+        return "frame"
+    if "single vision" in low or "lens" in low or "spectacle" in low:
+        return "sv"
+    if "exam" in low:
+        return "exam"
+    return None
+
+
+def parse_eyemed_detail_tables(
+    info_map: dict[str, str],
+    elig_rows: list[dict[str, str]],
+    benefits_rows: list[tuple[str, str]],
+    declining_rows: list[dict[str, str]],
+    *,
+    medical_tab_present: bool,
+    additional_purchase_tab_present: bool,
+    fallback_member_id: str = "",
+    fallback_plan_name: str = "",
+) -> PlanBenefit:
+    """Parse live EyeMed Member Details DOM tables into a PlanBenefit (§2.3, §2.4, §3).
+
+    Raises ValueError if the Routine tab tables lack an identifiable Exam benefit
+    and the plan is not inactive (so the caller records `needs_review` instead of guessing).
+    """
+    norm_info: dict[str, str] = {}
+    for k, v in info_map.items():
+        nk = " ".join(k.strip().rstrip(":").lower().split())
+        if nk:
+            norm_info[nk] = " ".join((v or "").strip().split())
+
+    member_id = norm_info.get("member id") or fallback_member_id
+    group = norm_info.get("group") or norm_info.get("group name") or None
+    plan_name = (
+        norm_info.get("plan name")
+        or norm_info.get("plan")
+        or group
+        or fallback_plan_name
+        or "EyeMed Plan"
+    )
+    network_access = norm_info.get("network") or norm_info.get("network access") or None
+    benefit_level = norm_info.get("benefit level") or None
+    subscriber = norm_info.get("responsible member") or norm_info.get("subscriber") or None
+    member_address = norm_info.get("address") or norm_info.get("member address") or None
+    status_val = norm_info.get("status") or norm_info.get("plan status") or ""
+
+    # 1. Service Eligibility table (#facetsElig)
+    elig_map: dict[str, dict[str, Any]] = {}
+    inactive_markers = 0
+    for row in elig_rows:
+        cat = _classify_elig_service(row.get("service", ""))
+        elig_str = row.get("eligible", "")
+        if "inactive" in elig_str.lower():
+            inactive_markers += 1
+        if not cat:
+            continue
+        elig_bool = _parse_elig_flag(elig_str)
+        next_dt = _parse_optional_portal_date(row.get("next_date"))
+        freq = " ".join((row.get("frequency") or "").strip().split()) or None
+        # Prefer first match (or overwrite only if existing had None eligibility)
+        if cat not in elig_map or elig_map[cat]["eligible"] is None:
+            elig_map[cat] = {
+                "eligible": elig_bool,
+                "next_date": next_dt,
+                "frequency": freq,
+                "raw": elig_str,
+            }
+
+    plan_inactive = (
+        "inactive" in status_val.lower()
+        or "inactive" in (benefit_level or "").lower()
+        or (len(elig_rows) > 0 and inactive_markers == len(elig_rows))
+    )
+
+    # 2. Member Benefits tables (.member-benefits-table: Vision Care Services / In-Network Member Cost)
+    exam_cost_text: str | None = None
+    retinal_imaging: int | float | None = 39
+    cle_std_text = ""
+    cle_prem_text = ""
+    frame_cost_text: str | None = None
+    sv_cost_text: str | None = None
+    cls_texts: list[str] = []
+    cls_conventional: str | None = None
+    cls_disposable: str | None = None
+    cls_med_necessary: str | None = None
+
+    for svc_label, cost_text in benefits_rows:
+        lbl = " ".join((svc_label or "").strip().lower().split())
+        cost = " ".join((cost_text or "").strip().split())
+        if not lbl:
+            continue
+
+        if "retinal" in lbl or "optos" in lbl:
+            optos_val = _extract_first_dollar(cost)
+            if optos_val is not None:
+                retinal_imaging = optos_val
+            continue
+
+        if "fit" in lbl or "follow" in lbl:
+            if "standard" in lbl and not cle_std_text:
+                cle_std_text = cost
+            elif "premium" in lbl and not cle_prem_text:
+                cle_prem_text = cost
+            continue
+
+        if "exam" in lbl and not any(
+            ex in lbl for ex in ("dilation", "diabetic", "medical", "contact", "follow", "fit")
+        ):
+            if exam_cost_text is None:
+                exam_cost_text = cost
+            continue
+
+        if ("frame" in lbl) and "contact" not in lbl:
+            if frame_cost_text is None:
+                frame_cost_text = cost
+            continue
+
+        if "single vision" in lbl and "contact" not in lbl:
+            if sv_cost_text is None:
+                sv_cost_text = cost
+            continue
+
+        if "conventional" in lbl:
+            cls_conventional = cost
+            cls_texts.append(cost)
+            continue
+        if "disposable" in lbl:
+            cls_disposable = cost
+            cls_texts.append(cost)
+            continue
+        if "medically necessary" in lbl:
+            cls_med_necessary = cost
+            continue
+        if "contact lens" in lbl or "j&j" in lbl or "johnson & johnson" in lbl:
+            cls_texts.append(cost)
+
+    # 3. Declining Balance Package table
+    declining_balance: DecliningBalance | None = None
+    if declining_rows:
+        drow = declining_rows[0]
+        pkg_name = drow.get("package", "")
+        starting = _extract_first_dollar(drow.get("starting", ""))
+        remaining = _extract_first_dollar(drow.get("remaining", ""))
+        db_date = _parse_optional_portal_date(drow.get("eligible_date"))
+        if db_date is None and remaining is not None and remaining <= 0:
+            for cat in ("frame", "sv", "contacts"):
+                if cat in elig_map and elig_map[cat].get("next_date") is not None:
+                    db_date = elig_map[cat]["next_date"]
+                    break
+        pkg_low = pkg_name.lower()
+        shared_cle = bool(
+            ("fit" in pkg_low or "cle" in pkg_low or "contact" in pkg_low)
+            and ("material" in pkg_low or "frame" in pkg_low or "combined" in pkg_low or "all" in pkg_low)
+        )
+        if starting is not None or remaining is not None:
+            declining_balance = DecliningBalance(
+                starting=starting,
+                remaining=remaining,
+                eligible_date=db_date,
+                shared_with_cle=shared_cle,
+            )
+
+    # 4. Validate and assemble ExamBenefit (never guess an exam value!)
+    exam_elig_entry = elig_map.get("exam")
+    if plan_inactive:
+        exam = ExamBenefit(
+            eligible=False,
+            copay=_extract_first_dollar(exam_cost_text or ""),
+            frequency=exam_elig_entry.get("frequency") if exam_elig_entry else None,
+            next_eligible=None,
+        )
+    else:
+        if exam_elig_entry is None and exam_cost_text is None:
+            raise ValueError(
+                "Routine tab missing both Exam eligibility row and Exam benefit cost row."
+            )
+        exam_elig_bool = (
+            exam_elig_entry["eligible"] if exam_elig_entry is not None else None
+        )
+        exam_freq = exam_elig_entry["frequency"] if exam_elig_entry else None
+        exam_next = exam_elig_entry["next_date"] if exam_elig_entry else None
+        exam = parse_exam_text(
+            exam_cost_text or (exam_elig_entry["raw"] if exam_elig_entry else ""),
+            eligible=exam_elig_bool,
+            frequency=exam_freq,
+            next_eligible=exam_next,
+        )
+        if exam.eligible and exam.copay is None:
+            raise ValueError(
+                "Exam is marked eligible but copay could not be parsed from benefits table."
+            )
+
+    # 5. Assemble CLE, Frame, SV, Contacts
+    cl_fit: ClFitBenefit | None = None
+    if cle_std_text or cle_prem_text:
+        cl_fit = parse_cle_text(cle_std_text, cle_prem_text)
+        if "cle" in elig_map:
+            if elig_map["cle"]["eligible"] is not None:
+                cl_fit.eligible = elig_map["cle"]["eligible"]
+            cl_fit.next_eligible = elig_map["cle"]["next_date"]
+
+    frame: FrameBenefit | None = None
+    if frame_cost_text is not None:
+        f_info = elig_map.get("frame", {})
+        f_elig = True if f_info.get("eligible") is None else bool(f_info["eligible"])
+        frame = parse_frame_text(
+            frame_cost_text,
+            eligible=f_elig,
+            next_eligible=f_info.get("next_date"),
+        )
+
+    sv: SvBenefit | None = None
+    if sv_cost_text is not None:
+        s_info = elig_map.get("sv", {})
+        s_elig = True if s_info.get("eligible") is None else bool(s_info["eligible"])
+        sv = parse_sv_text(
+            sv_cost_text,
+            eligible=s_elig,
+            next_eligible=s_info.get("next_date"),
+        )
+
+    contacts: ContactsBenefit | None = None
+    if cls_texts or cls_conventional or cls_disposable or cls_med_necessary:
+        c_info = elig_map.get("contacts", {})
+        c_elig = True if c_info.get("eligible") is None else bool(c_info["eligible"])
+        contacts = parse_contacts_text(
+            " ".join(cls_texts),
+            conventional=cls_conventional,
+            disposable=cls_disposable,
+            medically_necessary=cls_med_necessary,
+            eligible=c_elig,
+            next_eligible=c_info.get("next_date"),
+        )
+
+    return PlanBenefit(
+        plan_name=plan_name,
+        member_id=member_id,
+        group=group,
+        network_access=network_access,
+        benefit_level=benefit_level,
+        subscriber=subscriber,
+        member_address=member_address,
+        plan_inactive=plan_inactive,
+        exam=exam,
+        cl_fit=cl_fit,
+        frame=frame,
+        sv=sv,
+        contacts=contacts,
+        retinal_imaging=retinal_imaging,
+        declining_balance=declining_balance,
+        medical_tab_present=medical_tab_present,
+        additional_purchase_tab_present=additional_purchase_tab_present,
+    )

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Eppointments Plus — Sample Schedule</title>
+  <style>
+    body { font-family: Arial, sans-serif; font-size: 12px; }
+    table { border-collapse: collapse; }
+    td, th { border: 1px solid #999; padding: 3px 6px; }
+    td.a0 { background-color: rgb(255, 0, 0); color: #fff; }
+    td.a1 { background-color: rgb(153, 0, 0); color: #fff; }
+    td.a5 { background-color: rgb(0, 204, 0); color: #000; }
+    td.ev { background-color: rgb(255, 255, 102); color: #000; }
+    td.t0 { background-color: rgb(193, 222, 251); color: #000; }
+    td.em { background-color: rgb(255, 255, 255); color: #000; }
+  </style>
+</head>
+<body>
+  <table class="filter-table">
+    <tr>
+      <td>
+        <select name="clinicId">
+          <option value="TG9669" selected>TG9669 Dr. David Nguyen and Associates</option>
+        </select>
+      </td>
+      <td>
+        <input type="text" name="appDate" value="12/01/2026" />
+        <input type="button" name="button" value="go" onclick="loadSampleDate()" />
+      </td>
+    </tr>
+  </table>
+
+  <table class="schedule-table table-bold-header" id="sample-grid">
+    <thead>
+      <tr class="fixed-header">
+        <td class="header">Time</td>
+        <td>D. Nguyen</td>
+        <td>D. Nguyen</td>
+        <td>N. Notes</td>
+        <td>Next EE</td>
+        <td class="time">Time</td>
+      </tr>
+    </thead>
+    <tbody id="grid-body"></tbody>
+  </table>
+
+  <script>
+    function dateSeed(mmddyyyy) {
+      const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec((mmddyyyy || "").trim());
+      if (!m) return 1000;
+      return parseInt(m[1], 10) * 100 + parseInt(m[2], 10);
+    }
+
+    function renderGrid(mmddyyyy) {
+      const prefix = dateSeed(mmddyyyy);
+      const tbody = document.getElementById("grid-body");
+      const rows = [
+        {
+          time: "09:00 AM",
+          exam: { cls: "ev", html: '<a href="javascript:edit(\'r\', 9001)">No Doctor</a>' },
+          check: { cls: "t0", html: '<a href="javascript:appt(1,2)">(ck)</a>' },
+          notes: { cls: "em", html: '<a href="javascript:event(1,3)">(e)</a>' }
+        },
+        {
+          time: "10:10 AM",
+          exam: { cls: "a1", html: `<a href="javascript:edit('a', ${prefix}01)">Sample Slot A (EP)</a>` },
+          check: { cls: "t0", html: '<a href="javascript:appt(2,2)">(ck)</a>' },
+          notes: { cls: "em", html: '<a href="javascript:event(2,3)">(e)</a>' }
+        },
+        {
+          time: "10:20 AM",
+          exam: { cls: "a1", html: `<a href="javascript:edit('a', ${prefix}01)"></a>` },
+          check: { cls: "em", html: '' },
+          notes: { cls: "em", html: '' }
+        },
+        {
+          time: "10:30 AM",
+          exam: { cls: "a0", html: `<a href="javascript:edit('a', ${prefix}02)">Sample Slot B (NP)</a>` },
+          check: { cls: "a1", html: `<a href="javascript:edit('a', ${prefix}03)">Sample Check C (CL CK)</a>` },
+          notes: { cls: "ev", html: `<a href="javascript:edit('e', ${prefix}99)">Sample Note Event</a>` }
+        },
+        {
+          time: "10:40 AM",
+          exam: { cls: "a0", html: `<a href="javascript:edit('a', ${prefix}02)"></a>` },
+          check: { cls: "em", html: '' },
+          notes: { cls: "em", html: '' }
+        },
+        {
+          time: "11:20 AM",
+          exam: { cls: "t0", html: '<a href="javascript:appt(6,1)">(a)</a>' },
+          check: { cls: "t0", html: '<a href="javascript:appt(6,2)">(ck)</a>' },
+          notes: { cls: "em", html: '<a href="javascript:event(6,3)">(e)</a>' }
+        },
+        {
+          time: "11:30 AM",
+          exam: { cls: "em", html: '<a href="javascript:appt(7,1)">(a)</a>' },
+          check: { cls: "em", html: '' },
+          notes: { cls: "em", html: '' }
+        }
+      ];
+
+      tbody.innerHTML = rows.map(r => `
+        <tr>
+          <td class="header">${r.time}</td>
+          <td class="${r.exam.cls}">${r.exam.html}</td>
+          <td class="${r.check.cls}">${r.check.html}</td>
+          <td class="${r.notes.cls}">${r.notes.html}</td>
+          <td class="em"></td>
+          <td class="time">${r.time}</td>
+        </tr>
+      `).join("");
+    }
+
+    function loadSampleDate() {
+      const inp = document.querySelector("input[name='appDate']");
+      renderGrid(inp ? inp.value : "12/01/2026");
+    }
+
+    renderGrid("12/01/2026");
+  </script>
+</body>
+</html>

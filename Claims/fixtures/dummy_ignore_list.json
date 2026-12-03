@@ -1,0 +1,12 @@
+{
+  "entries": [
+    {
+      "patient": "Baker, Bob",
+      "dos": "2026-11-19",
+      "rev_invoice": "344000004",
+      "reason": "Demo ignore entry — accepted variance",
+      "date": "2026-12-01",
+      "category": "demo_ignored"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+Invoice #,Patient,DOS,Status,Active,Payer,CPT,Balance Due,Write-off,Total,Gender,Subscriber,Secondary Insurance
+344000001,"Doe, Jane",2026-11-20,Pending,Yes,VSP,92014,$45.00,-$55.00,$100.00,Female,,No
+344000002,"Smith, John",2026-11-20,Pending,Yes,VSP,92004,$45.00,-$55.00,$100.00,Male,,No
+344000003,"Roe, Alice",2026-11-18,Pending,Yes,Spectera,92014,$40.00,-$60.00,$100.00,Female,,No
+344000004,"Baker, Bob",2026-11-19,Pending,Yes,VSP,92004,$45.00,-$55.00,$100.00,Male,,No

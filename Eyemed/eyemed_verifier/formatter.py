@@ -1,0 +1,553 @@
+"""Exact EyeMed note shorthand formatter and verification evaluator (§2.4, §3, §4.2, §4.3)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date
+from typing import Any
+
+from .models import (
+    ClFitBenefit,
+    PatientInput,
+    PlanBenefit,
+    VerificationResult,
+)
+from .parsers import (
+    classify_tab_insurer,
+    format_future_eligible_date,
+    format_verification_date,
+    is_already_verified,
+    is_occupational_plan,
+    is_out_of_state_address,
+    normalize_plan_name_case,
+)
+
+
+def _num_str(val: int | float | None, default: int = 0) -> str:
+    if val is None:
+        return str(default)
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return str(val)
+
+
+@dataclass(slots=True)
+class _MaterialItem:
+    kind: str  # 'F', 'F/CLS', 'SV', 'CLS'
+    token: str
+    allowance_amount: int | float | None
+    eligible: bool
+    next_eligible: date | None
+
+
+def format_cle_token(cl_fit: ClFitBenefit) -> str:
+    """Format CLE segment token, e.g. 'CLE 0/90%-55', 'CLE 40/90%', or 'CLE 0/0' (§2.4)."""
+    std = _num_str(cl_fit.standard_copay, default=0)
+    if cl_fit.premium_pct is not None:
+        prem = f"{_num_str(cl_fit.premium_pct)}%"
+        if cl_fit.premium_allowance is not None and cl_fit.premium_allowance > 0:
+            prem = f"{prem}-{_num_str(cl_fit.premium_allowance)}"
+    elif cl_fit.premium_copay is not None:
+        prem = _num_str(cl_fit.premium_copay)
+    else:
+        prem = "0"
+
+    token = f"CLE {std}/{prem}"
+    if not cl_fit.eligible and cl_fit.next_eligible is not None:
+        token = f"{token} eligible {format_future_eligible_date(cl_fit.next_eligible)}"
+    return token
+
+
+def _apply_declining_balance_zero_rule(plan: PlanBenefit) -> PlanBenefit:
+    """Apply §3.14: if declining balance has $0 remaining + future eligible date,
+    materials are not eligible until that date (do not write allowance as available today).
+    """
+    db = plan.declining_balance
+    if (
+        db is None
+        or db.remaining is None
+        or db.remaining > 0
+        or db.eligible_date is None
+    ):
+        return plan
+
+    future_dt = db.eligible_date
+    new_frame = (
+        replace(plan.frame, eligible=False, next_eligible=future_dt)
+        if plan.frame and plan.frame.eligible
+        else plan.frame
+    )
+    new_sv = (
+        replace(plan.sv, eligible=False, next_eligible=future_dt)
+        if plan.sv and plan.sv.eligible
+        else plan.sv
+    )
+    new_contacts = (
+        replace(plan.contacts, eligible=False, next_eligible=future_dt)
+        if plan.contacts and plan.contacts.eligible
+        else plan.contacts
+    )
+    return replace(plan, frame=new_frame, sv=new_sv, contacts=new_contacts)
+
+
+def _build_material_items(
+    plan: PlanBenefit,
+    *,
+    combine_equal_frame_cls: bool = True,
+) -> list[_MaterialItem]:
+    items: list[_MaterialItem] = []
+
+    if plan.frame is not None:
+        if plan.frame.allowance is not None:
+            items.append(
+                _MaterialItem(
+                    kind="F",
+                    token=f"F{_num_str(plan.frame.allowance)}",
+                    allowance_amount=plan.frame.allowance,
+                    eligible=plan.frame.eligible,
+                    next_eligible=plan.frame.next_eligible,
+                )
+            )
+        elif plan.frame.discount_only_text:
+            items.append(
+                _MaterialItem(
+                    kind="F",
+                    token=f"F{plan.frame.discount_only_text.strip()}",
+                    allowance_amount=None,
+                    eligible=plan.frame.eligible,
+                    next_eligible=plan.frame.next_eligible,
+                )
+            )
+
+    if plan.sv is not None:
+        if plan.sv.copay is not None:
+            items.append(
+                _MaterialItem(
+                    kind="SV",
+                    token=f"SV{_num_str(plan.sv.copay)}",
+                    allowance_amount=None,
+                    eligible=plan.sv.eligible,
+                    next_eligible=plan.sv.next_eligible,
+                )
+            )
+        elif plan.sv.discount_only_text:
+            items.append(
+                _MaterialItem(
+                    kind="SV",
+                    token=f"SV{plan.sv.discount_only_text.strip()}",
+                    allowance_amount=None,
+                    eligible=plan.sv.eligible,
+                    next_eligible=plan.sv.next_eligible,
+                )
+            )
+
+    if plan.contacts is not None:
+        if plan.contacts.jnj_covered:
+            items.append(
+                _MaterialItem(
+                    kind="CLS",
+                    token="CLS J&J covered",
+                    allowance_amount=None,
+                    eligible=plan.contacts.eligible,
+                    next_eligible=plan.contacts.next_eligible,
+                )
+            )
+        elif plan.contacts.allowance is not None:
+            items.append(
+                _MaterialItem(
+                    kind="CLS",
+                    token=f"CLS{_num_str(plan.contacts.allowance)}",
+                    allowance_amount=plan.contacts.allowance,
+                    eligible=plan.contacts.eligible,
+                    next_eligible=plan.contacts.next_eligible,
+                )
+            )
+
+    # §2.4: Same amount for frame and CLS -> combine as 'F/CLS150.' instead of 'F150. CLS150.'
+    # Only combine when both have identical numeric allowance AND identical eligibility state.
+    if combine_equal_frame_cls:
+        f_idx = next((i for i, it in enumerate(items) if it.kind == "F"), None)
+        c_idx = next((i for i, it in enumerate(items) if it.kind == "CLS"), None)
+        if f_idx is not None and c_idx is not None:
+            f_it = items[f_idx]
+            c_it = items[c_idx]
+            if (
+                f_it.allowance_amount is not None
+                and c_it.allowance_amount is not None
+                and float(f_it.allowance_amount) == float(c_it.allowance_amount)
+                and f_it.eligible == c_it.eligible
+                and f_it.next_eligible == c_it.next_eligible
+            ):
+                items[f_idx] = _MaterialItem(
+                    kind="F/CLS",
+                    token=f"F/CLS{_num_str(f_it.allowance_amount)}",
+                    allowance_amount=f_it.allowance_amount,
+                    eligible=f_it.eligible,
+                    next_eligible=f_it.next_eligible,
+                )
+                items.pop(c_idx)
+
+    return items
+
+
+def _render_material_segments(items: list[_MaterialItem]) -> list[str]:
+    """Render material items, grouping items that share the exact same future eligibility date (§4.2)."""
+    segments: list[str] = []
+    consumed: set[int] = set()
+
+    for idx, item in enumerate(items):
+        if idx in consumed:
+            continue
+        if item.eligible:
+            segments.append(item.token)
+            consumed.add(idx)
+        elif item.next_eligible is not None:
+            # Group all items sharing this exact future date in canonical order
+            same_date_indices = [
+                j
+                for j in range(idx, len(items))
+                if j not in consumed
+                and not items[j].eligible
+                and items[j].next_eligible == item.next_eligible
+            ]
+            combined_tokens = ", ".join(items[j].token for j in same_date_indices)
+            segments.append(
+                f"{combined_tokens} eligible {format_future_eligible_date(item.next_eligible)}"
+            )
+            consumed.update(same_date_indices)
+        else:
+            segments.append(f"{item.token} not eligible")
+            consumed.add(idx)
+
+    return segments
+
+
+def format_plan_segments(
+    plan: PlanBenefit,
+    *,
+    combine_equal_frame_cls: bool = True,
+) -> list[str]:
+    """Build ordered segments for a single plan (without leading date/EM/plan name or trailing -D)."""
+    effective_plan = _apply_declining_balance_zero_rule(plan)
+
+    # §3.4: Inactive plan with no renewal date
+    if effective_plan.plan_inactive:
+        segs = ["not eligible"]
+        if effective_plan.member_id and effective_plan.member_id.strip():
+            segs.append(f"ID {effective_plan.member_id.strip()}")
+        return segs
+
+    mat_items = _build_material_items(
+        effective_plan, combine_equal_frame_cls=combine_equal_frame_cls
+    )
+
+    # §4.2: "If both exam and materials are not eligible, write EM exam, materials eligible <date>."
+    if (
+        not effective_plan.exam.eligible
+        and effective_plan.exam.next_eligible is not None
+        and mat_items
+        and all(
+            (not m.eligible and m.next_eligible == effective_plan.exam.next_eligible)
+            for m in mat_items
+        )
+    ):
+        segs = [
+            f"exam, materials eligible {format_future_eligible_date(effective_plan.exam.next_eligible)}"
+        ]
+        if effective_plan.medical_tab_present:
+            segs.append("Medical (diabetic) exam covered")
+        if effective_plan.member_id and effective_plan.member_id.strip():
+            segs.append(f"ID {effective_plan.member_id.strip()}")
+        return segs
+
+    segs: list[str] = []
+
+    # 1. Exam
+    if effective_plan.exam.eligible:
+        segs.append(f"E{_num_str(effective_plan.exam.copay, default=0)}")
+    elif effective_plan.exam.next_eligible is not None:
+        segs.append(
+            f"exam eligible {format_future_eligible_date(effective_plan.exam.next_eligible)}"
+        )
+    else:
+        segs.append("not eligible")
+
+    # 2. CLE (only if present; note that if exam + all materials have no dates & not eligible, omit unless dated/eligible)
+    if effective_plan.cl_fit is not None and (
+        effective_plan.exam.eligible
+        or effective_plan.exam.next_eligible is not None
+        or any(m.eligible or m.next_eligible is not None for m in mat_items)
+    ):
+        segs.append(format_cle_token(effective_plan.cl_fit))
+
+    # 3. Materials (F, SV, CLS)
+    if (
+        effective_plan.exam.eligible
+        or effective_plan.exam.next_eligible is not None
+        or any(m.eligible or m.next_eligible is not None for m in mat_items)
+    ):
+        segs.extend(_render_material_segments(mat_items))
+
+    # 4. Shared declining balance covering CLE + materials (§2.4)
+    db = effective_plan.declining_balance
+    if db is not None and db.shared_with_cle:
+        amt = db.remaining if db.remaining is not None else db.starting
+        if amt is not None and amt > 0:
+            segs.append(f"CLE/materials combined {_num_str(amt)}")
+
+    # 5. Optos / Retinal imaging (§2.4: include ONLY if it is NOT $39)
+    if (
+        effective_plan.retinal_imaging is not None
+        and float(effective_plan.retinal_imaging) != 39.0
+    ):
+        segs.append(f"Optos {_num_str(effective_plan.retinal_imaging)}")
+
+    # 6. Medical tab (§2.3 & §4.2)
+    if effective_plan.medical_tab_present:
+        segs.append("Medical (diabetic) exam covered")
+
+    # 7. Member ID always at the very end (§2.4 & §4.2)
+    if effective_plan.member_id and effective_plan.member_id.strip():
+        segs.append(f"ID {effective_plan.member_id.strip()}")
+
+    return segs
+
+
+def format_appointment_note(
+    plans: list[PlanBenefit],
+    verification_date: date,
+    *,
+    combine_equal_frame_cls: bool = True,
+) -> str:
+    """Format the full Appointment text box note (§4.2)."""
+    verif_str = format_verification_date(verification_date)
+
+    if not plans:
+        return f"{verif_str} EM not found. -D"
+
+    if len(plans) == 1:
+        segs = format_plan_segments(
+            plans[0], combine_equal_frame_cls=combine_equal_frame_cls
+        )
+        body = ". ".join(segs)
+        return f"{verif_str} EM {body}. -D"
+
+    # Multiple plans (§4.2): primary first, each plan on its own line, plan names included.
+    lines: list[str] = []
+    for idx, plan in enumerate(plans):
+        segs = format_plan_segments(
+            plan, combine_equal_frame_cls=combine_equal_frame_cls
+        )
+        plan_label = normalize_plan_name_case(plan.plan_name)
+        body = ". ".join(segs)
+        if idx == 0:
+            lines.append(f"{verif_str} EM {plan_label} {body}. -D")
+        else:
+            lines.append(f"{plan_label} {body}. -D")
+    return "\n".join(lines)
+
+
+def format_notes_column(patient: PatientInput, plans: list[PlanBenefit]) -> str:
+    """Format the TAB third-column Notes entry (§4.2, §4.4)."""
+    initials = patient.initials
+    if not plans:
+        return f"{initials} EM not found."
+
+    eligible_plans = [
+        p for p in plans if p.exam.eligible and not p.plan_inactive
+    ]
+    if not eligible_plans:
+        return f"{initials} EM not eligible."
+
+    # §2.4 & §4.2: For multiple plans, use the lower exam copay among eligible plans
+    chosen = min(
+        eligible_plans,
+        key=lambda p: float(p.exam.copay if p.exam.copay is not None else 0),
+    )
+    copay_str = _num_str(chosen.exam.copay, default=0)
+    if chosen.cl_fit is not None:
+        return f"{initials} EM {copay_str}. {format_cle_token(chosen.cl_fit)}."
+    return f"{initials} EM {copay_str}."
+
+
+def evaluate_verification(
+    patient: PatientInput,
+    extracted_plans: list[PlanBenefit],
+    *,
+    verification_date: date,
+    search_by_id: str | None = None,
+    search_by_name_dob: bool = True,
+    pre_flags: list[str] | None = None,
+    raw_portal_text: str | None = None,
+    combine_equal_frame_cls: bool = True,
+) -> VerificationResult:
+    """Evaluate extracted plans and flags into the final §4.1 VerificationResult."""
+    dos_iso = verification_date.isoformat()
+    flags: list[str] = list(pre_flags or [])
+
+    # 1. Pre-check §3.17 already verified
+    if is_already_verified(patient):
+        return VerificationResult(
+            patient=patient.tab_display_name,
+            dob=patient.dob_iso,
+            date_of_service=dos_iso,
+            search={"by_id": None, "by_name_dob": False},
+            plans=[],
+            status="skip_already_verified",
+            tab_status=None,
+            appointment_note=None,
+            notes_column_note=None,
+            flags=flags,
+        )
+
+    # 2. Pre-check §0 out-of-scope assignment plans (VSP, Spectera, Superior, Davis, MetLife)
+    insurer_route = classify_tab_insurer(patient.tab_insurer)
+    if insurer_route == "out_of_scope":
+        if "out_of_scope_insurer" not in flags:
+            flags.append("out_of_scope_insurer")
+        return VerificationResult(
+            patient=patient.tab_display_name,
+            dob=patient.dob_iso,
+            date_of_service=dos_iso,
+            search={"by_id": None, "by_name_dob": False},
+            plans=[],
+            status="out_of_scope",
+            tab_status=None,
+            appointment_note=None,
+            notes_column_note=None,
+            flags=flags,
+        )
+
+    search_meta = {"by_id": search_by_id, "by_name_dob": search_by_name_dob}
+
+    # 3. Stop/review flags (§0, §3.10 DOB mismatch, last name mismatch, portal parse error)
+    review_blockers = {"dob_mismatch", "last_name_mismatch", "unclassifiable_portal_result", "portal_error"}
+    if any(f in review_blockers for f in flags):
+        return VerificationResult(
+            patient=patient.tab_display_name,
+            dob=patient.dob_iso,
+            date_of_service=dos_iso,
+            search=search_meta,
+            plans=[],
+            status="needs_review",
+            tab_status=None,
+            appointment_note=None,
+            notes_column_note=None,
+            flags=flags,
+            raw_portal_text=raw_portal_text,
+        )
+
+    # 4. Filter out occupational / computer-vision plans (§2.4, §3.18)
+    vision_plans = [
+        p
+        for p in extracted_plans
+        if not is_occupational_plan(p.plan_name, p.benefit_level)
+    ]
+
+    # 5. Not found (§3.2) + Aetna routing (§0)
+    if not vision_plans:
+        if insurer_route == "aetna_check_eyemed_first":
+            # §0: Only if EyeMed finds nothing is it Aetna -> OUT of scope, do NOT label EM
+            if "route_to_aetna" not in flags:
+                flags.append("route_to_aetna")
+            return VerificationResult(
+                patient=patient.tab_display_name,
+                dob=patient.dob_iso,
+                date_of_service=dos_iso,
+                search=search_meta,
+                plans=[],
+                status="out_of_scope",
+                tab_status=None,
+                appointment_note=None,
+                notes_column_note=None,
+                flags=flags,
+            )
+
+        return VerificationResult(
+            patient=patient.tab_display_name,
+            dob=patient.dob_iso,
+            date_of_service=dos_iso,
+            search=search_meta,
+            plans=[],
+            status="not_found",
+            tab_status=None,
+            appointment_note=format_appointment_note([], verification_date),
+            notes_column_note=format_notes_column(patient, []),
+            flags=flags,
+        )
+
+    # 5b. Guard §0 ("Never guess a benefit value"): eligible exam must have a parsed copay
+    if any(p.exam.eligible and not p.plan_inactive and p.exam.copay is None for p in vision_plans):
+        if "missing_exam_copay" not in flags:
+            flags.append("missing_exam_copay")
+        return VerificationResult(
+            patient=patient.tab_display_name,
+            dob=patient.dob_iso,
+            date_of_service=dos_iso,
+            search=search_meta,
+            plans=vision_plans,
+            status="needs_review",
+            tab_status=None,
+            appointment_note=None,
+            notes_column_note=None,
+            flags=flags,
+            raw_portal_text=raw_portal_text,
+        )
+
+    # 6. Check §3.9 TAB vs portal member-ID mismatch
+    id_mismatch_detail: dict[str, Any] | None = None
+    if patient.member_id and patient.member_id.strip():
+        tab_id_norm = patient.member_id.strip().lower()
+        portal_ids = [p.member_id.strip() for p in vision_plans if p.member_id]
+        if not any(pid.lower() == tab_id_norm for pid in portal_ids):
+            if "id_mismatch" not in flags:
+                flags.append("id_mismatch")
+            id_mismatch_detail = {
+                "tab_member_id": patient.member_id.strip(),
+                "portal_member_ids": portal_ids,
+            }
+
+    # 7. Check §3.15 out-of-state address
+    if any(is_out_of_state_address(p.member_address) for p in vision_plans):
+        if "out_of_state_address" not in flags:
+            flags.append("out_of_state_address")
+
+    # 8. Check §3.4 inactive plan
+    if all(p.plan_inactive for p in vision_plans):
+        if "plan_inactive" not in flags:
+            flags.append("plan_inactive")
+
+    # 9. Determine eligibility status & §3.3 returning-patient LEE flag
+    any_exam_eligible = any(
+        p.exam.eligible and not p.plan_inactive for p in vision_plans
+    )
+    if any_exam_eligible:
+        status = "eligible"
+        tab_status = "Approved"
+    else:
+        status = "not_eligible"
+        tab_status = "Declined"
+        if patient.is_returning_patient and "needs_lee_check" not in flags:
+            flags.append("needs_lee_check")
+
+    appt_note = format_appointment_note(
+        vision_plans,
+        verification_date,
+        combine_equal_frame_cls=combine_equal_frame_cls,
+    )
+    notes_col = format_notes_column(patient, vision_plans)
+
+    return VerificationResult(
+        patient=patient.tab_display_name,
+        dob=patient.dob_iso,
+        date_of_service=dos_iso,
+        search=search_meta,
+        plans=vision_plans,
+        status=status,
+        tab_status=tab_status,
+        appointment_note=appt_note,
+        notes_column_note=notes_col,
+        flags=flags,
+        id_mismatch_detail=id_mismatch_detail,
+        raw_portal_text=raw_portal_text if status == "needs_review" else None,
+    )

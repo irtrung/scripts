@@ -1,0 +1,23 @@
+# Never commit live patient inputs, outputs, browser profiles, screenshots, PDFs, or run logs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+*.env
+
+# Runtime data & PHI protection (§0 & §5)
+runs/
+logs/
+output/
+inputs/
+orders*.csv
+orders*.json
+!fixtures/dummy_orders.json
+!fixtures/dummy_stock_order.csv
+browser_state/
+screenshots/
+confirmations/
+*.pdf
+*.log
