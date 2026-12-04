@@ -977,5 +977,17 @@ class TestPlaywrightLunaDomIntegration(unittest.TestCase):
                 browser.close()
 
 
+class TestClTrialsCliPersistence(unittest.TestCase):
+    def test_cli_defaults_to_absolute_persistent_profile(self) -> None:
+        import order_cl_trials
+
+        args = order_cl_trials.build_arg_parser().parse_args([])
+        prof = Path(args.profile_dir)
+        self.assertTrue(prof.is_absolute())
+        self.assertEqual(prof, order_cl_trials.DEFAULT_PROFILE_DIR)
+        self.assertEqual(prof.parts[-3:], ("CL_Trials", "browser_state", "luna"))
+        self.assertFalse(args.fresh_session)
+
+
 if __name__ == "__main__":
     unittest.main()

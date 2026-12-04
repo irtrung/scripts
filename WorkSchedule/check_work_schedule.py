@@ -25,6 +25,8 @@ from work_schedule.runner import (
 from work_schedule.selectors import DEFAULT_LIVE_SELECTORS
 from work_schedule.state_store import DEFAULT_STATE_DIR, ScheduleStateStore
 
+DEFAULT_PROFILE_DIR = Path(__file__).resolve().parent / "browser_state" / "tab_profile"
+
 
 def _run_offline_demo() -> int:
     """Run the fictitious §4.4 examples offline (no browser or network)."""
@@ -181,6 +183,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Supervised first-live-run mode: inspect login/2FA and record [TO CONFIRM] selectors (§1.2, §1.3, §5).",
     )
     parser.add_argument(
+        "--profile-dir",
+        default=str(DEFAULT_PROFILE_DIR),
+        help=(
+            "Persistent Chromium profile directory so Total Recall login/session persists "
+            "across runs (git-ignored)."
+        ),
+    )
+    parser.add_argument(
+        "--fresh-session",
+        action="store_true",
+        help="Use a temporary non-persistent browser session instead of --profile-dir.",
+    )
+    parser.add_argument(
         "--dry-run-demo",
         action="store_true",
         help="Run offline demo with fictitious §4.4 data (no browser/network).",
@@ -195,8 +210,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run_demo:
         return _run_offline_demo()
 
+    profile_dir = None if args.fresh_session else args.profile_dir
+
     if args.discover:
-        run_supervised_discovery()
+        run_supervised_discovery(profile_dir=profile_dir)
         return 0
 
     today = date.fromisoformat(args.date) if args.date else date.today()
@@ -211,9 +228,18 @@ def main(argv: list[str] | None = None) -> int:
 
     with sync_playwright() as pw:
         def _backend_factory() -> PlaywrightTabBackend:
-            browser = pw.chromium.launch(headless=False)
-            context = browser.new_context()
-            page = context.new_page()
+            if profile_dir is None:
+                browser = pw.chromium.launch(headless=False)
+                context = browser.new_context()
+                page = context.new_page()
+            else:
+                profile_path = Path(profile_dir)
+                profile_path.mkdir(parents=True, exist_ok=True)
+                context = pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_path),
+                    headless=False,
+                )
+                page = context.pages[0] if context.pages else context.new_page()
             return PlaywrightTabBackend(
                 page,
                 selectors=DEFAULT_LIVE_SELECTORS,

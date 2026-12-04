@@ -636,5 +636,17 @@ class TestRunnerOrchestration(unittest.TestCase):
             self.assertTrue(any("no optos" in n for n in day_res.notes))
 
 
+class TestWorkScheduleCliPersistence(unittest.TestCase):
+    def test_cli_defaults_to_absolute_persistent_profile(self) -> None:
+        import check_work_schedule
+
+        args = check_work_schedule.build_arg_parser().parse_args([])
+        prof = Path(args.profile_dir)
+        self.assertTrue(prof.is_absolute())
+        self.assertEqual(prof, check_work_schedule.DEFAULT_PROFILE_DIR)
+        self.assertEqual(prof.parts[-2:], ("browser_state", "tab_profile"))
+        self.assertFalse(args.fresh_session)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -126,17 +126,23 @@ class PlaywrightTabBackend:
         if self._closed:
             return
         self._closed = True
-        try:
-            ctx = getattr(self.page, "context", None)
-            browser = getattr(ctx, "browser", None) if ctx else None
-            if browser is not None:
-                browser.close()
-            elif ctx is not None:
+        ctx = getattr(self.page, "context", None)
+        browser = getattr(ctx, "browser", None) if ctx else None
+        if ctx is not None:
+            try:
                 ctx.close()
-            else:
+            except Exception:
+                pass
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if ctx is None and browser is None:
+            try:
                 self.page.close()
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     def _body_text(self) -> str:
         try:
@@ -1237,7 +1243,10 @@ class WorkScheduleRunner:
             backend.close()
 
 
-def run_supervised_discovery(selectors: TabSelectors = DEFAULT_LIVE_SELECTORS) -> None:
+def run_supervised_discovery(
+    selectors: TabSelectors = DEFAULT_LIVE_SELECTORS,
+    profile_dir: str | Path | None = None,
+) -> None:
     """Supervised first-live-run inspector (§1.2, §1.3, §5).
 
     Opens headed Chromium to `https://examappointments.com/totalrecall`, pauses for manual
@@ -1252,9 +1261,20 @@ def run_supervised_discovery(selectors: TabSelectors = DEFAULT_LIVE_SELECTORS) -
     print("Total Recall (TAB) — Supervised First-Live-Run Discovery (§1.2, §1.3, §5)")
     print("=" * 78)
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
+        if profile_dir:
+            profile_path = Path(profile_dir)
+            profile_path.mkdir(parents=True, exist_ok=True)
+            context = pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_path),
+                headless=False,
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            close_target: Any = context
+        else:
+            browser = pw.chromium.launch(headless=False)
+            context = browser.new_context()
+            page = context.new_page()
+            close_target = browser
         try:
             page.goto(selectors.start_url, wait_until="domcontentloaded", timeout=45_000)
             print(f"Loaded: {page.url}")
@@ -1538,4 +1558,4 @@ def run_supervised_discovery(selectors: TabSelectors = DEFAULT_LIVE_SELECTORS) -
                 "into work_schedule/selectors.py (set confirmed_on_live_run = True) and SPEC.md."
             )
         finally:
-            browser.close()
+            close_target.close()

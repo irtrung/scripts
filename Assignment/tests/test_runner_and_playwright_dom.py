@@ -1425,5 +1425,54 @@ class TestPlaywrightPersistentLoginAndVault(unittest.TestCase):
             self.assertEqual(vault.eyefinity_load_calls, 1)
 
 
+class TestAssignmentWindowsCredentialVault(unittest.TestCase):
+    def test_windows_credential_vault_round_trip_and_default(self) -> None:
+        import sys
+        from assignment_verifier.vault import (
+            EyefinityCredentials,
+            VcpCredentials,
+            WindowsCredentialVault,
+            default_credential_vault,
+        )
+
+        if sys.platform != "win32":
+            self.skipTest("Windows Credential Manager test only runs on win32")
+
+        self.assertIsInstance(default_credential_vault(), WindowsCredentialVault)
+        vault = WindowsCredentialVault(
+            vcp_service="assignment_verifier.test.vcp",
+            eyefinity_service="assignment_verifier.test.eyefinity",
+        )
+        try:
+            vault.clear_vcp()
+            vault.clear_eyefinity()
+            self.assertIsNone(vault.load_vcp())
+            self.assertIsNone(vault.load_eyefinity())
+
+            vault.save_vcp(VcpCredentials(lux_id="123456", password="vcp-secret!", store_id="9669"))
+            loaded_vcp = vault.load_vcp()
+            self.assertIsNotNone(loaded_vcp)
+            assert loaded_vcp is not None
+            self.assertEqual(loaded_vcp.lux_id, "123456")
+            self.assertEqual(loaded_vcp.password, "vcp-secret!")
+            self.assertEqual(loaded_vcp.store_id, "9669")
+
+            vault.save_eyefinity(EyefinityCredentials(username="ef_user", password="ef-secret!"))
+            loaded_ef = vault.load_eyefinity()
+            self.assertIsNotNone(loaded_ef)
+            assert loaded_ef is not None
+            self.assertEqual(loaded_ef.username, "ef_user")
+            self.assertEqual(loaded_ef.password, "ef-secret!")
+
+            self.assertTrue(vault.clear_vcp())
+            self.assertTrue(vault.clear_eyefinity())
+            self.assertIsNone(vault.load_vcp())
+            self.assertIsNone(vault.load_eyefinity())
+            self.assertFalse(vault.clear_vcp())
+        finally:
+            vault.clear_vcp()
+            vault.clear_eyefinity()
+
+
 if __name__ == "__main__":
     unittest.main()

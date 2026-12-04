@@ -806,5 +806,31 @@ class TestPlaywrightDomBackendOffline(unittest.TestCase):
             self.assertIn("Member Details", res.raw_portal_text or "")
 
 
+class TestEyeMedWindowsCredentialVault(unittest.TestCase):
+    def test_windows_credential_manager_round_trip(self) -> None:
+        import sys
+        from eyemed_verifier.vault import (
+            clear_keychain_credentials,
+            load_keychain_credentials,
+            save_keychain_credentials,
+        )
+
+        if sys.platform != "win32":
+            self.skipTest("Windows Credential Manager test only runs on win32")
+
+        test_service = "eyemed-verifier-test-roundtrip"
+        try:
+            clear_keychain_credentials(service=test_service)
+            self.assertIsNone(load_keychain_credentials(service=test_service))
+            save_keychain_credentials("demo_user", "s3cr3t!Pw", service=test_service)
+            loaded = load_keychain_credentials(service=test_service)
+            self.assertEqual(loaded, ("demo_user", "s3cr3t!Pw"))
+            self.assertTrue(clear_keychain_credentials(service=test_service))
+            self.assertIsNone(load_keychain_credentials(service=test_service))
+            self.assertFalse(clear_keychain_credentials(service=test_service))
+        finally:
+            clear_keychain_credentials(service=test_service)
+
+
 if __name__ == "__main__":
     unittest.main()

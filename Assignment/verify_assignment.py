@@ -37,7 +37,7 @@ from assignment_verifier.runner import (
     run_supervised_discovery,
 )
 from assignment_verifier.selectors import DEFAULT_EYEFINITY_SELECTORS, DEFAULT_VCP_SELECTORS
-from assignment_verifier.vault import MacOSKeychainVault, prompt_and_save_credentials
+from assignment_verifier.vault import default_credential_vault, prompt_and_save_credentials
 
 
 def _print_human_summary(results: list[VerificationResult]) -> None:
@@ -241,12 +241,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--save-login",
         action="store_true",
-        help="Interactively save VCP (and optional Eyefinity) credentials in macOS Keychain via terminal prompt and exit.",
+        help=(
+            "Interactively save VCP (and optional Eyefinity) credentials in OS credential vault "
+            "(macOS Keychain or Windows Credential Manager) via terminal prompt and exit."
+        ),
     )
     parser.add_argument(
         "--clear-login",
         action="store_true",
-        help="Remove saved VCP and Eyefinity credentials from macOS Keychain and exit.",
+        help="Remove saved VCP and Eyefinity credentials from OS credential vault and exit.",
     )
     parser.add_argument(
         "--profile-dir",
@@ -261,7 +264,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-keychain",
         action="store_true",
-        help="Disable macOS Keychain auto-login fallback and always prompt manually if session is expired.",
+        help="Disable OS credential vault auto-login fallback and always prompt manually if session is expired.",
     )
     return parser
 
@@ -271,16 +274,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.save_login:
-        vault = MacOSKeychainVault()
+        vault = default_credential_vault()
         prompt_and_save_credentials(vault)
         return 0
 
     if args.clear_login:
-        vault = MacOSKeychainVault()
+        vault = default_credential_vault()
         vcp_removed = vault.clear_vcp()
         ef_removed = vault.clear_eyefinity()
         print(
-            f"Keychain cleanup complete (VCP removed: {vcp_removed}, Eyefinity removed: {ef_removed})."
+            f"Credential vault cleanup complete (VCP removed: {vcp_removed}, Eyefinity removed: {ef_removed})."
         )
         return 0
 
@@ -328,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from playwright.sync_api import sync_playwright
 
-    vault = None if args.no_keychain else MacOSKeychainVault()
+    vault = None if args.no_keychain else default_credential_vault()
 
     with sync_playwright() as pw:
         # Headed browser so operator can sign in manually or reuse persistent session / Keychain (§0 & §1.2)

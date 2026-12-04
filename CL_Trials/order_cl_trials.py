@@ -37,6 +37,8 @@ from cl_trials_orderer.sheet_client import (
     SjTrialsSheetClient,
 )
 
+DEFAULT_PROFILE_DIR = Path(__file__).resolve().parent / "browser_state" / "luna"
+
 
 class _OfflineDemoBackend:
     """Offline mock Luna backend for running the fictitious §4.4 examples with zero network."""
@@ -203,8 +205,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--profile-dir",
-        default="browser_state/luna",
-        help="Persistent Chromium profile directory to save Luxottica cookies/logins (default: browser_state/luna).",
+        default=str(DEFAULT_PROFILE_DIR),
+        help=(
+            "Persistent Chromium profile directory to save Luxottica cookies/logins "
+            f"(default: {DEFAULT_PROFILE_DIR})."
+        ),
     )
     parser.add_argument(
         "--fresh-session",
@@ -232,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_offline_demo()
 
     if args.discover:
-        run_supervised_discovery()
+        run_supervised_discovery(profile_dir=None if args.fresh_session else args.profile_dir)
         return 0
 
     if not args.input:

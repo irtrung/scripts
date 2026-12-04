@@ -234,12 +234,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--save-login",
         action="store_true",
-        help="Store EyeMed username/password securely in macOS Keychain for automatic sign-in.",
+        help=(
+            "Store EyeMed username/password securely in your OS credential vault "
+            "(macOS Keychain or Windows Credential Manager) for automatic sign-in."
+        ),
     )
     parser.add_argument(
         "--clear-login",
         action="store_true",
-        help="Remove stored EyeMed login from macOS Keychain and delete the saved Chromium profile.",
+        help=(
+            "Remove stored EyeMed login from OS credential vault "
+            "(macOS Keychain or Windows Credential Manager) and delete the saved Chromium profile."
+        ),
     )
     parser.add_argument(
         "--profile-dir",
@@ -282,12 +288,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run_demo:
         return _run_offline_demo()
 
+    profile_dir = None if args.no_persistent_profile else args.profile_dir
+
     if args.discover:
-        run_supervised_discovery(start_url=args.start_url)
+        run_supervised_discovery(start_url=args.start_url, profile_dir=profile_dir)
         return 0
 
     if args.discover_detail:
-        run_supervised_detail_discovery(start_url=args.start_url)
+        run_supervised_detail_discovery(start_url=args.start_url, profile_dir=profile_dir)
         return 0
 
     patients: list[PatientInput]

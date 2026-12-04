@@ -1286,9 +1286,30 @@ def _collect_controls_across_frames(page: Any, selector: str) -> list[dict[str, 
     return collected
 
 
+def _launch_discovery_context(
+    pw: Any,
+    profile_dir: str | Path | None,
+) -> tuple[Any, Any, Any]:
+    """Open headed Chromium using persistent profile_dir if given, else ephemeral context."""
+    if profile_dir:
+        profile_path = Path(profile_dir)
+        profile_path.mkdir(parents=True, exist_ok=True)
+        context = pw.chromium.launch_persistent_context(
+            user_data_dir=str(profile_path),
+            headless=False,
+        )
+        page = context.pages[0] if context.pages else context.new_page()
+        return context, page, context
+    browser = pw.chromium.launch(headless=False)
+    context = browser.new_context()
+    page = context.new_page()
+    return context, page, browser
+
+
 def run_supervised_discovery(
     output_dir: str | Path | None = None,
     start_url: str | None = None,
+    profile_dir: str | Path | None = None,
 ) -> Path:
     """Interactive supervised discovery helper for the first live run (§1.2, §1.3, §2.3, §5).
 
@@ -1307,57 +1328,57 @@ def run_supervised_discovery(
     target_url = start_url or DEFAULT_LIVE_SELECTORS.start_url
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
-        page.goto(target_url, wait_until="domcontentloaded")
+        context, page, close_target = _launch_discovery_context(pw, profile_dir)
+        try:
+            page.goto(target_url, wait_until="domcontentloaded")
 
-        print("\n=== EyeMed Supervised First-Run Discovery (§1.2 / §1.3 / §5) ===")
-        print(f"Opened: {target_url} (landed on: {page.url})")
-        print("1. Sign in manually in the browser window (keep the signed-in tab open).")
-        input("2. Once you are on the signed-in Portal Home screen, press ENTER here... ")
+            print("\n=== EyeMed Supervised First-Run Discovery (§1.2 / §1.3 / §5) ===")
+            print(f"Opened: {target_url} (landed on: {page.url})")
+            print("1. Sign in manually in the browser window (keep the signed-in tab open).")
+            input("2. Once you are on the signed-in Portal Home screen, press ENTER here... ")
 
-        home_page = _active_page(context)
-        home_url = home_page.url
-        home_links = [
-            x
-            for x in _collect_controls_across_frames(
-                home_page, "a, button, [role='menuitem'], [role='link']"
+            home_page = _active_page(context)
+            home_url = home_page.url
+            home_links = [
+                x
+                for x in _collect_controls_across_frames(
+                    home_page, "a, button, [role='menuitem'], [role='link']"
+                )
+                if x.get("text")
+            ]
+            print(f"Captured Portal Home URL: {home_url} ({len(home_links)} nav controls)")
+
+            two_fa_ans = input(
+                "Did the portal prompt for 2FA during sign-in? (no / describe challenge): "
+            ).strip()
+            print(
+                "\n3. In the browser, click into the Member Eligibility / Member Search screen (DO NOT enter patient data)."
             )
-            if x.get("text")
-        ]
-        print(f"Captured Portal Home URL: {home_url} ({len(home_links)} nav controls)")
+            nav_label = input(
+                "4. Once the Eligibility Search form is visible, type the menu label you clicked and press ENTER: "
+            ).strip()
 
-        two_fa_ans = input(
-            "Did the portal prompt for 2FA during sign-in? (no / describe challenge): "
-        ).strip()
-        print(
-            "\n3. In the browser, click into the Member Eligibility / Member Search screen (DO NOT enter patient data)."
-        )
-        nav_label = input(
-            "4. Once the Eligibility Search form is visible, type the menu label you clicked and press ENTER: "
-        ).strip()
+            search_page = _active_page(context)
+            search_url = search_page.url
+            form_inputs = _collect_controls_across_frames(
+                search_page, "input, select, button[type='submit'], button"
+            )
+            print(f"Captured Eligibility Search URL: {search_url} ({len(form_inputs)} form controls)")
 
-        search_page = _active_page(context)
-        search_url = search_page.url
-        form_inputs = _collect_controls_across_frames(
-            search_page, "input, select, button[type='submit'], button"
-        )
-        print(f"Captured Eligibility Search URL: {search_url} ({len(form_inputs)} form controls)")
-
-        report = {
-            "captured_at": datetime.now(timezone.utc).isoformat(),
-            "requested_start_url": target_url,
-            "two_factor_observed": two_fa_ans or "none reported",
-            "home_url": home_url,
-            "all_open_tab_urls_at_home": [p.url for p in context.pages if not p.is_closed()],
-            "home_navigation_elements": home_links,
-            "operator_clicked_nav_label": nav_label,
-            "eligibility_search_url": search_url,
-            "eligibility_form_controls": form_inputs,
-        }
-        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        browser.close()
+            report = {
+                "captured_at": datetime.now(timezone.utc).isoformat(),
+                "requested_start_url": target_url,
+                "two_factor_observed": two_fa_ans or "none reported",
+                "home_url": home_url,
+                "all_open_tab_urls_at_home": [p.url for p in context.pages if not p.is_closed()],
+                "home_navigation_elements": home_links,
+                "operator_clicked_nav_label": nav_label,
+                "eligibility_search_url": search_url,
+                "eligibility_form_controls": form_inputs,
+            }
+            report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        finally:
+            close_target.close()
 
     print(f"\nSaved sanitized DOM discovery report (no patient data) to: {report_path}")
     return report_path
@@ -1431,6 +1452,7 @@ def _collect_sanitized_structure(page: Any) -> dict[str, Any]:
 def run_supervised_detail_discovery(
     output_dir: str | Path | None = None,
     start_url: str | None = None,
+    profile_dir: str | Path | None = None,
 ) -> Path:
     """Phase-2 supervised discovery (§1.3, §2.2, §2.3, §5):
     Captures Member ID Search tab inputs (zero PHI) and sanitized DOM structure for
@@ -1446,81 +1468,81 @@ def run_supervised_detail_discovery(
     target_url = start_url or DEFAULT_LIVE_SELECTORS.start_url
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
-        page.goto(target_url, wait_until="domcontentloaded")
+        context, page, close_target = _launch_discovery_context(pw, profile_dir)
+        try:
+            page.goto(target_url, wait_until="domcontentloaded")
 
-        print("\n=== EyeMed Phase-2 Supervised Detail Discovery (§1.3 / §2.2 / §2.3) ===")
-        print(f"Opened: {target_url}")
-        input("1. Sign in manually in the browser window, then press ENTER here... ")
+            print("\n=== EyeMed Phase-2 Supervised Detail Discovery (§1.3 / §2.2 / §2.3) ===")
+            print(f"Opened: {target_url}")
+            input("1. Sign in manually in the browser window, then press ENTER here... ")
 
-        active = _active_page(context)
-        if DEFAULT_LIVE_SELECTORS.cookie_accept_selector:
-            cookie_btn = active.locator(DEFAULT_LIVE_SELECTORS.cookie_accept_selector)
-            if cookie_btn.count() > 0 and cookie_btn.first.is_visible():
-                cookie_btn.first.click()
-                active.wait_for_load_state("domcontentloaded")
+            active = _active_page(context)
+            if DEFAULT_LIVE_SELECTORS.cookie_accept_selector:
+                cookie_btn = active.locator(DEFAULT_LIVE_SELECTORS.cookie_accept_selector)
+                if cookie_btn.count() > 0 and cookie_btn.first.is_visible():
+                    cookie_btn.first.click()
+                    active.wait_for_load_state("domcontentloaded")
 
-        # Click Member ID Search tab automatically if visible, then unconditionally capture controls (zero PHI)
-        if DEFAULT_LIVE_SELECTORS.member_id_tab_selector:
-            tab = active.locator(DEFAULT_LIVE_SELECTORS.member_id_tab_selector)
-            if tab.count() > 0 and tab.first.is_visible():
-                tab.first.click()
-                active.wait_for_load_state("domcontentloaded")
-        active = _active_page(context)
-        member_id_tab_url: str | None = active.url
-        member_id_controls: list[dict[str, Any]] = _collect_controls_across_frames(
-            active, "input, select, button[type='submit'], button"
-        )
-        print(
-            f"Captured Member ID Search tab URL: {member_id_tab_url} "
-            f"({len(member_id_controls)} controls)"
-        )
-
-        capture_results = (
-            input(
-                "\n2. Optionally perform a supervised search in the browser until the Results / No-Results "
-                "screen is visible, then press ENTER (or type 'skip' to finish now): "
+            # Click Member ID Search tab automatically if visible, then unconditionally capture controls (zero PHI)
+            if DEFAULT_LIVE_SELECTORS.member_id_tab_selector:
+                tab = active.locator(DEFAULT_LIVE_SELECTORS.member_id_tab_selector)
+                if tab.count() > 0 and tab.first.is_visible():
+                    tab.first.click()
+                    active.wait_for_load_state("domcontentloaded")
+            active = _active_page(context)
+            member_id_tab_url: str | None = active.url
+            member_id_controls: list[dict[str, Any]] = _collect_controls_across_frames(
+                active, "input, select, button[type='submit'], button"
             )
-            .strip()
-            .lower()
-        )
-        results_structure: dict[str, Any] | None = None
-        detail_structure: dict[str, Any] | None = None
-        addl_purchase_needed: str = ""
+            print(
+                f"Captured Member ID Search tab URL: {member_id_tab_url} "
+                f"({len(member_id_controls)} controls)"
+            )
 
-        if capture_results != "skip":
-            results_page = _active_page(context)
-            results_structure = _collect_sanitized_structure(results_page)
-            print("Captured sanitized Results/No-Results DOM structure.")
-
-            capture_detail = (
+            capture_results = (
                 input(
-                    "\n3. Open one Eligibility Detail screen (Routine tab) in the browser, then press ENTER "
-                    "(or type 'skip' if no result was opened): "
+                    "\n2. Optionally perform a supervised search in the browser until the Results / No-Results "
+                    "screen is visible, then press ENTER (or type 'skip' to finish now): "
                 )
                 .strip()
                 .lower()
             )
-            if capture_detail != "skip":
-                detail_page = _active_page(context)
-                detail_structure = _collect_sanitized_structure(detail_page)
-                print("Captured sanitized Eligibility Detail DOM structure.")
-                addl_purchase_needed = input(
-                    "4. Is anything on the 'Additional Purchase' tab ever needed (§2.3)? (no / explain): "
-                ).strip()
+            results_structure: dict[str, Any] | None = None
+            detail_structure: dict[str, Any] | None = None
+            addl_purchase_needed: str = ""
 
-        report = {
-            "captured_at": datetime.now(timezone.utc).isoformat(),
-            "member_id_tab_url": member_id_tab_url,
-            "member_id_form_controls": member_id_controls,
-            "results_structure": results_structure,
-            "detail_structure": detail_structure,
-            "additional_purchase_tab_needed": addl_purchase_needed or "not answered",
-        }
-        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        browser.close()
+            if capture_results != "skip":
+                results_page = _active_page(context)
+                results_structure = _collect_sanitized_structure(results_page)
+                print("Captured sanitized Results/No-Results DOM structure.")
+
+                capture_detail = (
+                    input(
+                        "\n3. Open one Eligibility Detail screen (Routine tab) in the browser, then press ENTER "
+                        "(or type 'skip' if no result was opened): "
+                    )
+                    .strip()
+                    .lower()
+                )
+                if capture_detail != "skip":
+                    detail_page = _active_page(context)
+                    detail_structure = _collect_sanitized_structure(detail_page)
+                    print("Captured sanitized Eligibility Detail DOM structure.")
+                    addl_purchase_needed = input(
+                        "4. Is anything on the 'Additional Purchase' tab ever needed (§2.3)? (no / explain): "
+                    ).strip()
+
+            report = {
+                "captured_at": datetime.now(timezone.utc).isoformat(),
+                "member_id_tab_url": member_id_tab_url,
+                "member_id_form_controls": member_id_controls,
+                "results_structure": results_structure,
+                "detail_structure": detail_structure,
+                "additional_purchase_tab_needed": addl_purchase_needed or "not answered",
+            }
+            report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        finally:
+            close_target.close()
 
     print(f"\nSaved sanitized Phase-2 discovery report to: {report_path}")
     return report_path

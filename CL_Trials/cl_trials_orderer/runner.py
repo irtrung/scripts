@@ -1725,7 +1725,7 @@ def _snapshot_discovery_tabs(context: Any) -> list[dict[str, Any]]:
     return tabs
 
 
-def run_supervised_discovery() -> None:
+def run_supervised_discovery(profile_dir: str | Path | None = None) -> None:
     """Supervised first-live-run helper (§5) — inspects [TO CONFIRM] items without submitting orders."""
     from playwright.sync_api import sync_playwright
 
@@ -1741,9 +1741,20 @@ def run_supervised_discovery() -> None:
     runs_dir.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
+        if profile_dir:
+            profile_path = Path(profile_dir)
+            profile_path.mkdir(parents=True, exist_ok=True)
+            context = pw.chromium.launch_persistent_context(
+                user_data_dir=str(profile_path),
+                headless=False,
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            close_target: Any = context
+        else:
+            browser = pw.chromium.launch(headless=False)
+            context = browser.new_context()
+            page = context.new_page()
+            close_target = browser
         try:
             page.goto(LUXOTTICA_INTERNAL_URL, timeout=30_000)
             step = 1
@@ -1775,4 +1786,4 @@ def run_supervised_discovery() -> None:
                 print("  - Whether blank Comments on stock orders produces 'For Office Stock' (§2.4)\n")
                 step += 1
         finally:
-            browser.close()
+            close_target.close()
