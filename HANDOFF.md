@@ -36,5 +36,5 @@
 ## Open Items / Next Steps (Mac)
 - Pulled the persistent login & Windows vault updates onto Mac.
 - Updated `Assignment/README.md` to describe the cross-platform OS credential vault (Windows Credential Manager / macOS Keychain). Credentials are per-machine: run `--save-login` / `--login` on each machine; they do not sync via git.
-- Untracked, not committed: a new `shared_creds/` package (unified OS credential store helper) exists locally on the Mac only. It is not wired into any project yet; review and commit it separately if intended.
+- Added `shared_creds/` package (unified OS credential store helper: Windows Credential Manager / macOS Keychain). Not wired into any project yet.
 - Confirm live Luna `CL_Trials` Review Order transition on the next trial order run if needed.
