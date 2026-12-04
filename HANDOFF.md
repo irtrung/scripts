@@ -34,5 +34,7 @@
 5. Set up the 10-minute Windows Task Scheduler job using `C:\Users\irtru\AppData\Local\Python\pythoncore-3.15-64\python.exe` with Start-in directory `C:\Users\irtru\OneDrive\Desktop\Scripts`.
 
 ## Open Items / Next Steps (Mac)
-- Run `git pull --ff-only` (or say `resume` under `Scripts`) to pull the persistent login & Windows vault updates.
+- Pulled the persistent login & Windows vault updates onto Mac.
+- Updated `Assignment/README.md` to describe the cross-platform OS credential vault (Windows Credential Manager / macOS Keychain). Credentials are per-machine: run `--save-login` / `--login` on each machine; they do not sync via git.
+- Untracked, not committed: a new `shared_creds/` package (unified OS credential store helper) exists locally on the Mac only. It is not wired into any project yet; review and commit it separately if intended.
 - Confirm live Luna `CL_Trials` Review Order transition on the next trial order run if needed.
