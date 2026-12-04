@@ -1030,6 +1030,9 @@ class PlaywrightClaimsBackend:
         self, page: Any, ready_selector: str, portal_name: str
     ) -> dict[str, Any]:
         two_factor_observed = False
+        _site = {"VCP": "assignment_verifier.vcp", "RevolutionEHR": "scripts.revolution"}.get(portal_name)
+        if _site and page.locator(self.selectors.login_form_selector).count() > 0:
+            _vault_autofill(page, _site)
         if page.locator(self.selectors.two_factor_selector).count() > 0:
             two_factor_observed = True
         if page.locator(self.selectors.login_form_selector).count() > 0 or two_factor_observed:
@@ -1106,6 +1109,8 @@ class PlaywrightClaimsBackend:
                 body_text = page.locator("body").inner_text()
         if self.selectors.tab_in_use_text in body_text.lower():
             raise TabStallError("TAB reports site is in use")
+        if page.locator("input[type='password']").count() > 0:
+            _vault_autofill(page, "scripts.tab")
         try:
             page.wait_for_selector(
                 self.selectors.tab_home_ready_selector,
@@ -1759,3 +1764,19 @@ def run_supervised_discovery(
         flush=True,
     )
     return report_path
+
+
+def _vault_autofill(page: Any, service: str) -> bool:
+    """Best-effort OS-vault login autofill (shared_creds). Never raises; falls back to manual sign-in."""
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+
+        root = str(_Path(__file__).resolve().parents[2])
+        if root not in _sys.path:
+            _sys.path.insert(0, root)
+        from shared_creds import autofill_login
+
+        return bool(autofill_login(page, service))
+    except Exception:
+        return False

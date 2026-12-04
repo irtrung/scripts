@@ -199,6 +199,12 @@ class PlaywrightTabBackend:
             self.sel.login_form_selector
             and self.page.locator(self.sel.login_form_selector).count() > 0
         )
+        if (on_b2c or has_login) and _vault_autofill(self.page, "scripts.tab"):
+            on_b2c = self.sel.b2c_host_fragment in (self.page.url or "").lower()
+            has_login = bool(
+                self.sel.login_form_selector
+                and self.page.locator(self.sel.login_form_selector).count() > 0
+            )
         if on_b2c or has_login:
             self.pause_callback(
                 "PAUSE POINT 1 — Complete Total Recall (sjdoc) sign-in in the browser "
@@ -1562,3 +1568,19 @@ def run_targeted_discovery(
             print("\nTargeted probe complete. Update tab_notes/selectors.py and SPEC.md with the results.")
         finally:
             closer.close()
+
+
+def _vault_autofill(page: Any, service: str) -> bool:
+    """Best-effort OS-vault login autofill (shared_creds). Never raises; falls back to manual sign-in."""
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+
+        root = str(_Path(__file__).resolve().parents[2])
+        if root not in _sys.path:
+            _sys.path.insert(0, root)
+        from shared_creds import autofill_login
+
+        return bool(autofill_login(page, service))
+    except Exception:
+        return False

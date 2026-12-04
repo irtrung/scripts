@@ -387,6 +387,8 @@ class PlaywrightLunaBackend:
         _check_forbidden_host(str(self.page.url))
         verification_observed = False
 
+        if self._is_visible(self.selectors.login_form_selector):
+            _vault_autofill(self.page, "scripts.luna")
         if self._is_visible(self.selectors.login_form_selector) or self._is_visible(
             self.selectors.verification_challenge_selector
         ):
@@ -1787,3 +1789,19 @@ def run_supervised_discovery(profile_dir: str | Path | None = None) -> None:
                 step += 1
         finally:
             close_target.close()
+
+
+def _vault_autofill(page: Any, service: str) -> bool:
+    """Best-effort OS-vault login autofill (shared_creds). Never raises; falls back to manual sign-in."""
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+
+        root = str(_Path(__file__).resolve().parents[2])
+        if root not in _sys.path:
+            _sys.path.insert(0, root)
+        from shared_creds import autofill_login
+
+        return bool(autofill_login(page, service))
+    except Exception:
+        return False

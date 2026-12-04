@@ -248,6 +248,10 @@ class PlaywrightTabBackend:
         self._check_in_use_or_stall()
 
         has_login, has_2fa = self._is_login_or_challenge_present()
+        if has_login and not has_2fa and _vault_autofill(self.page, "scripts.tab"):
+            self._log("vault_autofill_submitted")
+            self._handle_jwt_error_if_present()
+            has_login, has_2fa = self._is_login_or_challenge_present()
         if has_login or has_2fa:
             self._log(
                 "pause_point_1_sign_in",
@@ -1559,3 +1563,19 @@ def run_supervised_discovery(
             )
         finally:
             close_target.close()
+
+
+def _vault_autofill(page: Any, service: str) -> bool:
+    """Best-effort OS-vault login autofill (shared_creds). Never raises; falls back to manual sign-in."""
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+
+        root = str(_Path(__file__).resolve().parents[2])
+        if root not in _sys.path:
+            _sys.path.insert(0, root)
+        from shared_creds import autofill_login
+
+        return bool(autofill_login(page, service))
+    except Exception:
+        return False

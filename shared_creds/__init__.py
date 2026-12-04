@@ -1,4 +1,4 @@
-"""Shared OS credential store for all Scripts projects (zero plaintext secrets on disk or in git).
+﻿"""Shared OS credential store for all Scripts projects (zero plaintext secrets on disk or in git).
 
 Backends:
 - Windows (office PC): Windows Credential Manager via stdlib ctypes/advapi32 (DPAPI-encrypted, per-user).
@@ -360,3 +360,71 @@ def prompt_and_save_site(
     save_site(service, values, store)
     print_fn(f"  Saved {spec.label}.")
     return True
+
+
+def _first_visible(scope: Any, selector: str) -> Any | None:
+    loc = scope.locator(selector)
+    for i in range(loc.count()):
+        cand = loc.nth(i)
+        try:
+            if cand.is_visible():
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def autofill_login(page: Any, service: str, store: CredentialStore | None = None) -> bool:
+    """Best-effort: fill + submit a visible login form using vault creds. Never raises, never logs secrets.
+
+    Returns True if a form was submitted. Callers must still verify sign-in and fall back to manual.
+    """
+    try:
+        creds = load_site(service, store)
+        if not creds:
+            return False
+        password = creds.get("password", "")
+        user = creds.get("username") or creds.get("lux_id") or ""
+        if not password or not user:
+            return False
+        pw = _first_visible(page, "input[type='password']")
+        if pw is None:
+            return False
+        form = pw.locator("xpath=ancestor::form")
+        scope = form.first if form.count() > 0 else page
+        ui = _first_visible(
+            scope,
+            "input[name*='user' i], input[id*='user' i], input[name*='email' i], input[id*='email' i], "
+            "input[type='email'], input[type='text']",
+        )
+        if ui is None:
+            return False
+        btn = None
+        for sel in (
+            "button#next",
+            "button:text-is('Sign In')",
+            "button:text-is('Log In')",
+            "button:text-is('Login')",
+            "input[type='submit']",
+            "button[type='submit']",
+        ):
+            btn = _first_visible(scope, sel)
+            if btn is not None:
+                break
+        ui.fill(user)
+        pw.fill(password)
+        if btn is not None:
+            btn.click()
+        else:
+            pw.press("Enter")
+        try:
+            pw.wait_for(state="hidden", timeout=35000)  # TAB's first Sign In can take ~30s
+        except Exception:
+            pass
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=8000)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
