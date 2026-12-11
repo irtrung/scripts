@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any
@@ -18,7 +19,6 @@ from .parsers import (
     format_verification_date,
     is_already_verified,
     is_occupational_plan,
-    is_out_of_state_address,
     normalize_plan_name_case,
 )
 
@@ -29,6 +29,20 @@ def _num_str(val: int | float | None, default: int = 0) -> str:
     if isinstance(val, float) and val.is_integer():
         return str(int(val))
     return str(val)
+
+
+def _is_microsoft_general(plan: PlanBenefit) -> bool:
+    """Return True if the plan is Microsoft General ($500 F-or-CLS allowance, not shared CLE)."""
+    name = (plan.plan_name or "").lower()
+    grp = (plan.group or "").lower()
+    return "microsoft general" in name or "microsoft general" in grp
+
+
+def _format_optos_token(retinal_imaging: int | float | None) -> str | None:
+    """Format Optos segment when copay is under $39; omit at $39 or more."""
+    if retinal_imaging is None or float(retinal_imaging) >= 39.0:
+        return None
+    return f"Optos {_num_str(retinal_imaging)}"
 
 
 @dataclass(slots=True)
@@ -162,6 +176,27 @@ def _build_material_items(
                     next_eligible=plan.contacts.next_eligible,
                 )
             )
+        elif (
+            plan.contacts.conventional
+            and not _is_microsoft_general(plan)
+            and not (plan.declining_balance and plan.declining_balance.shared_with_cle)
+        ):
+            m_disc = re.search(
+                r"(\d+\s*%\s*off\s*retail)",
+                plan.contacts.conventional,
+                re.IGNORECASE,
+            )
+            if m_disc:
+                disc = " ".join(m_disc.group(1).lower().split())
+                items.append(
+                    _MaterialItem(
+                        kind="CLS",
+                        token=f"CLS{disc}",
+                        allowance_amount=None,
+                        eligible=plan.contacts.eligible,
+                        next_eligible=plan.contacts.next_eligible,
+                    )
+                )
 
     # §2.4: Same amount for frame and CLS -> combine as 'F/CLS150.' instead of 'F150. CLS150.'
     # Only combine when both have identical numeric allowance AND identical eligibility state.
@@ -272,37 +307,36 @@ def format_plan_segments(
     else:
         segs.append("not eligible")
 
-    # 2. CLE (only if present; note that if exam + all materials have no dates & not eligible, omit unless dated/eligible)
-    if effective_plan.cl_fit is not None and (
+    has_benefit_or_date = (
         effective_plan.exam.eligible
         or effective_plan.exam.next_eligible is not None
         or any(m.eligible or m.next_eligible is not None for m in mat_items)
-    ):
+    )
+
+    # 2. Optos / Retinal imaging (include ONLY when under $39, right after exam)
+    optos_tok = _format_optos_token(effective_plan.retinal_imaging)
+    if optos_tok is not None and has_benefit_or_date:
+        segs.append(optos_tok)
+
+    # 3. CLE (only if present; note that if exam + all materials have no dates & not eligible, omit unless dated/eligible)
+    if effective_plan.cl_fit is not None and has_benefit_or_date:
         segs.append(format_cle_token(effective_plan.cl_fit))
 
-    # 3. Materials (F, SV, CLS)
-    if (
-        effective_plan.exam.eligible
-        or effective_plan.exam.next_eligible is not None
-        or any(m.eligible or m.next_eligible is not None for m in mat_items)
-    ):
-        segs.extend(_render_material_segments(mat_items))
-
-    # 4. Shared declining balance covering CLE + materials (§2.4)
+    # 4. Materials (F, SV, CLS) + Microsoft General / Shared declining balance
     db = effective_plan.declining_balance
-    if db is not None and db.shared_with_cle:
-        amt = db.remaining if db.remaining is not None else db.starting
-        if amt is not None and amt > 0:
-            segs.append(f"CLE/materials combined {_num_str(amt)}")
+    is_msft = _is_microsoft_general(effective_plan)
+    db_amt = (db.remaining if db.remaining is not None else db.starting) if db is not None else None
+    if has_benefit_or_date:
+        segs.extend(_render_material_segments(mat_items))
+        if is_msft and db_amt is not None and db_amt > 0:
+            if not any(m.kind in {"F", "CLS", "F/CLS"} for m in mat_items):
+                segs.append(f"F/CLS{_num_str(db_amt)}")
 
-    # 5. Optos / Retinal imaging (§2.4: include ONLY if it is NOT $39)
-    if (
-        effective_plan.retinal_imaging is not None
-        and float(effective_plan.retinal_imaging) != 39.0
-    ):
-        segs.append(f"Optos {_num_str(effective_plan.retinal_imaging)}")
+    if not is_msft and db is not None and db.shared_with_cle:
+        if db_amt is not None and db_amt > 0:
+            segs.append(f"CLE/materials combined {_num_str(db_amt)}")
 
-    # 6. Medical tab (§2.3 & §4.2)
+    # 5. Medical tab (§2.3 & §4.2)
     if effective_plan.medical_tab_present:
         segs.append("Medical (diabetic) exam covered")
 
@@ -365,9 +399,13 @@ def format_notes_column(patient: PatientInput, plans: list[PlanBenefit]) -> str:
         key=lambda p: float(p.exam.copay if p.exam.copay is not None else 0),
     )
     copay_str = _num_str(chosen.exam.copay, default=0)
+    parts = [f"{initials} EM {copay_str}"]
+    optos_tok = _format_optos_token(chosen.retinal_imaging)
+    if optos_tok is not None:
+        parts.append(optos_tok)
     if chosen.cl_fit is not None:
-        return f"{initials} EM {copay_str}. {format_cle_token(chosen.cl_fit)}."
-    return f"{initials} EM {copay_str}."
+        parts.append(format_cle_token(chosen.cl_fit))
+    return ". ".join(parts) + "."
 
 
 def evaluate_verification(
@@ -507,12 +545,7 @@ def evaluate_verification(
                 "portal_member_ids": portal_ids,
             }
 
-    # 7. Check §3.15 out-of-state address
-    if any(is_out_of_state_address(p.member_address) for p in vision_plans):
-        if "out_of_state_address" not in flags:
-            flags.append("out_of_state_address")
-
-    # 8. Check §3.4 inactive plan
+    # 7. Check §3.4 inactive plan
     if all(p.plan_inactive for p in vision_plans):
         if "plan_inactive" not in flags:
             flags.append("plan_inactive")

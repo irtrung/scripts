@@ -35,6 +35,19 @@ ALLOWED_ACRONYMS = frozenset(
         "EPO",
         "POS",
         "BVV",
+        "FS",
+        "EP",
+        "CUST",
+        "EMB",
+        "EX",
+        "FI",
+        "CDI",
+        "ASO",
+        "LG",
+        "VOL",
+        "HP",
+        "BCBS",
+        "IBM",
         "J&J",
         "II",
         "III",
@@ -122,8 +135,9 @@ def format_future_eligible_date(d: date) -> str:
 
 
 def normalize_plan_name_case(name: str) -> str:
-    """Convert ALL-CAPS plan names to normal title/sentence case while preserving acronyms (§4.2)."""
+    """Strip trailing group IDs and normalize ALL-CAPS plan words while preserving acronyms (§4.2)."""
     cleaned = " ".join(name.strip().split())
+    cleaned = re.sub(r"\s*\(\d+\)\s*$", "", cleaned).strip()
     if not cleaned:
         return ""
     tokens = cleaned.split(" ")
@@ -426,6 +440,36 @@ def _first_name_compatible(tab_first: str, portal_first: str) -> bool:
     return False
 
 
+_SPACE_SUFFIXES = ("jr", "sr", "iii", "ii", "iv", "v")
+_CONCAT_SUFFIXES = ("iii", "ii", "iv", "jr", "sr")
+
+
+def _strip_last_name_suffix(norm_last: str) -> str:
+    """Strip common generational suffixes (space-separated or concatenated like 'davisiii')."""
+    s = " ".join(norm_last.split())
+    if not s:
+        return ""
+    tokens = s.split(" ")
+    if len(tokens) > 1 and tokens[-1] in _SPACE_SUFFIXES:
+        return " ".join(tokens[:-1]).strip()
+    if len(tokens) == 1:
+        for suf in _CONCAT_SUFFIXES:
+            if s.endswith(suf) and len(s) - len(suf) >= 2:
+                return s[: -len(suf)]
+    return s
+
+
+def _last_names_match(target_last: str, row_last: str) -> bool:
+    """Return True if normalized last names match directly or after stripping generational suffixes."""
+    if not target_last or not row_last:
+        return False
+    if target_last == row_last:
+        return True
+    t_stem = _strip_last_name_suffix(target_last)
+    r_stem = _strip_last_name_suffix(row_last)
+    return bool(t_stem and r_stem and t_stem == r_stem)
+
+
 def filter_matching_rows(
     patient: PatientInput,
     rows: list[SearchRowSummary],
@@ -445,7 +489,7 @@ def filter_matching_rows(
 
     for row in rows:
         row_last = _norm_name(row.last_name)
-        if row_last != target_last:
+        if not _last_names_match(target_last, row_last):
             if (
                 patient.member_id
                 and row.member_id

@@ -16,9 +16,11 @@ from eyemed_verifier.models import (
     FrameBenefit,
     PatientInput,
     PlanBenefit,
+    SearchRowSummary,
     SvBenefit,
 )
 from eyemed_verifier.parsers import (
+    filter_matching_rows,
     is_out_of_state_address,
     normalize_plan_name_case,
     parse_cle_text,
@@ -136,7 +138,7 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertEqual(res_literal.tab_status, "Approved")
         self.assertEqual(
             res_literal.appointment_note,
-            "12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. ID 12345678903. -D\n"
+            "12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903. -D\n"
             "Harbor Access Plan E10. CLE 0/0. F130. SV10. CLS130. ID 12345678904. -D",
         )
         self.assertEqual(res_literal.notes_column_note, "ML EM 10. CLE 0/0.")
@@ -160,7 +162,7 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertEqual(res_strict.tab_status, "Approved")
         self.assertEqual(
             res_strict.appointment_note,
-            "12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. ID 12345678903. -D\n"
+            "12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903. -D\n"
             "Harbor Access Plan exam eligible 11/28/27. CLE 0/0. F/CLS130. SV10. ID 12345678904. -D",
         )
         # Only Plan 1's exam is eligible today, so Notes col uses Plan 1 ($20)
@@ -190,8 +192,27 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         res = evaluate_verification(patient, [plan], verification_date=VERIF_DATE)
         self.assertEqual(
             res.appointment_note,
-            "12/01/26 EM E0. CLE 0/90%. F/CLS150. SV0. CLE/materials combined 420. Optos 0. ID 999000111. -D",
+            "12/01/26 EM E0. Optos 0. CLE 0/90%. F/CLS150. SV0. CLE/materials combined 420. ID 999000111. -D",
         )
+        self.assertEqual(res.notes_column_note, "AK EM 0. Optos 0. CLE 0/90%.")
+
+        # Optos >= $39 is omitted in both Appointment and Notes column
+        plan_optos_45 = PlanBenefit(
+            plan_name="Tech Vision",
+            member_id="999000111",
+            exam=ExamBenefit(eligible=True, copay=10),
+            cl_fit=ClFitBenefit(standard_copay=40, premium_pct=90),
+            frame=FrameBenefit(allowance=150),
+            sv=SvBenefit(copay=0),
+            contacts=ContactsBenefit(allowance=150),
+            retinal_imaging=45,
+        )
+        res_45 = evaluate_verification(patient, [plan_optos_45], verification_date=VERIF_DATE)
+        self.assertEqual(
+            res_45.appointment_note,
+            "12/01/26 EM E10. CLE 40/90%. F/CLS150. SV0. ID 999000111. -D",
+        )
+        self.assertEqual(res_45.notes_column_note, "AK EM 10. CLE 40/90%.")
 
         # J&J covered rule (§2.4)
         jnj_plan = PlanBenefit(
@@ -287,8 +308,9 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
             patient, [occ_plan, vision_plan], verification_date=VERIF_DATE
         )
         # Occupational plan ignored -> only 1 plan remains, so plan name is NOT printed!
+        # Out-of-state address is NOT flagged per Dec 10 rule update.
         self.assertEqual(len(res.plans), 1)
-        self.assertIn("out_of_state_address", res.flags)
+        self.assertNotIn("out_of_state_address", res.flags)
         self.assertEqual(
             res.appointment_note,
             "12/01/26 EM E10. F/CLS200. SV0. ID 111000888. -D",
@@ -440,8 +462,9 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         r_db = evaluate_verification(p_db, [plan_db], verification_date=VERIF_DATE)
         self.assertEqual(
             r_db.appointment_note,
-            "12/01/26 EM E0. CLE 0/90%. F/CLS150. SV0. CLE/materials combined 420. Optos 0. ID 999000111. -D",
+            "12/01/26 EM E0. Optos 0. CLE 0/90%. F/CLS150. SV0. CLE/materials combined 420. ID 999000111. -D",
         )
+        self.assertEqual(r_db.notes_column_note, "AK EM 0. Optos 0. CLE 0/90%.")
 
         # Inactive plan
         plan_inact = parse_eyemed_detail_tables(
@@ -478,6 +501,77 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertIsNone(res.appointment_note)
         self.assertIsNone(res.notes_column_note)
         self.assertIsNone(res.tab_status)
+
+    def test_last_name_suffix_matching_and_mismatch(self) -> None:
+        p_davis = PatientInput(first_name="Arthur", last_name="Davis", dob=date(1975, 5, 15), member_id="999111222")
+        row_concat = SearchRowSummary(
+            row_index=0,
+            first_name="ARTHUR",
+            last_name="DAVISIII",
+            dob=date(1975, 5, 15),
+            member_id="999111222",
+        )
+        matches, flags = filter_matching_rows(p_davis, [row_concat])
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(flags, [])
+
+        p_smith = PatientInput(first_name="John", last_name="Smith", dob=date(1980, 1, 2), member_id="111222333")
+        row_jr = SearchRowSummary(
+            row_index=0,
+            first_name="JOHN",
+            last_name="SMITH JR",
+            dob=date(1980, 1, 2),
+            member_id="111222333",
+        )
+        matches_jr, flags_jr = filter_matching_rows(p_smith, [row_jr])
+        self.assertEqual(len(matches_jr), 1)
+        self.assertEqual(flags_jr, [])
+
+        row_other = SearchRowSummary(
+            row_index=0,
+            first_name="JOHN",
+            last_name="JONES",
+            dob=date(1980, 1, 2),
+            member_id="111222333",
+        )
+        matches_diff, flags_diff = filter_matching_rows(p_smith, [row_other])
+        self.assertEqual(matches_diff, [])
+        self.assertEqual(flags_diff, ["last_name_mismatch"])
+
+    def test_plan_name_group_id_strip_acronyms_and_shared_declining_f_cls(self) -> None:
+        self.assertEqual(
+            normalize_plan_name_case("BVV CA FS EP CUST (1029197)"),
+            "BVV CA FS EP CUST",
+        )
+        self.assertEqual(
+            normalize_plan_name_case("BVV EMB EX FI EP CA CDI (1040482)"),
+            "BVV EMB EX FI EP CA CDI",
+        )
+
+        patient = PatientInput(first_name="Alex", last_name="Kim", dob=date(2020, 1, 1))
+        plan = PlanBenefit(
+            plan_name="Microsoft General (1055392)",
+            member_id="999888777",
+            exam=ExamBenefit(eligible=True, copay=0),
+            cl_fit=ClFitBenefit(standard_copay=0, premium_copay=0),
+            frame=FrameBenefit(allowance=None, copay=0),
+            sv=SvBenefit(copay=None),
+            contacts=ContactsBenefit(
+                allowance=None,
+                copay=0,
+                conventional="15% off retail price",
+                disposable="100% of amount over remaining balance",
+            ),
+            declining_balance=DecliningBalance(
+                starting=500, remaining=500, shared_with_cle=True
+            ),
+        )
+        res = evaluate_verification(patient, [plan], verification_date=VERIF_DATE)
+        self.assertEqual(
+            res.appointment_note,
+            "12/01/26 EM E0. CLE 0/0. F/CLS500. ID 999888777. -D",
+        )
+        self.assertEqual(res.notes_column_note, "AK EM 0. CLE 0/0.")
 
 
 if __name__ == "__main__":

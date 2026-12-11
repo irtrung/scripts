@@ -1042,6 +1042,26 @@ class PlaywrightEyeMedBackend:
         live_table_mode = bool(self.selectors.info_table_selector) and not bool(
             self.selectors.detail_exam_copay_selector
         )
+        if (
+            live_table_mode
+            and self.selectors.benefits_table_selector
+            and not self._any_visible(self.selectors.benefits_table_selector)
+            and self.selectors.show_benefits_link_selector
+            and self._any_visible(self.selectors.show_benefits_link_selector)
+        ):
+            self.page.locator(self.selectors.show_benefits_link_selector).first.click()
+            try:
+                self.page.wait_for_load_state("networkidle", timeout=3000)
+            except Exception:
+                pass
+            self._wait_for_settle()
+            try:
+                self.page.locator(self.selectors.benefits_table_selector).first.wait_for(
+                    state="visible", timeout=self.settle_timeout_ms
+                )
+            except Exception:
+                pass
+
         if live_table_mode:
             table_targets = [
                 s

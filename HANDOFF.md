@@ -1,7 +1,18 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-04
+- **Date:** 2026-12-10
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-10)
+- **EyeMed live portal fixes & verification (`Eyemed/`):**
+  - Updated `eyemed_verifier/selectors.py` (`provider_select_selector` to support `#providerSelect` / `select[name='provIdx']` and added `show_benefits_link_selector`) and `eyemed_verifier/runner.py` (automatically click `"Show Member Benefits"` when `table.member-benefits-table` is hidden).
+  - Updated `eyemed_verifier/parsers.py`: added generational last-name suffix matching (`jr`, `sr`, `ii`, `iii`, `iv`, `v`, including concatenated suffixes) in `filter_matching_rows`, and updated `normalize_plan_name_case` to strip trailing parenthetical numeric group IDs while preserving EyeMed plan-code acronyms.
+  - Updated `eyemed_verifier/formatter.py` and `Eyemed/SPEC.md` for the Dec 10, 2026 note rules:
+    - `Optos <amount>.` placed right after exam copay in both `appointment_note` and `notes_column_note` when under `$39` (omitted at `$39+`).
+    - Dropped `out_of_state_address` flagging from verification output and reports.
+    - Emit discount-only contacts (`CLS<pct>% off retail.`) when no CLS dollar allowance exists (excluding declining-balance/Microsoft General plans).
+    - Microsoft General `$500` exception: emits `F/CLS500.` with no `CLE/materials combined` line (other shared declining balances retain `CLE/materials combined <amount>.`).
+  - Updated `Eyemed/tests/test_formatter_and_parsers.py` (`26/26` offline unit + Playwright DOM tests passing) and confirmed live batch + single-patient suffix verification against `claims.eyemedvisioncare.com`.
 
 ## Completed (Office PC, 2026-12-04)
 - Added `shared_creds.autofill_login()` (best-effort OS-vault login autofill; never raises, never logs secrets; falls back to manual sign-in) and wired it into `WorkSchedule` (TAB; also used by `schedule_watcher.py`), `TabNotes` (TAB), `CL_Trials` (Luna/Luxottica login page), and `Claims` (VCP, RevolutionEHR, TAB). Added `save_logins.py` (`--only tab revolution luna vcp eyefinity`, `--clear`) to save logins in one pass. Test suites pass; TAB headless autofill verified live.

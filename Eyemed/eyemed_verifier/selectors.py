@@ -59,12 +59,15 @@ class PortalSelectors:
     row_open_detail_selector: str = ""
 
     # Confirmed §2.3: EyeMed Spring Web Flow Member Details & Routine/Medical/Additional Purchase tabs
-    provider_select_selector: str = "#selectedPal"
+    provider_select_selector: str = "#selectedPal, #providerSelect, select[name='provIdx']"
     location_select_selector: str = "#selectedLocIdx"
     member_details_heading_selector: str = "h1:has-text('Member Details')"
     info_table_selector: str = "table.info-table"
     service_elig_table_selector: str = "table#facetsElig"
     benefits_table_selector: str = "table.member-benefits-table"
+    show_benefits_link_selector: str = (
+        "a:has-text('Show Member Benefits'), button:has-text('Show Member Benefits'), input[value*='Show Member Benefits' i]"
+    )
     related_members_table_selector: str = "table#related-members"
 
     detail_container_selector: str = "h1:has-text('Member Details'), table.member-benefits-table"
