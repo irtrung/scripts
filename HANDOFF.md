@@ -1,7 +1,17 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-10
+- **Date:** 2026-12-12
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-12 / 2026-12-11)
+- **TAB Notes live verification & dry-run tooling (`TabNotes/`):**
+  - Confirmed `Intake Forms` (`Incomplete`) row and DIF `Send Email Reminder` (`a.text-underline-link[onclick*="sendEmail"]`) selector on a live Incomplete NP appointment (`--discover-details`).
+  - Confirmed `finished` (`validationInsuranceParams`) commits Update Appointment edits (`reason`, `notes`) and `EventForm` `save` commits `N. Notes` (`eventName`) with read-back verified on a supervised live write (`--supervised`).
+  - Updated `TabNotes/tab_notes/selectors.py` (`confirmed_on_live_run = True`) and `TabNotes/SPEC.md` (§1.3 & §5).
+  - Verified Windows Credential Manager (`SITE_TAB`) autofill + persistent `browser_state/tab_profile` login reuse across live runs.
+  - Added `--dry-run-live` mode in `TabNotes/run_tab_notes.py` and `TabNotes/tab_notes/runner.py` (`TabNotesBatchRunner(..., dry_run=True)`) for strictly read-only Current TAB vs. Planned diffs without saving or clicking DIF links.
+  - Updated `_parse_flags()` in `TabNotes/tab_notes/io_loader.py` to accept `list[str]` flags emitted by `Assignment` and `Eyemed` outputs.
+  - Verified `TabNotes` offline unit + Playwright DOM suite (`22/22` passing, including `test_dry_run_live_never_writes_and_returns_planned_diff`), `--dry-run-demo` (`4/4`), and a 22-patient live `--dry-run-live` shadow run across two clinic dates (zero errors, zero unintended writes).
 
 ## Completed (Office PC, 2026-12-10)
 - **EyeMed live portal fixes & verification (`Eyemed/`):**
@@ -42,7 +52,8 @@
 
 ## Open Items / Next Steps (Office PC)
 1. Confirm the Task Scheduler job runs cleanly (Last Run Result 0) and that a real new booking sends `NEW MM/DD`.
-2. Live-test vault autofill for CL_Trials (Luna), Claims (VCP/Rev), and TabNotes on first real runs; 2FA still needs manual input. Claims does not autofill EyeMed yet.
+2. Optional spot-check for `TabNotes`: run `--supervised` once on an `eligible`/`Approved` patient (to observe `insStatus=APPROVE` + `cashPatient=Yes` on `finished`) and once on an `Incomplete` NP appointment (to observe the live `Send Email Reminder` click).
+3. Live-test vault autofill for CL_Trials (Luna) and Claims (VCP/Rev) on first real runs; 2FA still needs manual input. Claims does not autofill EyeMed yet.
 
 ## Open Items / Next Steps (Mac)
 - Pull the persistent login, vault, and `autofill_login`/`save_logins.py` updates (`resume`), then run `python3 save_logins.py` on Mac.

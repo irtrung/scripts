@@ -898,11 +898,13 @@ class TabNotesBatchRunner:
         logger: RunLogger | None = None,
         human_delay_sec: float = 1.5,
         sleep_fn: Callable[[float], None] = time.sleep,
+        dry_run: bool = False,
     ) -> None:
         self.backend = backend
         self.logger = logger or RunLogger()
         self.human_delay_sec = human_delay_sec
         self.sleep_fn = sleep_fn
+        self.dry_run = dry_run
 
     def process_patient(self, inp: TabNoteInput) -> TabNoteOutput:
         start = time.monotonic()
@@ -941,6 +943,53 @@ class TabNotesBatchRunner:
                 out.tab_edit_skipped = plan.skip_reason
                 out.status = "done"
                 out.read_back_verified = True
+            self._log(inp, before_state, out, start)
+            return out
+
+        # Case 2b: Dry-run live shadow comparison (strictly read-only: never saves or clicks DIF)
+        if self.dry_run:
+            actions = ActionsTaken(
+                symptoms_written=plan.target_symptoms is not None,
+                patient_notes_written=plan.target_patient_notes is not None,
+                notes_column_written=plan.target_notes_column is not None,
+                old_note_replaced=plan.old_note_replaced,
+                old_note_removed=plan.old_note_removed,
+                moved_to_check_column=plan.move_to_check_column,
+                status_set=plan.target_insurance_status,
+                will_use_insurance_set=plan.target_will_use_insurance,
+                text_pref_set=plan.set_text_pref,
+                mail_set=plan.set_mail_pref,
+                dif_sent=DifSentResult(email=plan.send_dif_email, text=plan.send_dif_text),
+            )
+            out.actions = actions
+            out.symptoms_after = (
+                plan.target_symptoms if plan.target_symptoms is not None else before_state.symptoms_text
+            )
+            out.patient_notes_after = (
+                plan.target_patient_notes
+                if plan.target_patient_notes is not None
+                else before_state.patient_notes_text
+            )
+            out.notes_column_after = (
+                plan.target_notes_column
+                if plan.target_notes_column is not None
+                else before_state.notes_column_text
+            )
+            out.status = "dry_run"
+            out.read_back_verified = False
+            print(f"\n[DRY-RUN LIVE] {inp.patient} ({inp.appointment_date} {inp.appointment_time})")
+            print(f"  Current TAB: Symptoms={before_state.symptoms_text!r}")
+            print(f"  Planned:     Symptoms={out.symptoms_after!r}")
+            print(f"  Current TAB: PatientNotes={before_state.patient_notes_text!r}")
+            print(f"  Planned:     PatientNotes={out.patient_notes_after!r}")
+            print(f"  Current TAB: N.Notes={before_state.notes_column_text!r}")
+            print(f"  Planned:     N.Notes={out.notes_column_after!r}")
+            print(
+                f"  Flags:       insStatus={before_state.insurance_status!r}->{plan.target_insurance_status!r} | "
+                f"will_use={before_state.will_use_insurance!r}->{plan.target_will_use_insurance!r} | "
+                f"text_pref={plan.set_text_pref} | mail_pref={plan.set_mail_pref} | "
+                f"dif=(email={plan.send_dif_email}, text={plan.send_dif_text})"
+            )
             self._log(inp, before_state, out, start)
             return out
 

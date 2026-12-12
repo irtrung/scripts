@@ -63,9 +63,11 @@ def _parse_tab_state(raw: dict[str, Any] | None) -> TabState | None:
     )
 
 
-def _parse_flags(raw: dict[str, Any] | None) -> PatientFlags:
+def _parse_flags(raw: dict[str, Any] | list[str] | None) -> PatientFlags:
     if not raw:
         return PatientFlags()
+    if isinstance(raw, list):
+        raw = {str(item): True for item in raw if isinstance(item, str)}
 
     with_raw = raw.get("with_patient")
     with_flag = (

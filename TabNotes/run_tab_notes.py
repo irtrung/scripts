@@ -190,6 +190,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run offline demo with fictitious §4.4 patients (no browser/network).",
     )
+    parser.add_argument(
+        "--dry-run-live",
+        action="store_true",
+        help="Read live TAB state and print Current vs. Planned diff without saving anything.",
+    )
     return parser
 
 
@@ -228,6 +233,7 @@ def _run_live_once(
                 backend,
                 logger=logger,
                 human_delay_sec=args.delay,
+                dry_run=args.dry_run_live,
             )
             return runner.run_batch(patients)
         finally:

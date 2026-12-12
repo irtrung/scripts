@@ -16,6 +16,7 @@ from tab_notes.models import (
     WithPatientFlag,
 )
 from tab_notes.note_engine import build_note_plan, hunt_vsp_member_id, validate_verification_notes
+from tab_notes.runner import TabNotesBatchRunner
 
 
 class TestSpecExamples(unittest.TestCase):
@@ -313,6 +314,67 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         plan = build_note_plan(inp)
         self.assertFalse(plan.should_edit_tab)
         self.assertIsNotNone(plan.needs_review_reason)
+
+    def test_dry_run_live_never_writes_and_returns_planned_diff(self) -> None:
+        class _ReadOnlySpyBackend:
+            def __init__(self, state: TabState) -> None:
+                self.state = state
+                self.write_form_calls = 0
+                self.write_notes_calls = 0
+
+            def ensure_signed_in(self) -> None:
+                return None
+
+            def navigate_to_date(self, appointment_date: str) -> None:
+                return None
+
+            def read_patient_state(self, patient: TabNoteInput) -> TabState:
+                return self.state
+
+            def write_appointment_form(self, patient, plan, current_state):
+                self.write_form_calls += 1
+                raise AssertionError("write_appointment_form must not be called in dry_run")
+
+            def write_notes_column(self, patient, note_text: str, slot_time: str):
+                self.write_notes_calls += 1
+                raise AssertionError("write_notes_column must not be called in dry_run")
+
+            def read_notes_column(self, slot_time: str) -> str | None:
+                return self.state.notes_column_text
+
+            def recover_to_home(self) -> None:
+                return None
+
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-01",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            verification_date="2026-12-01",
+            verification=VerificationRecord(
+                status="eligible",
+                carrier="EM",
+                appointment_note="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                notes_column_note="JR EM 10. CLE 40/90%.",
+                tab_status="Approved",
+            ),
+        )
+        backend = _ReadOnlySpyBackend(TabState(appointment_status="Confirmed", intake_forms="Completed"))
+        runner = TabNotesBatchRunner(backend, human_delay_sec=0, dry_run=True)
+        out = runner.run_batch([inp])[0]
+
+        self.assertEqual(backend.write_form_calls, 0)
+        self.assertEqual(backend.write_notes_calls, 0)
+        self.assertEqual(out.status, "dry_run")
+        self.assertFalse(out.read_back_verified)
+        self.assertEqual(
+            out.symptoms_after,
+            "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+        )
+        self.assertEqual(out.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
+        self.assertEqual(out.actions.status_set, "Approved")
+        self.assertEqual(out.actions.will_use_insurance_set, "Yes")
 
 
 if __name__ == "__main__":

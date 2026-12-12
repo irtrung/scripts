@@ -1,17 +1,17 @@
 """TAB (Total Recall) URLs and DOM selectors (§1 & §5).
 
-Confirmed on read-only discovery runs (task-127 & task-213, Apache Struts DOM):
+Confirmed on read-only discovery runs (task-127, task-213, and Dec 11, 2026 live probes)
+and supervised live write verification (Dec 11, 2026, Apache Struts DOM):
 - Schedule (`form[name='scheduleForm'][action*='schedulelist']`), grid columns:
   0=Time, 1=Exam, 2=Middle check (never write), 3=N. Notes, 4=Next EE, 5=Time
 - Update Appointment (`form[name='scheduleForm'][action*='appt/edit']`), including:
   `textarea[name='reason']`, `textarea[name='notes']`, radio `insStatus`,
   `select[name='cashPatient']` (`'0'='Yes'` using insurance, `'1'='No'` OOP),
-  `Status:` row, `Intake Forms` row, Audit History, `< back` (`doPrevious`), `finished` (`validationInsuranceParams`)
-- Notes-column EventForm (`form[name='EventForm'][action*='EditEvent']`)
-
-Remaining [TO CONFIRM] items before flipping `confirmed_on_live_run = True`:
-1. Confirm exact DIF `[Send Email]` / `[Send Text]` click behavior on a live NP appointment.
-2. Confirm `finished` vs `< back` save-commit behavior on the first supervised live write (and §3.2 fallback).
+  `Status:` row, `Intake Forms` row (`Completed` / `Incomplete`), DIF `Send Email Reminder`
+  (`a.text-underline-link[onclick*='sendEmail']`), Audit History, `< back` (`doPrevious`),
+  and `finished` (`validationInsuranceParams` — confirmed to commit edits verified by read-back).
+- Notes-column EventForm (`form[name='EventForm'][action*='EditEvent']`) — `save` commits
+  `input[name='eventName']` verified by schedule read-back.
 """
 
 from __future__ import annotations
@@ -26,9 +26,8 @@ class TabSelectors:
     # §1.1: MUST be /totalrecall, NEVER bare examappointments.com
     start_url: str = "https://examappointments.com/totalrecall"
 
-    # Set True ONLY after the remaining [TO CONFIRM] items above are verified on the first supervised live write
-    # (or in local mock HTML fixtures during automated tests).
-    confirmed_on_live_run: bool = False
+    # Confirmed on supervised live discovery & live write verification (Dec 11, 2026).
+    confirmed_on_live_run: bool = True
 
     # §1.1 Sign-in / Azure B2C / quirk detection
     b2c_host_fragment: str = "b2clogin.com"
