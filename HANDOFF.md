@@ -4,6 +4,17 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-16 / 2026-12-15)
+- **Assignment / VSP verifier Dec 14 rule alignment & live hardening (`Assignment/`):**
+  - Updated `Assignment/assignment_verifier/formatter.py`, `parsers.py`, `models.py`, `io_loader.py`, `runner.py`, `verify_assignment.py`, `SPEC.md`, and `README.md` for Dec 14 Muse rules and decisions (#1–#12, #14):
+    - Eyefinity fallback triggers on **any** VCP VSP exam not-eligible result (with or without `next_eligible`) or VCP not-found, plus the step-12 safety guard (`eyefinity_fallback_required`).
+    - Carrier routing: `Cigna`, `Aetna`, `EyeMed`, `Humana Vision`, and `Anthem Blue View Vision` -> `out_of_scope` (`route_to_eyemed`); `FEP Blue` -> `Davis` (`FEP (Davis TO)`); non-FEP/non-Blue-View `BCBS` -> `no_portal` (`verify_by_phone`).
+    - Removed `id_mismatch` and `id_mismatch_detail`; retained MetLife -> VSP auto-substitution when no matching MetLife plan lists.
+    - ID hunt parses concatenated carrier+digits (`VSP5231`, trailing digits) and checks `prior_appointment_notes` before `need_id`; VCP uses full ID in `#insurance` (+ optional `#lastSsn`), while Eyefinity uses separate `#member-search-full-id` vs `#member-search-last-four`.
+    - Non-EyeMed `not_found` notes include `Tried ID = ...`; `need_id`, `not_found`, and `not_eligible` set `flag: eyemed_check_before_text`; `Primary` clauses title-case names with `M/D/YY` DOB; multi-word last names take all initials; VSP filing extract emits `Auth 1` (while JSON `plans[].auth_id` preserves VCP `auth_id`); `--read-only-submitted` (`allow_submit=False`) and pre-submit newest-row attachment prevent double-submitting against office staff.
+  - Hardened live VCP & Eyefinity Playwright backends (`runner.py`, `selectors.py`, `verify_assignment.py`):
+    - VCP: plain-text `#benefitDetailsModel` header regex fallbacks + `N/A` regex fix, `"Member was not found with the information provided."` footer detection, `Contact Lens Fit & Follow-up` non-leak, blank `SvBenefit` suppression, 6-day `Submitted Request` date-window filter (`#datepickerfrom`/`#datepickerto`/`#MainContentbtnSearch`), VCP login redirect wait, placeholder `0000` ID override with `hunted_id`, multi-word portal last-name reconciliation, and anchored `Assignment/runs/` default paths.
+    - Eyefinity: confirmed live selectors (`EyefinitySelectors.confirmed_on_live_run = True`, `[id='0-availability-0']`), Angular keystroke+`Tab` fallback, two-step `patient-selection` -> `coverage-summary` navigation, `about:blank` `VSP Plan Summary` exam-copay-only popup extraction, closed-tab recovery, `secure-welcome`/`login-forward` redirect wait, and `input[id*='otp' i]` fix avoiding false OTP trigger on `forgotPasswordLink`.
+  - Verified `39/39` offline unit + Playwright mock-DOM tests passing (`Assignment/tests/`), clean 22-patient live `--read-only-submitted` run (0 portal errors), and live Eyefinity vault auto-login without manual pause.
 - **TAB Notes rule alignment, pipeline bridge, performance & live verification (`TabNotes/`):**
   - Updated `TabNotes/tab_notes/note_engine.py`, `models.py`, and `SPEC.md` for Dec 4–14 Muse rules:
     - Fixed `Complete` status guard (`{"complete", "completed", "checked out"}` + `not has_finished_button`) on same-day cancels.

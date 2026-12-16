@@ -105,8 +105,8 @@ def format_future_eligible_date(d: date) -> str:
     return f"{d.month}/{d.day}/{d.strftime('%y')}"
 
 
-def format_primary_dob(d: date, *, four_digit_year: bool = True) -> str:
-    """Format Primary subscriber DOB (default M/D/YYYY matching §4.4 Example 3 `5/4/1980`; M/D/YY optional)."""
+def format_primary_dob(d: date, *, four_digit_year: bool = False) -> str:
+    """Format Primary subscriber DOB (default M/D/YY e.g. 5/4/80 per Dec 14 rule; 4-digit optional)."""
     yr = str(d.year) if four_digit_year else d.strftime("%y")
     return f"{d.month}/{d.day}/{yr}"
 
@@ -143,9 +143,26 @@ def classify_carrier(
             is_vsp=True,
         )
 
-    # §0 & §1.3 Out-of-scope EyeMed / Aetna / Humana Vision / Anthem Blue View
-    if any(k in low for k in ("eyemed", "humana", "aetna", "blue view")):
-        label = "Humana Vision" if "humana" in low else ("Aetna" if "aetna" in low else "EyeMed")
+    # FEP Blue is Davis (§1.3 & Dec 14 rule — must check BEFORE BCBS / Blue)
+    if "fep" in low and ("blue" in low or "davis" in low):
+        return CarrierRouting(
+            route="vcp",
+            canonical_carrier="Davis",
+            vcp_carrier_option="FEP (Davis TO)",
+            notes_col_label="Davis",
+            is_versant=True,
+        )
+
+    # §0, §1.3 & Dec 14 rule: EyeMed / Humana / Aetna / Cigna / Anthem Blue View check EyeMed first
+    if any(k in low for k in ("eyemed", "humana", "aetna", "cigna", "blue view", "anthem")):
+        if "humana" in low:
+            label = "Humana Vision"
+        elif "aetna" in low:
+            label = "Aetna"
+        elif "cigna" in low:
+            label = "Cigna"
+        else:
+            label = "EyeMed"
         return CarrierRouting(
             route="out_of_scope",
             canonical_carrier=label,
@@ -153,15 +170,8 @@ def classify_carrier(
             notes_col_label=label,
         )
 
-    # §1.3 & §3.9 Cigna and BCBS are NOT in VCP -> status: no_portal, flag: verify_by_phone
-    if "cigna" in low:
-        return CarrierRouting(
-            route="no_portal",
-            canonical_carrier="Cigna",
-            vcp_carrier_option=None,
-            notes_col_label="Cigna",
-        )
-    if any(k in low for k in ("bcbs", "blue cross", "blue shield", "fep blue")):
+    # §1.3 & §3.9 Non-FEP, non-Blue-View BCBS has no portal -> status: no_portal, flag: verify_by_phone
+    if any(k in low for k in ("bcbs", "blue cross", "blue shield")):
         return CarrierRouting(
             route="no_portal",
             canonical_carrier="BCBS",
@@ -290,6 +300,8 @@ def _clean_direct_id(raw: str | None, *, allow_zeros: bool) -> str | None:
     cleaned = cleaned.strip("#:;,. ")
     if not cleaned:
         return None
+    if not any(ch.isdigit() for ch in cleaned):
+        return None
     if _is_all_zeros(cleaned):
         return cleaned if allow_zeros else None
     # If full SSN XXX-XX-1234 was entered, keep last 4 for SSN fields or full alphanumeric ID
@@ -300,7 +312,11 @@ def _clean_direct_id(raw: str | None, *, allow_zeros: bool) -> str | None:
     return cleaned
 
 
-def _extract_id_from_free_text(text: str | None) -> str | None:
+def _extract_id_from_free_text(
+    text: str | None,
+    *,
+    allow_bare_trailing_digits: bool = False,
+) -> str | None:
     """Extract an embedded member ID or SSN last-4 from Primary Insurance Name, Notes, or Symptoms (§2.2)."""
     if not text or not text.strip():
         return None
@@ -315,6 +331,15 @@ def _extract_id_from_free_text(text: str | None) -> str | None:
             if _is_all_zeros(cand):
                 continue
             if NOTE_SHORTHAND_TOKEN_RE.match(cand):
+                continue
+            return cand
+
+    if allow_bare_trailing_digits:
+        # Scrub benefit shorthand tokens (e.g. E10/50, SV50, F70, CLS105) before matching trailing/bare IDs
+        clean_scrub = re.sub(r"\b(?:E|F|SV|CLS|CLE|OPT)\d+(?:/\d+)?\b", " ", scrubbed, flags=re.IGNORECASE)
+        for m in re.finditer(r"(\d{4,15})\b", clean_scrub):
+            cand = m.group(1).strip()
+            if _is_all_zeros(cand) or cand == "9669":
                 continue
             return cand
 
@@ -337,11 +362,15 @@ def hunt_member_id(
     """
     allow_zeros = not routing.is_vsp
 
-    # 1. §2.2: Identify VSP patients/notes by subscriber's SSN (last 4) when subscriber differs from patient
-    if routing.is_vsp and patient.has_distinct_subscriber_in_input:
+    # 1. §2.2 & live VCP: For VSP, prefer valid 4-digit SSN last-4 (subscriber first, then patient)
+    # because VCP's VSP (TARGET OPTICAL) form requires Last 4 of SSN *.
+    if routing.is_vsp:
         sub_ssn = _clean_direct_id(patient.subscriber_ssn_last4, allow_zeros=False)
-        if sub_ssn:
+        if sub_ssn and len(sub_ssn) == 4 and sub_ssn.isdigit():
             return sub_ssn, "subscriber_ssn_last4"
+        pat_ssn = _clean_direct_id(patient.ssn_last4, allow_zeros=False)
+        if pat_ssn and len(pat_ssn) == 4 and pat_ssn.isdigit():
+            return pat_ssn, "ssn_last4"
 
     # 2. Direct Member Number
     mem = _clean_direct_id(patient.member_id, allow_zeros=allow_zeros)
@@ -357,8 +386,10 @@ def hunt_member_id(
     if pat_ssn:
         return pat_ssn, "ssn_last4"
 
-    # 4. Primary Insurance Name (e.g. "VSP 5231")
-    ins_id = _extract_id_from_free_text(patient.primary_insurance_name)
+    # 4. Primary Insurance Name (e.g. "VSP 5231", "VSP5231", trailing digits)
+    ins_id = _extract_id_from_free_text(
+        patient.primary_insurance_name, allow_bare_trailing_digits=True
+    )
     if ins_id:
         return ins_id, "primary_insurance_name"
 
@@ -380,6 +411,13 @@ def hunt_member_id(
     sym_id = _extract_id_from_free_text(patient.symptoms)
     if sym_id:
         return sym_id, "symptoms"
+
+    # 7b. Prior appointments / history notes (Dec 14 rule: check before need_id)
+    prior_id = _extract_id_from_free_text(
+        patient.prior_appointment_notes, allow_bare_trailing_digits=True
+    )
+    if prior_id:
+        return prior_id, "prior_appointment_notes"
 
     # 8. Non-VSP plans may try zeros (§2.2 & §2.3); VSP MUST NEVER search with 0000 (§2.2 & §3.1)
     if not routing.is_vsp:
@@ -423,17 +461,20 @@ def normalize_assignment_plan_name(plan_name: str, routing: CarrierRouting) -> s
 
 
 def normalize_person_name_case(raw: str) -> str:
-    """Convert ALL-CAPS portal names like 'TIFFANY UYEN' or 'CHEN, MARIA' into normal title case (§4.2)."""
+    """Convert ALL-CAPS or all-lowercase portal/TAB names like 'TIFFANY UYEN' or 'chen, maria' into title case."""
     cleaned = " ".join(raw.strip().split())
     if not cleaned:
         return ""
+
+    def _fix_part(seg: str) -> str:
+        return "-".join(p.title() if (p.isupper() or p.islower()) else p for p in seg.split("-"))
+
     parts: list[str] = []
     for token in cleaned.split(" "):
         if token.endswith(","):
-            stem = token[:-1]
-            parts.append((stem.title() if stem.isupper() else stem) + ",")
+            parts.append(_fix_part(token[:-1]) + ",")
         else:
-            parts.append(token.title() if token.isupper() else token)
+            parts.append(_fix_part(token))
     return " ".join(parts)
 
 
@@ -587,7 +628,7 @@ def parse_vcp_exam_fields(
     eligible: bool
     if eligible_text and eligible_text.strip():
         el_low = eligible_text.strip().lower()
-        if el_low in {"yes", "eligible", "true", "active", "y"}:
+        if el_low in {"yes", "eligible", "true", "active", "y", "authorized", "available"}:
             eligible = True
         elif el_low in {"no", "not eligible", "ineligible", "false", "inactive", "n"}:
             eligible = False

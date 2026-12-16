@@ -32,9 +32,8 @@
 Confirmed `#carrierCombo` option labels (Dec 1, 2026):
 `Aetna`, `Aflac Savings`, `Avesis`, `Community Eyecare (CEC)`, `DAVIS (NON FEP TO)`, `EyeMed`, `FEP (Davis TO)`, `GVS (Use VBA to Search Members)`, `GVS DIRECT`, `HERITAGE VISION`, `META EMPLOYEE USE VSP (TO)`, `METLIFE (Target)`, `NATIONS BENEFITS`, `NATIONS FLEX CARD`, `NVA (CIAO ONLY)`, `Superior Vision`, `UNITED HEALTH CARE (SPECTERA)`, `VBA (Routine Vision)`, `VBA (Sun)`, `VSP (TARGET OPTICAL)`, plus Medicaid / void options (`X-NEVADA MEDICAID`, `X-VBA`, `X-VIRGINIA MEDICAID`, `X-Void *`).
 
-- **Cigna and BCBS are NOT in VCP.** Do not try to run them there — output `status: no_portal` with `flag: verify_by_phone` and move on.
-- **Humana Vision is NOT a VCP plan** — it is EyeMed (separate spec).
-- **MetLife:** if no matching MetLife plan is listed when submitting, use VSP instead.
+- **Cigna, Aetna, EyeMed, Humana Vision, and Anthem Blue View Vision route to EyeMed first (`out_of_scope` / `route_to_eyemed`)** — check on EyeMed by name + DOB before flagging/labeling (e.g. just `"Cigna"` if not pulled up). **FEP Blue** routes to `Davis` (`FEP (Davis TO)`). Non-FEP/non-Blue-View **BCBS** is NOT in VCP (`status: no_portal`, `flag: verify_by_phone`).
+- **MetLife:** if no matching MetLife plan is listed when submitting, use VSP instead (keep rule).
 - **Davis / Superior run on Versant systems.** If Versant is down, VCP searches for those carriers fail or return nothing — output `status: needs_review` with `flag: versant_down`, do not mark the patient not found.
 
 ## 2. Search inputs & data to extract
@@ -46,7 +45,7 @@ Confirmed `#carrierCombo` option labels (Dec 1, 2026):
 | Carrier / plan | Yes | `select#carrierCombo` (Select2 `#s2id_autogen1` wrapper); exact options confirmed in §1.3 |
 | Patient first + last name | Yes | `#memberFirstName` (`customerFirstName`), `#memberLastName` (`customerLastName`) |
 | Patient DOB | Yes | `#memberDob` (`customerDob`, `MM/DD/YYYY`) |
-| Member ID, or SSN last 4 | Varies | `#memberId` (`memberId`) or `#lastSsn` (`customerSSN`); VSP: member ID or last 4 (§2.2). Also `#insurance` (`insuranceID`), `#aarpMemberIdInput`, `#aetnaId`. |
+| Member ID, or SSN last 4 | Varies | `#insurance` (`insuranceID`, full member ID + uncheck `#insuranceNotAvailable`) or `#lastSsn` (`customerSSN`, SSN last 4). If both full ID and SSN last 4 exist, VCP uses full ID in `#insurance` (and optionally SSN last 4 in `#lastSsn`). Also `#memberId`, `#aarpMemberIdInput`, `#aetnaId`. |
 | Subscriber name + DOB | When the patient is a dependent | Dependent radios `#sameascustomerno` / `#sameascustomeryes` (`tempSubscriberSameAsCustomer`); `input[name='subscriberFirstName']` (DOM id typo `#SFirsttName`), `#SLastName` (`subscriberLastName`), `#SDateOfBirth` (`subscriberDob`), `#SLastSsn` (`subscriberSSN`) |
 | Subscriber Employer | Now required by the form | `#Employer` (`subscriberEmployer`) — see §2.3 |
 | Date span | Yes | 6-day span max, ending with the appointment date or today's date (§2.4) — confirmed on `submittedrequest.emvc`: `#datepickerfrom` (`requestFromDate`), `#datepickerto` (`requestToDate`), `#MainContentbtnSearch` (`searchRequest`) |
@@ -54,7 +53,7 @@ Confirmed `#carrierCombo` option labels (Dec 1, 2026):
 
 ### 2.2 VSP member-ID hunt (before searching)
 
-Before writing "VSP need ID" or concluding a member ID is missing, check ALL of these fields in TAB for a member ID and the plan name: Member Number, SSN last 4, Primary Insurance Name (staff sometimes append the last 4 there, e.g. "VSP 5231"), Group Number, Patient Notes, Symptoms. The ID may be in any of them.
+Before writing "VSP need ID" or concluding a member ID is missing, check ALL of these fields in TAB for a member ID and the plan name: Member Number, SSN last 4, Primary Insurance Name (staff sometimes append the last 4 with or without a space, e.g. `"VSP 5231"` or `"VSP5231"`), Group Number, Patient Notes, Symptoms, and prior appointments / history notes. The ID may be in any of them.
 
 - If no ID or last 4 is listed anywhere, **STOP — do not search**. Output the VSP-need-ID note (§4.3). Never search VSP with 0000.
 - For other (non-VSP) plans with no ID, zeros may be tried.
@@ -69,7 +68,7 @@ Before writing "VSP need ID" or concluding a member ID is missing, check ALL of 
 
 ### 2.4 Submitting searches and polling Submitted Requests — CONFIRMED Dec 1, 2026
 
-1. **Submit VSP searches first** — they take the longest.
+1. **Submit VSP searches first** — they take the longest. **Ownership / double-submit guard:** before submitting, inspect `Submitted Request` and attach any existing `Pending`/`Completed` row for that patient + carrier (selecting the newest row) instead of double-submitting. Use `--read-only-submitted` when another operator submits searches in VCP and the script should only read `Submitted Request` rows (unsubmitted patients are marked `needs_review` with `flag: not_submitted_in_vcp`).
 2. **Date window:** search in 6-day spans (not 7 — e.g. Nov 6–12 works, Nov 6–13 is rejected), ending with either the appointment date or today's date. Only search further back rarely (e.g. the patient rescheduled to a later date after insurance was already verified). Confirmed date-filter inputs on `submittedrequest.emvc`: `#datepickerfrom` (`requestFromDate`), `#datepickerto` (`requestToDate`), `#MainContentbtnSearch` (`searchRequest`).
 3. After submitting, the result is NOT immediate. Open **Submitted Request** (`/luxvisioncare/submittedrequest.emvc`, table `table#submittedRequest` with columns `1=Request | 2=Response | 3=Patient Name | 4=Carrier | 5=Store | 6=Status` where col 6 holds the clickable `<a>` `_eventId=getBenefitDetails` link and status text e.g. `Completed`, confirmed Dec 1, 2026) and check the status. **The status does not update on its own — wait a few minutes, then click Submitted Request again to see the updated status.**
 4. **Polling:** re-check Submitted Request on a polling loop until each submission is Completed or Incomplete. Typical waits: VSP ~4 hours early morning, ~17–19 minutes later same-day (2–5 minutes observed on some days). The script must support long polling with a configurable timeout and must record each submission's ID, submit time, and status transitions. If a search is still pending at the end of the run, output `status: pending` and re-check it on the next run — do not conclude it failed.
@@ -95,16 +94,16 @@ Extract per patient:
 - **DOB from the VCP detail page only** for the filing extract — never guess a DOB.
 - **Assignment-plan benefits unclear?** If the VCP detail does not list assignment plan details, look them up on the Assignment Group Search page at `https://claims.eyemedvisioncare.com/claims/assignmentplan.emvc?execution=e2s1` — enter the group name = the full plan name found in VCP. (NOT the left-menu 'Groups' link.) This is a lookup aid for the operator; the script records `flag: assignment_lookup_needed` if the detail is missing.
 
-### 2.6 Eyefinity fallback (VSP only) — Search form, result grid & coverage-summary confirmed Dec 1, 2026 ([TO CONFIRM] `VSP Plan Summary` exam copay `$` selector)
+### 2.6 Eyefinity fallback (VSP only) — CONFIRMED Dec 15, 2026 (`VSP Plan Summary` popup)
 
-Trigger — **only this case:** VCP says a VSP patient is **not eligible for the exam with no next eligible date**.
+Trigger — **any VCP VSP not-eligible result (with or without a next eligible date) or when VCP returns no plan record.**
 
 1. Verify on the actual VSP site: start at `https://portal.eyefinity.com/secure-ecp-central/home`, member search at `https://eclaim.eyefinity.com/secure/eInsurance/member-search`.
 2. Login: saved Eyefinity login (sso.vspvision.com, username + password, saved Nov 30, 2026). Vault only; **PAUSE POINT** if a sign-in challenge appears. (**Confirmed Dec 1, 2026:** Eyefinity presented no 2FA/login challenge during supervised discovery; signed-in header includes `#header-top-row-profile` and `#header-home-link`.)
-3. **Search by the primary subscriber, not the patient.** On a VSP plan the member has to be found through the primary — a patient-direct search can return nothing while the subscriber search lists them as a dependent (e.g. spouse). Confirmed member-search form controls: `#member-search-dos`, `#member-search-first-name`, `#member-search-last-name`, `#member-search-dob`, `#member-search-last-four`, `#member-search-full-id`, `#member-search-search-button`. Confirmed result grid (`mat-row`): `#member-search-result-name-data` (`.mat-column-name`, clickable action-link), `#member-search-result-dob-data-0` (`.mat-column-dateOfBirth`), `#member-search-result-city-state-data`, `#member-search-result-client-name-data`. Confirmed `coverage-summary` controls: `#0-availability-0` (Exam Authorized) and `#coverage-summary-vsp-plan-summary-link` (`VSP Plan Summary`).
-4. Extract **only the exam copay**. Eyefinity's other benefit details show **in-network coverage, which is not accurate for Target (out of network)** — do not use its frame / SV / CLS figures in any note.
-5. Eyefinity shows **no exam reimbursement figure and no numeric member ID** — write `E0` with no `/reimbursement`. The member ID in the note is the SSN last 4 / TAB identifier already on file.
-6. If VCP can't find the VSP plan but Eyefinity can, the note is the exam-copay-only form (§4.3).
+3. **Search by the primary subscriber, not the patient.** On a VSP plan the member has to be found through the primary — a patient-direct search can return nothing while the subscriber search lists them as a dependent (e.g. spouse). Confirmed member-search form controls: `#member-search-dos`, `#member-search-first-name`, `#member-search-last-name`, `#member-search-dob`, `#member-search-last-four` (SSN last 4), `#member-search-full-id` (full member ID), `#member-search-search-button`. Eyefinity uses separate fields for full ID (`#member-search-full-id`) vs SSN last 4 (`#member-search-last-four`). Angular inputs require keystrokes + `Tab` blur when `.fill()` leaves search disabled. Clicking a `mat-row` opens the `patient-selection` view (select the matching row under `View Coverage Summary and Issue Authorization`) leading to `coverage-summary`. Confirmed `coverage-summary` controls: `[id='0-availability-0']` (`Authorized`) and `#coverage-summary-vsp-plan-summary-link` (`VSP Plan Summary`), which opens an `about:blank` popup tab containing the `WellVision® Exam` copay (`$`).
+4. Extract **only the exam copay** (from the `VSP Plan Summary` popup if eligible and inline copay is blank, then close the popup tab). Eyefinity's other benefit details show **in-network coverage, which is not accurate for Target (out of network)** — do not use its frame / SV / CLS figures in any note.
+5. Eyefinity shows **no exam reimbursement figure** — write `E<copay>` with no `/reimbursement`. The member ID in the note is the member ID / SSN last 4 on file.
+6. If VCP can't find the VSP plan (or says VSP not eligible) and Eyefinity shows exam eligible, the note is the exam-copay-only form (§4.3).
 7. Eyefinity is a fallback for that case only. All other VSP searches still go through VCP first.
 
 ## 3. Edge cases & portal gotchas
@@ -114,15 +113,15 @@ Trigger — **only this case:** VCP says a VSP patient is **not eligible for the
 | 3.1 | VSP, no ID or last 4 anywhere | ID hunt (§2.2) finds nothing | STOP searching. Output the VSP-need-ID note (§4.3). Never search with 0000. |
 | 3.2 | Submission Incomplete (missing employer) | Submitted Requests status = Incomplete | `status: incomplete_missing_employer`. Not a benefits result. Flag for the operator. |
 | 3.3 | Search still pending | Submitted Requests status = Pending after the polling window | `status: pending`. Re-check on the next run. Never conclude failure. |
-| 3.4 | VCP says not eligible, no next eligible date (VSP) | Completed result, exam not eligible, no date | Run the Eyefinity fallback (§2.6). Do not write "not eligible" from VCP alone — VCP is sometimes wrong here. |
+| 3.4 | VCP says not eligible (VSP, date or no date) | Completed result, exam not eligible (with or without `next_eligible`) | Run the Eyefinity fallback (§2.6). Do not write "not eligible" from VCP alone — VCP is sometimes wrong here. |
 | 3.5 | VCP can't find the plan, Eyefinity can (VSP) | VCP not found/ineligible + Eyefinity eligible | Exam copay only (§4.3). Do not use Eyefinity's frame/SV/CLS (in-network figures). |
-| 3.6 | VCP says not eligible WITH a next eligible date | Completed result with a date | No fallback. Output the not-eligible note with the date (§4.3). |
-| 3.7 | Not found vs not eligible | No plan record at all vs plan found but exam not eligible | Distinguish them in `status` and in the note. "Not found" ≠ "not eligible" / "inactive". |
-| 3.8 | Not-found re-check | Patient was not found on a previous run | Re-check in VCP ONLY if something changed in TAB since the last check (notes, appointment, approval status, ID, DOB). If nothing changed, output `status: skip_no_change`. |
-| 3.9 | Cigna / BCBS | Carrier is Cigna or BCBS | Not in VCP. `status: no_portal`, `flag: verify_by_phone`. Do not submit a VCP search. |
+| 3.6 | Eyefinity also confirms not eligible (dated) | VCP + Eyefinity show not eligible with a date | Output the not-eligible note with the date (§4.3) and `flag: eyemed_check_before_text`. |
+| 3.7 | Not found vs not eligible | No plan record at all vs plan found but exam not eligible | Distinguish them in `status` and in the note. Non-EyeMed `not_found` includes `Tried ID = ...`, plus `flag: eyemed_check_before_text`. |
+| 3.8 | Not-found re-check | Patient was not found on a previous run | Re-check in VCP ONLY if something changed in TAB since the last check (notes, prior appointment notes, appointment, approval status, ID, DOB). If nothing changed, output `status: skip_no_change`. |
+| 3.9 | EyeMed / Cigna / Aetna / Humana / Blue View vs non-FEP BCBS | Carrier routing | Cigna, Aetna, Humana Vision, EyeMed, and Anthem Blue View Vision -> `out_of_scope` (`flag: route_to_eyemed`); FEP Blue -> `Davis` (`FEP (Davis TO)`); non-FEP/non-Blue-View BCBS -> `no_portal` (`flag: verify_by_phone`). |
 | 3.10 | Versant down (Davis / Superior) | VCP searches for Davis/Superior fail or return nothing | `status: needs_review`, `flag: versant_down`. Do not mark not found. |
 | 3.11 | Subscriber DOB 01/01/1900 | VCP detail shows 1/1/00 | System default, not real. `flag: confirm_primary_dob`. Operator note: "Confirm primary DOB, VCP shows 1/1/00 likely a default. -D". |
-| 3.12 | TAB vs VCP member-ID mismatch | Search by TAB ID fails, or VCP returns a different member ID | Use whichever ID pulls up the patient. Set `flag: id_mismatch` with both IDs. Do not stop the patient for this. |
+| 3.12 | TAB vs VCP member-ID differences | Search by TAB ID fails, or VCP returns a different member ID | Use whichever ID pulls up the patient. No mismatch flag or note anywhere. |
 | 3.13 | Portal name has two first names | First-name field contains two names | Do not infer a last name. Match on TAB last name. Record `VCP <carrier>: FN = <names>` when plans differ. |
 | 3.14 | VSP is out of network | Always, at Target | Never write that VSP is in-network, never write that it is not accepted, and never cancel/flag an appointment because VSP is OON. Exam benefits and copay are usually the same in/out of network; materials differ. |
 | 3.15 | Occupational plan in the result | A VDT / computer-vision plan appears | Ignore it entirely; report only the vision plan. |
@@ -161,27 +160,27 @@ Trigger — **only this case:** VCP says a VSP patient is **not eligible for the
   "tab_status": "Approved | Declined",
   "appointment_note": "string — exact text for the TAB text boxes (§4.2)",
   "notes_column_note": "string — exact text for the TAB Notes column (§4.2)",
-  "flags": ["id_mismatch | confirm_primary_dob | verify_by_phone | versant_down | ..."]
+  "flags": ["eyemed_check_before_text | route_to_eyemed | confirm_primary_dob | verify_by_phone | versant_down | ..."]
 }
 ```
 
-The `filing` block is the slim filing extract for assignment patients (name, DOS, plan, member ID, Auth, DOB) — one line per patient, used by the separate claims-filing workflow. Mark not-eligible / not-found patients `do_not_file: true`.
+The `filing` block and filing extract cover assignment plans (including VSP, which uses `Auth 1` in the filing extract while JSON keeps the real VCP `auth_id`; non-VSP keeps its VCP `Auth <id>`, and DOB always comes from VCP detail only). Mark not-eligible / not-found patients `do_not_file: true`. **EM-before-texting gate:** `need_id`, `not_found`, and `not_eligible` outcomes set `flag: eyemed_check_before_text` so the TAB orchestrator enforces an EyeMed name/DOB check before any texting.
 
 ### 4.2 Note format (exact shorthand)
 
 General rules, all notes:
 
-- One line, segments separated by `. ` with a trailing period. Normal sentence case — **no all caps anywhere**. Code abbreviations stay capitalized: VSP, EM, F, SV, CLS, OOP, DIF.
+- One line, segments separated by `. ` with a trailing period. Normal sentence/title case — **no all caps anywhere**. Code abbreviations stay capitalized: VSP, EM, F, SV, CLS, OOP, DIF.
 - `E` = exam copay, `F` = frame allowance, `SV` = single-vision lens copay, `CLS` = contact lens allowance.
 - The date on the note is the **verification date** (the VCP submission date), format `M/D/YY`.
-- **Appointment text boxes** (Symptoms AND Patient Notes, new note on the top line): every note ends with ` -D`. No patient initials. Order: E, F, SV, CLS, then (VSP dependents only) Primary, then `ID ...` at the very end.
-- **Notes column** (third column, at the appointment time): **exam copay only** — no reimbursement, no frame/CLS, no ID, no Auth, no `-D`. Start with patient initials. Eligible: date is MM/DD only, no year. Future eligibility date: include the year.
+- **Appointment text boxes** (Symptoms AND Patient Notes, new note on the top line): every note ends with ` -D`. No patient initials. Order: E, F, SV, CLS, then (VSP dependents only) Primary, then `ID ...` at the very end. This script produces the base benefit notes; `[DIF]` prefix, `With ...` fragment, `Together:` lines, note-scan dedup, Rev duplicate, and OOP handling are applied by the TAB-writing orchestrator (`TabNotes`).
+- **Notes column** (third column, at the appointment time): **exam copay only** — no reimbursement, no frame/CLS, no ID, no Auth, no `-D`. Start with all patient initials (multi-word last names take all initials, e.g., `ARG`). Eligible: date is MM/DD only, no year. Future eligibility date: include the year.
 - **TAB status:** exam eligible → Approved. Found but exam not eligible → Declined/Rejected.
 - **Eligible-date wording:** when a benefit has a future eligibility date, write `eligible M/D/YY`, never "not eligible until...". If several benefits share the same eligibility date, combine them into one segment (e.g. `SV0, CLS150 eligible 7/28/27.`).
 - **Assignment notes include the FULL materials benefits** from the VCP detail (frame, SV, CLS), not just the exam copay. Never write an exam-only note when the detail shows materials figures.
-- **VSP:** member ID at the END, labelled `ID ...`. **NO Auth for VSP plans**, even though VCP shows one. VSP text-box notes DO include the reimbursement (`E10/45`); only the Notes-column note drops it.
-- **Non-VSP assignment plans:** `ID <member ID>. Auth <auth ID>.` at the END, after the copay/allowance info. A dependent adds `Primary <Last>, <First> <M/D/YY>.` after the Auth.
-- **VSP dependents:** the appointment note lists the primary's info — `Primary <Last>, <First> <M/D/YY>.` — after the benefits, before the ID. (This is the VSP exception; on EyeMed notes the Primary clause never appears.)
+- **VSP:** member ID at the END, labelled `ID ...`. **NO Auth for VSP note lines** (and `Auth 1` in filing extract), even though VCP shows an auth ID. VSP text-box notes DO include the reimbursement (`E10/45`); only the Notes-column note drops it.
+- **Non-VSP assignment plans:** `ID <member ID>. Auth <auth ID>.` at the END, after the copay/allowance info. A dependent adds `Primary <Last>, <First> <M/D/YY>.` (title-cased name, 2-digit year) after the Auth.
+- **VSP dependents:** the appointment note lists the primary's info — `Primary <Last>, <First> <M/D/YY>.` (title-cased name, 2-digit year) — after the benefits, before the ID. (This is the VSP exception; on EyeMed notes the Primary clause never appears.)
 - **Specific plan name for ALL assignment plans** — e.g. `SPECTERA IM`, not just `SPECTERA`. Spectera is labelled `SPECTERA` only, never `UHC/SPECTERA`.
 
 Templates:
@@ -211,7 +210,7 @@ Exam not eligible, dated:
   Notes col:   <INITIALS> VSP exam eligible M/D/YY.
 
 Not found:
-  Appointment: MM/DD/YY VSP not found. -D   (or "<PLAN> not found." for other carriers)
+  Appointment: MM/DD/YY VSP not found. Tried ID = <id1>, <id2>. -D   (or "<PLAN> not found. Tried ID = ... -D" when IDs were tried)
   Notes col:   <INITIALS> VSP not found.
 ```
 
@@ -221,13 +220,14 @@ Not found:
 |---|---|---|---|
 | Exam eligible (VCP) | eligible | Approved | Full benefits note |
 | Exam eligible (Eyefinity only) | eligible | Approved | Exam-copay-only note (§4.2) |
-| Plan found, exam not eligible (dated) | not_eligible | Declined | `VSP exam eligible <date>.` + materials |
-| Plan found, exam not eligible (no date, VSP) | — | — | Run the Eyefinity fallback (§2.6) before concluding |
-| No plan record at all | not_found | (leave as-is) | `<Carrier> not found.` |
+| Plan found, exam not eligible (dated) | not_eligible | Declined | `VSP exam eligible <date>.` + materials (after Eyefinity check for VSP) |
+| Plan found, exam not eligible (VSP) | — | — | Run the Eyefinity fallback (§2.6) before concluding (date or not) |
+| No plan record at all | not_found | (leave as-is) | `<Carrier> not found. Tried ID = ... -D` |
 | No ID / last 4 (VSP) | need_id | (leave as-is) | `VSP need ID.` |
 | Search still pending | pending | (leave as-is) | None — re-check next run |
 | Incomplete (missing employer) | incomplete_missing_employer | (leave as-is) | None — flag only |
-| Cigna / BCBS | no_portal | (leave as-is) | None — verify by phone |
+| EyeMed / Cigna / Aetna / Humana / Blue View | out_of_scope | (leave as-is) | None — `route_to_eyemed` |
+| Non-FEP/non-Blue-View BCBS | no_portal | (leave as-is) | None — verify by phone |
 
 ### 4.4 Examples (ALL DATA FICTITIOUS — invented names, DOBs, and IDs for testing only)
 
@@ -257,7 +257,7 @@ Filing:      Priya Nair | DOS 12/01/26 | SPECTERA IM | ID 987654321 | Auth 12345
 Portal (fake): VCP says not eligible, no next eligible date. Eyefinity member search by subscriber Maria Chen finds the patient (spouse) on a VSP Choice Plan, exam $0 copay. Eyefinity's frame/SV/CLS figures are in-network and are NOT used. Member ID on file is SSN last 4, 4321.
 
 ```
-Appointment: 12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/1980. ID 4321. -D
+Appointment: 12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/80. ID 4321. -D
 Notes col:   DC VSP 0.
 Tab status:  Approved
 ```
@@ -265,7 +265,5 @@ Tab status:  Approved
 ## 5. Run log and first-live-run checklist
 
 - Log per patient: carrier, search inputs, submission ID + submit time, status transitions with timestamps, detail values captured, note strings produced, flags, and elapsed time. Keep the raw VCP result text for any `needs_review` patient.
-- **First live run is supervised by the operator.** Supervised discovery on Dec 1, 2026 (`runs/discovery_20261201_013851.json`, `runs/discovery_detail_20261201_145531.json`, and `runs/discovery_detail_20261201_151336.json`) confirmed all VCP selectors: sign-in (no challenges), `TARGET OPTICAL - 9669`, VCP iframe navigation (`membersearch.emvc`, `submittedrequest.emvc`), all 27 `#carrierCombo` option labels, VCP search-form IDs and popup containers (`#assignmentPopup`, `#superiorPopup`, `#UHCpopup`), `submittedrequest.emvc` date-span inputs (`#datepickerfrom`, `#datepickerto`, `#MainContentbtnSearch`), `table#submittedRequest` 6-column anatomy (`td:nth-child(6) a`), and `#benefitDetailsModel` Completed Eligibility Detail tables (`table#eligibility`, `table#memberBenefitsDisplayTable`, `table#benefitDetails` / `#category-0Row td.member-pays`). `VcpSelectors.confirmed_on_live_run` is now `True` (ready for supervised live VCP verification).
-- **Remaining `[TO CONFIRM]` for Eyefinity fallback only (`EyefinitySelectors.confirmed_on_live_run` stays `False`):** Eyefinity sign-in, `#member-search-*` inputs, `mat-row` result selectors, and `coverage-summary` (`#0-availability-0`, `#coverage-summary-vsp-plan-summary-link`) are confirmed; only the `VSP Plan Summary` exam-copay (`$`) output format (PDF/popup vs inline DOM) remains before enabling live Eyefinity fallback.
-- After the first supervised live verification, keep this spec and `assignment_verifier/selectors.py` updated with any observed non-VSP detail variations (e.g., Spectera/Superior/Davis) or Eyefinity `VSP Plan Summary` copay selectors.
+- **Confirmed live portal coverage:** Supervised discovery on Dec 1, 2026 confirmed VCP selectors (`VcpSelectors.confirmed_on_live_run = True`), and Dec 15, 2026 live inspection confirmed Eyefinity `VSP Plan Summary` `about:blank` popup extraction (`EyefinitySelectors.confirmed_on_live_run = True`), two-step `patient-selection` -> `coverage-summary` navigation, `[id='0-availability-0']` (`Authorized`), Spectera/MetLife plain-text `#benefitDetailsModel` headers, `"Member was not found with the information provided."` footer detection, and `"Contact Lens Fit & Follow-up"` separation from contact lens allowances.
 - Never include real patient data in the repo, logs committed to version control, or test fixtures.

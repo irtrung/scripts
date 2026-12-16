@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -35,6 +36,7 @@ class PatientInput:
     group_number: str | None = None
     patient_notes: str | None = None
     symptoms: str | None = None
+    prior_appointment_notes: str | None = None
 
     # §2.1 / §2.3 Subscriber & dependent fields
     subscriber_first_name: str | None = None
@@ -68,9 +70,11 @@ class PatientInput:
     def initials(self) -> str:
         if self.initials_override and self.initials_override.strip():
             return self.initials_override.strip().upper()
-        f = self.first_name.strip()
-        l = self.last_name.strip()
-        return f"{f[0].upper() if f else ''}{l[0].upper() if l else ''}"
+        f_toks = [t for t in re.split(r"[\s-]+", self.first_name.strip()) if t]
+        l_toks = [t for t in re.split(r"[\s-]+", self.last_name.strip()) if t]
+        f_init = f_toks[0][0].upper() if f_toks else ""
+        l_inits = "".join(t[0].upper() for t in l_toks)
+        return f"{f_init}{l_inits}"
 
     @property
     def dob_mmddyyyy(self) -> str:
@@ -112,6 +116,7 @@ class PatientInput:
             "existing_note": (self.existing_note or "").strip(),
             "patient_notes": (self.patient_notes or "").strip(),
             "symptoms": (self.symptoms or "").strip(),
+            "prior_appointment_notes": (self.prior_appointment_notes or "").strip(),
         }
         encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:16]
@@ -181,6 +186,8 @@ class VcpSubmissionInfo:
     status: str = "Pending"  # Completed | Pending | Incomplete
     date_span: str | None = None
     vcp_carrier_selected: str | None = None
+    patient_first_name: str | None = None
+    patient_last_name: str | None = None
     status_transitions: list[dict[str, str]] = field(default_factory=list)
 
     def record_status(self, new_status: str, timestamp_iso: str) -> None:

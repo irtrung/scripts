@@ -119,6 +119,11 @@ def _dict_to_patient(raw: dict[str, Any], index: int) -> PatientInput:
         group_number=_clean_opt_str(norm.get("group_number") or norm.get("group")),
         patient_notes=_clean_opt_str(norm.get("patient_notes")),
         symptoms=_clean_opt_str(norm.get("symptoms")),
+        prior_appointment_notes=_clean_opt_str(
+            norm.get("prior_appointment_notes")
+            or norm.get("history_notes")
+            or norm.get("prior_appointments")
+        ),
         subscriber_first_name=sub_first,
         subscriber_last_name=sub_last,
         subscriber_dob=sub_dob,

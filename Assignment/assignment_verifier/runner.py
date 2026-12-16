@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -100,6 +100,7 @@ class VcpSubmissionPayload:
     subscriber_employer: str
     span_start: date
     span_end: date
+    ssn_last4: str | None = None
 
     def to_log_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +124,7 @@ class EyefinitySearchRequest:
     patient_last_name: str
     patient_dob: date
     dos: date
+    subscriber_member_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -181,6 +183,7 @@ class _PatientWorkItem:
     eyefinity_used: bool = False
     started_monotonic: float = 0.0
     final_result: VerificationResult | None = None
+    tried_ids: list[str] = field(default_factory=list)
 
 
 def _norm_last(name: str) -> str:
@@ -204,7 +207,9 @@ class AssignmentBatchRunner:
         human_delay_sec: float = 0.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
-        primary_dob_four_digit_year: bool = True,
+        primary_dob_four_digit_year: bool = False,
+        allow_submit: bool = True,
+        reuse_existing_submitted: bool = True,
     ) -> None:
         self.vcp_backend = vcp_backend
         self.eyefinity_backend = eyefinity_backend
@@ -218,6 +223,8 @@ class AssignmentBatchRunner:
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
         self.primary_dob_four_digit_year = primary_dob_four_digit_year
+        self.allow_submit = allow_submit
+        self.reuse_existing_submitted = reuse_existing_submitted
 
     def _authenticate_vcp_with_single_retry(self, reason: str) -> None:
         """§0, §1.1, §1.2, §3.19: Sign in at most twice; stop immediately on wrong store location."""
@@ -250,6 +257,14 @@ class AssignmentBatchRunner:
                     ) from exc
                 self.vcp_backend.logout_and_reset_for_relogin()
 
+    @staticmethod
+    def _record_tried_id(item: _PatientWorkItem, candidate: str | None) -> None:
+        if not candidate:
+            return
+        cleaned = candidate.strip()
+        if cleaned and cleaned not in item.tried_ids:
+            item.tried_ids.append(cleaned)
+
     def _build_submission_payload(
         self,
         patient: PatientInput,
@@ -260,6 +275,8 @@ class AssignmentBatchRunner:
         end_dt = patient.appointment_date or self.verification_date
         span_start, span_end = compute_vcp_date_span(end_dt)
         is_dep = patient.has_distinct_subscriber_in_input
+        raw_ssn = (patient.subscriber_ssn_last4 or patient.ssn_last4 or "").strip() or None
+        ssn4 = raw_ssn if (raw_ssn and len(raw_ssn) == 4 and raw_ssn.isdigit()) else None
         return VcpSubmissionPayload(
             vcp_carrier_option=routing.vcp_carrier_option or routing.canonical_carrier,
             canonical_carrier=routing.canonical_carrier,
@@ -275,6 +292,7 @@ class AssignmentBatchRunner:
             subscriber_employer=resolve_subscriber_employer(patient, routing),
             span_start=span_start,
             span_end=span_end,
+            ssn_last4=ssn4,
         )
 
     def run_batch(self, patients: list[PatientInput]) -> list[VerificationResult]:
@@ -282,6 +300,7 @@ class AssignmentBatchRunner:
         items: list[_PatientWorkItem] = []
         to_submit: list[_PatientWorkItem] = []
         to_poll: list[_PatientWorkItem] = []
+        to_attach_existing: list[_PatientWorkItem] = []
 
         # Phase 0: Hydrate cross-run state & run zero-portal pre-checks (§2.2, §3.1, §3.8, §3.9, §3.18)
         for idx, patient in enumerate(patients):
@@ -320,19 +339,7 @@ class AssignmentBatchRunner:
             hunted_id, id_source = hunt_member_id(patient, routing)
             item.hunted_id = hunted_id
             item.id_source = id_source
-
-            # §2.2 & §3.1: VSP with no ID/last-4 anywhere -> STOP, never search VCP with 0000
-            if routing.is_vsp and hunted_id is None and not patient.pending_submission_id:
-                item.final_result = evaluate_verification(
-                    patient,
-                    [],
-                    verification_date=self.verification_date,
-                    routing=routing,
-                    hunted_id=None,
-                    primary_dob_four_digit_year=self.primary_dob_four_digit_year,
-                )
-                self._finalize_and_log_item(item)
-                continue
+            self._record_tried_id(item, hunted_id)
 
             # §2.4 & §3.3: Resume an existing pending VCP submission from prior run without re-submitting!
             if patient.pending_submission_id:
@@ -348,11 +355,30 @@ class AssignmentBatchRunner:
                 to_poll.append(item)
                 continue
 
+            if not self.allow_submit:
+                to_attach_existing.append(item)
+                continue
+
+            # §2.2 & §3.1: VSP with no ID/last-4 anywhere -> STOP, never search VCP with 0000
+            if routing.is_vsp and hunted_id is None:
+                item.final_result = evaluate_verification(
+                    patient,
+                    [],
+                    verification_date=self.verification_date,
+                    routing=routing,
+                    hunted_id=None,
+                    primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                )
+                self._finalize_and_log_item(item)
+                continue
+
             assert hunted_id is not None
             item.payload = self._build_submission_payload(patient, routing, hunted_id, id_source)
+            self._record_tried_id(item, item.payload.member_id_or_last4)
+            self._record_tried_id(item, item.payload.ssn_last4)
             to_submit.append(item)
 
-        if not to_submit and not to_poll:
+        if not to_submit and not to_poll and not to_attach_existing:
             if self.state_store is not None:
                 self.state_store.save()
             return [it.final_result for it in items if it.final_result is not None]
@@ -360,6 +386,19 @@ class AssignmentBatchRunner:
         # Sign in to VCP once for the whole session (§0 & §1.2)
         self._authenticate_vcp_with_single_retry(reason="initial_login")
         session_reauth_used = False
+
+        # Ensure Submitted Requests queries the batch's 6-day window rather than VCP's 2-day default (§2.4)
+        appt_dates = [
+            it.patient.appointment_date
+            for it in (to_attach_existing + to_submit + to_poll)
+            if it.patient.appointment_date is not None
+        ]
+        filter_end_dt = (
+            min(max(appt_dates), self.verification_date) if appt_dates else self.verification_date
+        )
+        span_start, span_end = compute_vcp_date_span(filter_end_dt)
+        if hasattr(self.vcp_backend, "set_submitted_date_span"):
+            self.vcp_backend.set_submitted_date_span(span_start, span_end)
 
         def call_vcp_with_expiry_recovery(action_fn: Callable[[], Any], step_desc: str) -> Any:
             nonlocal session_reauth_used
@@ -378,6 +417,64 @@ class AssignmentBatchRunner:
                         ) from exc
                     session_reauth_used = True
                     self._authenticate_vcp_with_single_retry(reason="session_expiry_resume")
+
+        # Ownership / double-submit check: attach newest existing Submitted Requests row before submitting
+        if to_attach_existing or (self.reuse_existing_submitted and to_submit):
+            existing_rows: list[SubmittedRequestSummary] = call_vcp_with_expiry_recovery(
+                self.vcp_backend.refresh_submitted_requests,
+                "precheck_submitted_requests",
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            for item in to_attach_existing:
+                matched_existing = self._find_newest_existing_submitted_row(item, existing_rows)
+                if matched_existing is not None:
+                    norm_status = self._normalize_request_status(matched_existing.status)
+                    sub = VcpSubmissionInfo(
+                        submission_id=matched_existing.submission_id or None,
+                        status=norm_status,
+                        vcp_carrier_selected=matched_existing.carrier or item.routing.vcp_carrier_option,
+                        patient_first_name=matched_existing.patient_first_name or item.patient.first_name,
+                        patient_last_name=matched_existing.patient_last_name or item.patient.last_name,
+                    )
+                    sub.record_status(norm_status, now_iso)
+                    item.submission = sub
+                    to_poll.append(item)
+                else:
+                    assert item.flags is not None
+                    if "not_submitted_in_vcp" not in item.flags:
+                        item.flags.append("not_submitted_in_vcp")
+                    item.final_result = evaluate_verification(
+                        item.patient,
+                        [],
+                        verification_date=self.verification_date,
+                        routing=item.routing,
+                        hunted_id=item.hunted_id,
+                        pre_flags=item.flags,
+                        primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                        tried_ids=item.tried_ids,
+                    )
+                    self._finalize_and_log_item(item)
+
+            if self.reuse_existing_submitted and to_submit:
+                remaining_to_submit: list[_PatientWorkItem] = []
+                for item in to_submit:
+                    matched_existing = self._find_newest_existing_submitted_row(item, existing_rows)
+                    if matched_existing is not None:
+                        norm_status = self._normalize_request_status(matched_existing.status)
+                        sub = VcpSubmissionInfo(
+                            submission_id=matched_existing.submission_id or None,
+                            status=norm_status,
+                            vcp_carrier_selected=matched_existing.carrier or item.routing.vcp_carrier_option,
+                            patient_first_name=matched_existing.patient_first_name or item.patient.first_name,
+                            patient_last_name=matched_existing.patient_last_name or item.patient.last_name,
+                        )
+                        sub.record_status(norm_status, now_iso)
+                        item.submission = sub
+                        to_poll.append(item)
+                    else:
+                        remaining_to_submit.append(item)
+                to_submit = remaining_to_submit
 
         # Phase 1: Submit searches — VSP FIRST (§2.4 item 1: "Submit VSP searches first — they take the longest.")
         ordered_submissions = sorted(
@@ -423,9 +520,11 @@ class AssignmentBatchRunner:
                         continue
                     item.hunted_id = vsp_id
                     item.id_source = vsp_id_src
+                    self._record_tried_id(item, vsp_id)
                     item.payload = self._build_submission_payload(
                         item.patient, vsp_routing, vsp_id, vsp_id_src
                     )
+                    self._record_tried_id(item, item.payload.ssn_last4)
                     sub_info = call_vcp_with_expiry_recovery(
                         lambda p=item.payload: self.vcp_backend.submit_search(p),
                         f"submit_metlife_as_vsp_{item.index}",
@@ -447,6 +546,7 @@ class AssignmentBatchRunner:
                     pre_flags=item.flags,
                     raw_portal_text=item.raw_portal_text,
                     primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                    tried_ids=item.tried_ids,
                 )
                 self._finalize_and_log_item(item)
             except Exception as exc:
@@ -460,6 +560,7 @@ class AssignmentBatchRunner:
                     pre_flags=item.flags,
                     raw_portal_text=item.raw_portal_text,
                     primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                    tried_ids=item.tried_ids,
                 )
                 self._finalize_and_log_item(item)
 
@@ -490,8 +591,14 @@ class AssignmentBatchRunner:
             for item in unresolved:
                 assert item.submission is not None
                 assert item.flags is not None
+                if not item.submission.patient_first_name:
+                    item.submission.patient_first_name = item.patient.first_name
+                if not item.submission.patient_last_name:
+                    item.submission.patient_last_name = item.patient.last_name
                 matched_row = self._match_submitted_row(item, rows)
                 if matched_row is not None:
+                    if not item.submission.submission_id and matched_row.submission_id:
+                        item.submission.submission_id = matched_row.submission_id
                     norm_status = self._normalize_request_status(matched_row.status)
                     item.submission.record_status(norm_status, now_iso)
 
@@ -502,12 +609,37 @@ class AssignmentBatchRunner:
                             f"extract_detail_{item.index}",
                         )
                         item.extracted_plans = plans
-                        # Verify portal last-name match when VCP detail reports patient last name (§2.5 & §3.13)
+                        # Fill member_id from hunted_id if VCP detail omitted it or showed placeholder zeros (e.g. Insurance Id: N/A or 0000)
+                        for p in plans:
+                            has_zero_id = bool(p.member_id and set(p.member_id.strip()) == {"0"})
+                            hunted_nonzero = bool(item.hunted_id and set(item.hunted_id.strip()) != {"0"})
+                            if (not p.member_id or has_zero_id) and hunted_nonzero:
+                                p.member_id = item.hunted_id
+                        # Verify portal last-name match (including comma-less multi-word last names)
                         for p in plans:
                             if p.portal_last_name and _norm_last(p.portal_last_name) != _norm_last(item.patient.last_name):
-                                if "last_name_mismatch" not in item.flags:
-                                    item.flags.append("last_name_mismatch")
-                                item.raw_portal_text = self.vcp_backend.capture_raw_page_text()
+                                combined_name = " ".join(
+                                    x for x in (p.portal_first_name or "", p.portal_last_name) if x
+                                ).strip()
+                                pat_last_norm = _norm_last(item.patient.last_name)
+                                comb_toks = combined_name.split()
+                                matched_multi = False
+                                if pat_last_norm and len(comb_toks) >= 2:
+                                    for split_idx in range(1, len(comb_toks)):
+                                        if _norm_last(" ".join(comb_toks[split_idx:])) == pat_last_norm:
+                                            p.portal_first_name = " ".join(comb_toks[:split_idx])
+                                            p.portal_last_name = " ".join(comb_toks[split_idx:])
+                                            matched_multi = True
+                                            break
+                                if not matched_multi and not self._row_matches_patient(
+                                    item.patient.first_name,
+                                    item.patient.last_name,
+                                    p.portal_first_name,
+                                    p.portal_last_name,
+                                ):
+                                    if "last_name_mismatch" not in item.flags:
+                                        item.flags.append("last_name_mismatch")
+                                    item.raw_portal_text = self.vcp_backend.capture_raw_page_text()
                     except (SignInFailedError, WrongStoreLocationError):
                         raise
                     except VersantDownError as exc:
@@ -546,8 +678,8 @@ class AssignmentBatchRunner:
             if wait_sec > 0:
                 self.sleep_fn(wait_sec)
 
-        # Phase 3: Eyefinity fallback for VSP ONLY when VCP says not eligible with NO next_eligible date
-        #          (or VCP couldn't find the VSP plan, §2.6, §3.4, §3.5, §3.6)
+        # Phase 3: Eyefinity fallback for VSP whenever VCP says not eligible (date or not)
+        #          or VCP returned no plan record (§2.6, §3.4, §3.5)
         eyefinity_signed_in = False
         for item in to_poll:
             if item.final_result is not None:
@@ -598,11 +730,11 @@ class AssignmentBatchRunner:
                                     verified_via="Eyefinity",
                                 )
                             ]
-                        elif ef_res.found and not ef_res.exam_eligible and ef_res.next_eligible:
-                            # Update next_eligible date if Eyefinity supplies one
+                        elif ef_res.found and not ef_res.exam_eligible:
                             if vision_plans:
-                                vision_plans[0].exam.next_eligible = ef_res.next_eligible
-                            else:
+                                if ef_res.next_eligible:
+                                    vision_plans[0].exam.next_eligible = ef_res.next_eligible
+                            elif ef_res.next_eligible:
                                 item.extracted_plans = [
                                     PlanBenefit(
                                         plan_name="VSP",
@@ -630,6 +762,7 @@ class AssignmentBatchRunner:
                 pre_flags=item.flags,
                 raw_portal_text=item.raw_portal_text,
                 primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                tried_ids=item.tried_ids,
             )
             self._finalize_and_log_item(item)
 
@@ -650,19 +783,62 @@ class AssignmentBatchRunner:
         return raw_status.strip() or "Pending"
 
     @staticmethod
+    def _row_matches_patient(
+        first_name: str,
+        last_name: str,
+        row_first: str | None,
+        row_last: str | None,
+    ) -> bool:
+        pat_last = _norm_last(last_name)
+        if _norm_last(row_last) == pat_last and first_name_compatible(first_name, row_first):
+            return True
+        # Live VCP Submitted Request renders column 3 as `Last First` without a comma
+        # (e.g. `Ellis Jordan`, `Rivera Gomez Alex`).
+        if _norm_last(row_first) == pat_last and first_name_compatible(first_name, row_last):
+            return True
+        combined = " ".join(p for p in ((row_first or "").strip(), (row_last or "").strip()) if p)
+        if combined:
+            norm_comb = " ".join(re.sub(r"[^a-z0-9\s]", " ", combined.lower()).split())
+            if norm_comb.startswith(pat_last + " "):
+                rem_first = norm_comb[len(pat_last) + 1 :].strip()
+                if first_name_compatible(first_name, rem_first):
+                    return True
+            if norm_comb.endswith(" " + pat_last):
+                rem_first = norm_comb[: -(len(pat_last) + 1)].strip()
+                if first_name_compatible(first_name, rem_first):
+                    return True
+        return False
+
+    @staticmethod
     def _match_submitted_row(
         item: _PatientWorkItem, rows: list[SubmittedRequestSummary]
     ) -> SubmittedRequestSummary | None:
         assert item.submission is not None
         if item.submission.submission_id:
-            for r in rows:
-                if r.submission_id and r.submission_id.strip() == item.submission.submission_id.strip():
+            sid_matches = [
+                r
+                for r in rows
+                if r.submission_id and r.submission_id.strip() == item.submission.submission_id.strip()
+            ]
+            if len(sid_matches) == 1:
+                return sid_matches[0]
+            for r in sid_matches:
+                if AssignmentBatchRunner._row_matches_patient(
+                    item.patient.first_name,
+                    item.patient.last_name,
+                    r.patient_first_name,
+                    r.patient_last_name,
+                ):
                     return r
+            if sid_matches:
+                return sid_matches[0]
         # Fallback match by patient last + compatible first name if VCP didn't show a numeric ID on submit
-        pat_last = _norm_last(item.patient.last_name)
         for r in rows:
-            if _norm_last(r.patient_last_name) == pat_last and first_name_compatible(
-                item.patient.first_name, r.patient_first_name
+            if AssignmentBatchRunner._row_matches_patient(
+                item.patient.first_name,
+                item.patient.last_name,
+                r.patient_first_name,
+                r.patient_last_name,
             ):
                 if not item.submission.submission_id and r.submission_id:
                     item.submission.submission_id = r.submission_id
@@ -670,10 +846,74 @@ class AssignmentBatchRunner:
         return None
 
     @staticmethod
+    def _parse_submitted_row_sort_key(
+        row: SubmittedRequestSummary, row_index: int
+    ) -> tuple[datetime, int, int]:
+        dt_val = datetime.min
+        raw = row.raw_text or ""
+        m_dt = re.search(
+            r"(\d{1,2}/\d{1,2}/\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)?)",
+            raw,
+            re.IGNORECASE,
+        )
+        if m_dt:
+            dt_str = " ".join(m_dt.group(1).split())
+            for fmt in (
+                "%m/%d/%Y %I:%M:%S %p",
+                "%m/%d/%Y %H:%M:%S",
+                "%m/%d/%Y %I:%M %p",
+                "%m/%d/%Y %H:%M",
+                "%m/%d/%Y",
+            ):
+                try:
+                    dt_val = datetime.strptime(dt_str, fmt)
+                    break
+                except ValueError:
+                    continue
+        m_sid = re.search(r"\d+", row.submission_id or "")
+        sid_num = int(m_sid.group(0)) if m_sid else 0
+        return (dt_val, sid_num, -row_index)
+
+    @classmethod
+    def _find_newest_existing_submitted_row(
+        cls,
+        item: _PatientWorkItem,
+        rows: list[SubmittedRequestSummary],
+    ) -> SubmittedRequestSummary | None:
+        canon = item.routing.canonical_carrier.lower()
+        opt = (item.routing.vcp_carrier_option or "").lower()
+        candidates: list[tuple[tuple[datetime, int, int], SubmittedRequestSummary]] = []
+        for idx, r in enumerate(rows):
+            norm_status = cls._normalize_request_status(r.status)
+            if norm_status not in {"Pending", "Completed"}:
+                continue
+            if not cls._row_matches_patient(
+                item.patient.first_name,
+                item.patient.last_name,
+                r.patient_first_name,
+                r.patient_last_name,
+            ):
+                continue
+            rc = (r.carrier or "").strip().lower()
+            if rc:
+                carrier_ok = (
+                    canon in rc
+                    or (bool(opt) and opt in rc)
+                    or (canon == "metlife" and "vsp" in rc)
+                )
+                if not carrier_ok:
+                    continue
+            candidates.append((cls._parse_submitted_row_sort_key(r, idx), r))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
+
+    @staticmethod
     def _should_trigger_eyefinity_fallback(
         item: _PatientWorkItem, vision_plans: list[PlanBenefit]
     ) -> bool:
-        """§2.6, §3.4, §3.5, §3.6: VSP only, Completed VCP result, ineligible with NO next_eligible date (or VCP miss)."""
+        """§2.6, §3.4, §3.5: VSP only, Completed VCP result, any VCP exam not eligible (or VCP miss)."""
         if not item.routing.is_vsp:
             return False
         if item.submission is None or item.submission.status != "Completed":
@@ -688,12 +928,8 @@ class AssignmentBatchRunner:
         if any(p.exam.eligible for p in vision_plans):
             return False
 
-        # §3.6: If VCP says not eligible WITH a next eligible date -> NO fallback!
-        if vision_plans and any(p.exam.next_eligible is not None for p in vision_plans):
-            return False
-
-        # Trigger when VCP says not eligible with NO next_eligible date (§2.6 & §3.4)
-        # OR VCP returned no plan record at all for VSP (§2.6 item 6 & §3.5)
+        # Trigger whenever VCP says VSP not eligible (with or without next_eligible date)
+        # OR VCP returned no plan record at all for VSP
         return True
 
     @staticmethod
@@ -730,11 +966,21 @@ class AssignmentBatchRunner:
             sub_last = pat.last_name.strip()
             sub_dob = sub_dob or pat.dob
 
+        raw_ssn = (pat.subscriber_ssn_last4 or pat.ssn_last4 or "").strip() or None
+        if raw_ssn and not (len(raw_ssn) == 4 and raw_ssn.isdigit()):
+            raw_ssn = None
+        if raw_ssn is None and item.hunted_id and len(item.hunted_id) == 4 and item.hunted_id.isdigit():
+            raw_ssn = item.hunted_id
+        sub_member_id = (pat.member_id or "").strip() or (
+            item.hunted_id if item.hunted_id and item.hunted_id != raw_ssn else None
+        )
+
         return EyefinitySearchRequest(
             subscriber_first_name=sub_first,
             subscriber_last_name=sub_last,
             subscriber_dob=sub_dob,
-            subscriber_ssn_last4=pat.subscriber_ssn_last4 or pat.ssn_last4 or item.hunted_id,
+            subscriber_ssn_last4=raw_ssn,
+            subscriber_member_id=sub_member_id,
             patient_first_name=pat.first_name.strip(),
             patient_last_name=pat.last_name.strip(),
             patient_dob=pat.dob,
@@ -791,6 +1037,11 @@ class PlaywrightVcpBackend:
         self.pause_prompt_fn = pause_prompt_fn or self._default_terminal_pause
         self.settle_timeout_ms = settle_timeout_ms
         self.vault = vault
+        self._submitted_date_span: tuple[date, date] | None = None
+
+    def set_submitted_date_span(self, span_start: date, span_end: date) -> None:
+        """Set the 6-day Submitted Requests filter window used by refresh_submitted_requests()."""
+        self._submitted_date_span = (span_start, span_end)
 
     @staticmethod
     def _default_terminal_pause(message: str) -> None:
@@ -898,6 +1149,27 @@ class PlaywrightVcpBackend:
                 continue
         return False
 
+    def _wait_for_vcp_post_login_transition(self, timeout_sec: float) -> None:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                self.page.wait_for_load_state("domcontentloaded", timeout=1000)
+            except Exception:
+                pass
+            try:
+                if self.expected_store_header.lower() in self._header_text().lower():
+                    return
+                if self._any_visible(self.selectors.post_login_store_input_selector):
+                    return
+                if self._any_visible(self.selectors.challenge_selector):
+                    return
+                if not self._page_needs_auth():
+                    self._wait_for_settle()
+                    return
+            except Exception:
+                pass
+            time.sleep(0.25)
+
     def _attempt_vault_login(self) -> bool:
         """Auto-fill VCP login and optional Store ID from Keychain without printing/logging secrets."""
         if self.vault is None:
@@ -926,14 +1198,9 @@ class PlaywrightVcpBackend:
                             pwd_loc.first.press("Enter")
                     except Exception:
                         pass
-                try:
-                    self.page.wait_for_load_state("domcontentloaded", timeout=self.settle_timeout_ms)
-                except Exception:
-                    pass
-                try:
-                    self._wait_for_settle()
-                except Exception:
-                    pass
+                self._wait_for_vcp_post_login_transition(
+                    min(self.settle_timeout_ms / 1000.0, 15.0)
+                )
 
         # If authenticated but VCP still prompts for Store ID (#storeExternalID + #setStore), set it.
         if (
@@ -944,14 +1211,17 @@ class PlaywrightVcpBackend:
             if self._fill_first_visible(self.selectors.post_login_store_input_selector, creds.store_id):
                 acted = True
                 self._click_first_visible(self.selectors.post_login_store_submit_selector)
-                try:
-                    self.page.wait_for_load_state("domcontentloaded", timeout=self.settle_timeout_ms)
-                except Exception:
-                    pass
-                try:
-                    self._wait_for_settle()
-                except Exception:
-                    pass
+                store_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 10.0)
+                while time.monotonic() < store_deadline:
+                    try:
+                        self.page.wait_for_load_state("domcontentloaded", timeout=1000)
+                        if self.expected_store_header.lower() in self._header_text().lower():
+                            break
+                        if not self._any_visible(self.selectors.post_login_store_input_selector):
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
 
         return acted
 
@@ -1020,19 +1290,45 @@ class PlaywrightVcpBackend:
         if not selector:
             return
         loc = self._find_locator(selector)
-        if loc.count() > 0 and loc.first.is_visible() and loc.first.is_enabled():
-            loc.first.fill(value)
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            if el.is_visible() and el.is_enabled() and el.is_editable():
+                try:
+                    cur_val = el.input_value() or ""
+                except Exception:
+                    cur_val = ""
+                el.fill(value)
+                after = (el.input_value() or "").strip() if value else ""
+                if value and (
+                    after == ""
+                    or "_" in after
+                    or (value.isdigit() and after != value)
+                ):
+                    el.click()
+                    el.press("Home")
+                    self.page.keyboard.type(value)
+                return
 
     def submit_search(self, payload: VcpSubmissionPayload) -> VcpSubmissionInfo:
         self._check_session_valid()
+        self._wait_for_overlay_hidden(timeout_sec=20.0)
         if self.selectors.new_request_nav_selector:
             self._find_locator(self.selectors.new_request_nav_selector).first.click()
             self._wait_for_settle()
             self._check_session_valid()
 
-        # Select carrier (try exact label, fall back to case-insensitive match + trigger Select2 change event)
+        # Select carrier (wait for AJAX options on live VCP, then click Select2 UI or native <select>)
         if self.selectors.carrier_select_selector:
             sel = self._find_locator(self.selectors.carrier_select_selector).first
+            opt_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 10.0)
+            while time.monotonic() < opt_deadline:
+                try:
+                    if sel.locator("option").count() > 1:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+
             options_txt = sel.inner_text()
             if (
                 payload.canonical_carrier == "MetLife"
@@ -1052,11 +1348,41 @@ class PlaywrightVcpBackend:
                 target_opt,
             )
             if matched_opt and matched_opt.get("value"):
-                sel.select_option(value=matched_opt["value"])
-                sel.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+                if sel.is_visible():
+                    sel.select_option(value=matched_opt["value"])
+                    sel.evaluate("el => el.dispatchEvent(new Event('change', { bubbles: true }))")
+                else:
+                    s2_choice = self._find_locator(".select2-choice")
+                    selected_via_ui = False
+                    if s2_choice.count() > 0 and s2_choice.first.is_visible():
+                        s2_choice.first.click()
+                        res_items = self._find_locator(".select2-results li")
+                        target_text = matched_opt["text"].strip().lower()
+                        for idx in range(res_items.count()):
+                            li = res_items.nth(idx)
+                            if li.inner_text().strip().lower() == target_text:
+                                li.click()
+                                selected_via_ui = True
+                                break
+                    if not selected_via_ui:
+                        sel.evaluate(
+                            """(el, val) => {
+                                el.value = val;
+                                if (window.jQuery) {
+                                    const $el = window.jQuery(el);
+                                    if (typeof $el.select2 === 'function') $el.select2('val', val, true);
+                                    $el.val(val).trigger('change');
+                                }
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }""",
+                            matched_opt["value"],
+                        )
             else:
                 sel.select_option(label=target_opt)
             self._wait_for_settle()
+            # Give VCP's carrier-change JS a brief moment to toggle dependent/Employer/SSN fields
+            if not sel.is_visible():
+                time.sleep(0.5)
 
         # §1.3 & §3.16: Check if MetLife has no matching plan in plan dropdown
         if payload.canonical_carrier == "MetLife" and self.selectors.plan_select_selector:
@@ -1070,29 +1396,51 @@ class PlaywrightVcpBackend:
                 if not valid_opts:
                     raise NoMatchingMetLifePlanError("No matching MetLife plan listed in VCP")
 
+        # Set Customer-Same-As-Subscriber radio BEFORE filling Employer / Subscriber / SSN fields,
+        # because live VCP reveals #Employer and subscriber fields only after clicking the radio.
+        if payload.is_dependent:
+            if self.selectors.is_dependent_selector:
+                dep_loc = self._find_locator(self.selectors.is_dependent_selector)
+                if dep_loc.count() > 0 and dep_loc.first.is_visible() and dep_loc.first.is_enabled():
+                    dep_first = dep_loc.first
+                    if dep_first.get_attribute("type") in {"checkbox", "radio"}:
+                        dep_first.check()
+                    else:
+                        dep_first.click()
+                    time.sleep(0.2)
+        elif self.selectors.subscriber_same_as_customer_yes_selector:
+            yes_loc = self._find_locator(self.selectors.subscriber_same_as_customer_yes_selector)
+            if yes_loc.count() > 0 and yes_loc.first.is_visible() and yes_loc.first.is_enabled():
+                yes_first = yes_loc.first
+                if yes_first.get_attribute("type") in {"checkbox", "radio"}:
+                    yes_first.check()
+                else:
+                    yes_first.click()
+                time.sleep(0.2)
+
         self._fill_if_present(self.selectors.patient_first_name_selector, payload.patient_first_name)
         self._fill_if_present(self.selectors.patient_last_name_selector, payload.patient_last_name)
         self._fill_if_present(
             self.selectors.patient_dob_selector, payload.patient_dob.strftime("%m/%d/%Y")
         )
 
-        # Fill Member ID or SSN last-4 field appropriately
+        # Fill Member ID (#insurance) or SSN last-4 (#lastSsn) + Not Available checkbox appropriately
+        na_sel = getattr(self.selectors, "insurance_not_available_selector", "")
+        na_loc = self._find_locator(na_sel) if na_sel else None
         if len(payload.member_id_or_last4) == 4 and payload.member_id_or_last4.isdigit() and self.selectors.ssn_last4_selector:
-            self._fill_if_present(self.selectors.member_id_selector, "")
+            if na_loc is not None and na_loc.count() > 0 and na_loc.first.is_visible() and na_loc.first.is_enabled():
+                na_loc.first.check()
+            else:
+                self._fill_if_present(self.selectors.member_id_selector, "")
             self._fill_if_present(self.selectors.ssn_last4_selector, payload.member_id_or_last4)
         else:
-            self._fill_if_present(self.selectors.ssn_last4_selector, "")
+            if na_loc is not None and na_loc.count() > 0 and na_loc.first.is_visible() and na_loc.first.is_enabled():
+                if na_loc.first.is_checked():
+                    na_loc.first.uncheck()
+            self._fill_if_present(self.selectors.ssn_last4_selector, payload.ssn_last4 or "")
             self._fill_if_present(self.selectors.member_id_selector, payload.member_id_or_last4)
 
         if payload.is_dependent:
-            if self.selectors.is_dependent_selector:
-                dep_loc = self._find_locator(self.selectors.is_dependent_selector)
-                if dep_loc.count() > 0:
-                    dep_first = dep_loc.first
-                    if dep_first.get_attribute("type") in {"checkbox", "radio"}:
-                        dep_first.check()
-                    else:
-                        dep_first.click()
             self._fill_if_present(
                 self.selectors.subscriber_first_name_selector, payload.subscriber_first_name or ""
             )
@@ -1103,22 +1451,13 @@ class PlaywrightVcpBackend:
                 self.selectors.subscriber_dob_selector,
                 payload.subscriber_dob.strftime("%m/%d/%Y") if payload.subscriber_dob else "",
             )
-            if (
-                self.selectors.subscriber_ssn_last4_selector
-                and len(payload.member_id_or_last4) == 4
-                and payload.member_id_or_last4.isdigit()
-            ):
-                self._fill_if_present(
-                    self.selectors.subscriber_ssn_last4_selector, payload.member_id_or_last4
-                )
-        elif self.selectors.subscriber_same_as_customer_yes_selector:
-            yes_loc = self._find_locator(self.selectors.subscriber_same_as_customer_yes_selector)
-            if yes_loc.count() > 0:
-                yes_first = yes_loc.first
-                if yes_first.get_attribute("type") in {"checkbox", "radio"}:
-                    yes_first.check()
-                else:
-                    yes_first.click()
+            dep_ssn = payload.ssn_last4 or (
+                payload.member_id_or_last4
+                if len(payload.member_id_or_last4) == 4 and payload.member_id_or_last4.isdigit()
+                else ""
+            )
+            if self.selectors.subscriber_ssn_last4_selector and dep_ssn:
+                self._fill_if_present(self.selectors.subscriber_ssn_last4_selector, dep_ssn)
 
         self._fill_if_present(self.selectors.subscriber_employer_selector, payload.subscriber_employer)
         self._fill_if_present(
@@ -1129,9 +1468,77 @@ class PlaywrightVcpBackend:
         )
 
         self._find_locator(self.selectors.submit_request_selector).first.click()
+        popup_pairs = (
+            (self.selectors.assignment_popup_selector, self.selectors.assignment_popup_submit_selector),
+            (self.selectors.superior_popup_selector, self.selectors.superior_popup_submit_selector),
+            (self.selectors.uhc_popup_selector, self.selectors.uhc_popup_submit_selector),
+        )
+        has_any_popup = any(
+            pop_sel and self._find_locator(pop_sel).count() > 0 for pop_sel, _ in popup_pairs
+        )
+        if has_any_popup:
+            wait_deadline = time.monotonic() + 5.0
+            clicked_popup = False
+            while time.monotonic() < wait_deadline:
+                # Check if #UHCpopup opened (multiple members found -> phone number required)
+                if self.selectors.uhc_popup_selector:
+                    uhc_loc = self._find_locator(self.selectors.uhc_popup_selector)
+                    if uhc_loc.count() > 0 and uhc_loc.first.is_visible():
+                        cancel_loc = self._find_locator("#UHCPhoneCancel")
+                        if cancel_loc.count() > 0 and cancel_loc.first.is_visible():
+                            cancel_loc.first.click()
+                            self._wait_for_overlay_hidden()
+                        raise PortalParseError(
+                            "UHC/Spectera multiple members found; phone number required"
+                        )
+
+                for pop_sel, btn_sel in popup_pairs[:2]:
+                    if pop_sel and btn_sel:
+                        pop_loc = self._find_locator(pop_sel)
+                        btn_loc = self._find_locator(btn_sel)
+                        if (
+                            pop_loc.count() > 0
+                            and pop_loc.first.is_visible()
+                            and btn_loc.count() > 0
+                            and btn_loc.first.is_visible()
+                            and btn_loc.first.is_enabled()
+                        ):
+                            btn_loc.first.click()
+                            clicked_popup = True
+                            break
+                if clicked_popup:
+                    break
+
+                err_loc = self._find_locator("#errorDiv, .errorHome")
+                err_visible = False
+                for ei in range(err_loc.count()):
+                    if err_loc.nth(ei).is_visible() and err_loc.nth(ei).inner_text().strip():
+                        err_visible = True
+                        break
+                if err_visible:
+                    break
+                time.sleep(0.15)
+
+            if clicked_popup:
+                self._wait_for_overlay_hidden(timeout_sec=20.0)
+                try:
+                    self.page.wait_for_load_state("networkidle", timeout=5000)
+                except Exception:
+                    pass
+                self._wait_for_overlay_hidden(timeout_sec=20.0)
         self._wait_for_settle()
         self._check_session_valid()
         self._check_versant_outage(payload.canonical_carrier in {"Davis", "Superior"})
+
+        err_loc = self._find_locator("#errorDiv, .errorHome")
+        for ei in range(err_loc.count()):
+            if err_loc.nth(ei).is_visible():
+                err_txt = err_loc.nth(ei).inner_text().strip()
+                if err_txt:
+                    raise PortalParseError(
+                        f"VCP submit validation error: {err_txt}",
+                        raw_text=self.capture_raw_page_text(),
+                    )
 
         sub_id: str | None = None
         if self.selectors.submission_confirmation_id_selector:
@@ -1146,21 +1553,86 @@ class PlaywrightVcpBackend:
             status="Pending",
             date_span=format_date_span_iso(payload.span_start, payload.span_end),
             vcp_carrier_selected=payload.vcp_carrier_option,
+            patient_first_name=payload.patient_first_name,
+            patient_last_name=payload.patient_last_name,
         )
         info.record_status("Pending", submitted_iso)
         return info
 
+    def _wait_for_submitted_table_loaded(self) -> None:
+        if self.selectors.submitted_table_selector:
+            tbl = self._find_locator(self.selectors.submitted_table_selector).first
+            tbl.wait_for(state="attached", timeout=self.settle_timeout_ms)
+            load_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 15.0)
+            while time.monotonic() < load_deadline:
+                try:
+                    if "loading..." not in tbl.inner_text().lower():
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+
     def refresh_submitted_requests(self) -> list[SubmittedRequestSummary]:
         """§2.4 item 3: MUST click Submitted Requests again on each poll check because status does not auto-update."""
         self._check_session_valid()
-        self._find_locator(self.selectors.submitted_requests_nav_selector).first.click()
+        # Dismiss any lingering jQuery UI dialog/overlay before clicking nav
+        dismiss_loc = self._find_locator(".ui-dialog-titlebar-close, input#close")
+        for i in range(dismiss_loc.count()):
+            el = dismiss_loc.nth(i)
+            try:
+                if el.is_visible() and el.is_enabled():
+                    el.click()
+                    self._wait_for_overlay_hidden(timeout_sec=5.0)
+            except Exception:
+                continue
+        try:
+            self._find_locator(self.selectors.submitted_requests_nav_selector).first.click(timeout=5000)
+        except Exception:
+            if "luxotticavisioncareportal.com" in (getattr(self.page, "url", "") or "").lower():
+                self.page.goto(
+                    "https://luxotticavisioncareportal.com/luxvisioncare/submittedrequest.emvc",
+                    wait_until="domcontentloaded",
+                )
+            else:
+                raise
         self._wait_for_settle()
         self._check_session_valid()
+        self._wait_for_submitted_table_loaded()
 
-        if self.selectors.submitted_table_selector:
-            self._find_locator(self.selectors.submitted_table_selector).first.wait_for(
-                state="visible", timeout=self.settle_timeout_ms
-            )
+        # Apply the batch 6-day date-span filter on submittedrequest.emvc (default page only shows 2 days)
+        search_btn_sel = getattr(self.selectors, "submitted_search_button_selector", "")
+        if (
+            self._submitted_date_span is not None
+            and search_btn_sel
+            and self.selectors.date_span_start_selector
+            and self.selectors.date_span_end_selector
+        ):
+            btn_loc = self._find_locator(search_btn_sel)
+            from_loc = self._find_locator(self.selectors.date_span_start_selector)
+            to_loc = self._find_locator(self.selectors.date_span_end_selector)
+            if (
+                btn_loc.count() > 0
+                and btn_loc.first.is_visible()
+                and from_loc.count() > 0
+                and from_loc.first.is_visible()
+                and to_loc.count() > 0
+                and to_loc.first.is_visible()
+            ):
+                want_from = self._submitted_date_span[0].strftime("%m/%d/%Y")
+                want_to = self._submitted_date_span[1].strftime("%m/%d/%Y")
+                try:
+                    cur_from = from_loc.first.input_value().strip()
+                    cur_to = to_loc.first.input_value().strip()
+                except Exception:
+                    cur_from, cur_to = "", ""
+                if cur_from != want_from or cur_to != want_to:
+                    from_loc.first.fill(want_from)
+                    to_loc.first.fill(want_to)
+                    btn_loc.first.click()
+                    self._wait_for_settle()
+                    self._check_session_valid()
+                    self._wait_for_submitted_table_loaded()
+                    time.sleep(0.5)
 
         row_locs = self._find_locator(self.selectors.submitted_row_selector)
         rows: list[SubmittedRequestSummary] = []
@@ -1197,14 +1669,50 @@ class PlaywrightVcpBackend:
         self, submission: VcpSubmissionInfo, routing: CarrierRouting
     ) -> list[PlanBenefit]:
         self._check_session_valid()
+        self._wait_for_submitted_table_loaded()
         row_locs = self._find_locator(self.selectors.submitted_row_selector)
         target_row = None
+
+        def _row_matches_sub(row_loc: Any) -> bool:
+            if not (submission.patient_first_name and submission.patient_last_name):
+                return False
+            rf = self._subtext(row_loc, self.selectors.row_patient_first_selector)
+            rl = self._subtext(row_loc, self.selectors.row_patient_last_selector)
+            if (not rf and not rl) and self.selectors.row_patient_name_selector:
+                cname = self._subtext(row_loc, self.selectors.row_patient_name_selector)
+                if "," in cname:
+                    last_part, first_part = cname.split(",", 1)
+                    rl = last_part.strip()
+                    rf = first_part.strip()
+                else:
+                    parts = cname.split()
+                    rf = " ".join(parts[:-1]) if len(parts) >= 2 else cname
+                    rl = parts[-1] if len(parts) >= 2 else ""
+            return AssignmentBatchRunner._row_matches_patient(
+                submission.patient_first_name, submission.patient_last_name, rf, rl
+            )
+
+        sid_candidates: list[Any] = []
         for i in range(row_locs.count()):
             r = row_locs.nth(i)
             sid = self._subtext(r, self.selectors.row_submission_id_selector)
             if submission.submission_id and sid == submission.submission_id:
-                target_row = r
-                break
+                sid_candidates.append(r)
+        if len(sid_candidates) == 1:
+            target_row = sid_candidates[0]
+        elif sid_candidates:
+            for r in sid_candidates:
+                if _row_matches_sub(r):
+                    target_row = r
+                    break
+            if target_row is None:
+                target_row = sid_candidates[0]
+        if target_row is None and row_locs.count() > 0:
+            for i in range(row_locs.count()):
+                r = row_locs.nth(i)
+                if _row_matches_sub(r):
+                    target_row = r
+                    break
         if target_row is None and row_locs.count() > 0:
             target_row = row_locs.first
 
@@ -1216,115 +1724,132 @@ class PlaywrightVcpBackend:
         else:
             target_row.click()
 
-        self._wait_for_settle()
-        self._check_session_valid()
-        self._check_versant_outage(routing.is_versant)
+        try:
+            self._wait_for_settle()
+            self._check_session_valid()
+            self._check_versant_outage(routing.is_versant)
 
-        if self.selectors.detail_container_selector:
-            self._find_locator(self.selectors.detail_container_selector).first.wait_for(
-                state="visible", timeout=self.settle_timeout_ms
+            if self.selectors.detail_container_selector:
+                self._find_locator(self.selectors.detail_container_selector).first.wait_for(
+                    state="visible", timeout=self.settle_timeout_ms
+                )
+
+            if self.selectors.detail_not_found_selector:
+                nf = self._find_locator(self.selectors.detail_not_found_selector)
+                if nf.count() > 0 and nf.first.is_visible():
+                    return []
+
+            # Live VCP shows "Member was not found with the information provided." in #benefitDetailsModel / #MainContent_tableDetailFooter
+            detail_scope = (
+                self._find_locator(self.selectors.detail_container_selector).first
+                if self.selectors.detail_container_selector
+                and self._find_locator(self.selectors.detail_container_selector).count() > 0
+                else self.page
             )
-
-        if self.selectors.detail_not_found_selector:
-            nf = self._find_locator(self.selectors.detail_not_found_selector)
-            if nf.count() > 0 and nf.first.is_visible():
-                self._return_to_submitted()
+            try:
+                detail_text_low = (
+                    detail_scope.inner_text()
+                    if hasattr(detail_scope, "inner_text")
+                    else detail_scope.locator("body").inner_text()
+                ).lower()
+            except Exception:
+                detail_text_low = ""
+            if "member was not found with the information provided" in detail_text_low:
                 return []
 
-        # Wait briefly for async lens pricing spinner (#category-0LoadText) if present (§2.5)
-        if self.selectors.detail_lens_loading_selector:
-            lens_loader = self._find_locator(self.selectors.detail_lens_loading_selector)
-            try:
-                if lens_loader.count() > 0 and lens_loader.first.is_visible():
-                    lens_loader.first.wait_for(
-                        state="hidden", timeout=min(self.settle_timeout_ms, 8000)
-                    )
-            except Exception:
-                pass
+            # Wait briefly for async lens pricing spinner (#category-0LoadText) if present (§2.5)
+            if self.selectors.detail_lens_loading_selector:
+                lens_loader = self._find_locator(self.selectors.detail_lens_loading_selector)
+                try:
+                    if lens_loader.count() > 0 and lens_loader.first.is_visible():
+                        lens_loader.first.wait_for(
+                            state="hidden", timeout=min(self.settle_timeout_ms, 8000)
+                        )
+                except Exception:
+                    pass
 
-        # Live VCP `#benefitDetailsModel` tables path (when table#eligibility or table#memberBenefitsDisplayTable is present)
-        if (
-            self._find_locator("table#eligibility").count() > 0
-            or self._find_locator("table#memberBenefitsDisplayTable").count() > 0
-        ):
-            plans = self._extract_vcp_benefit_details_model(routing)
-            self._return_to_submitted()
-            return plans
+            # Live VCP `#benefitDetailsModel` tables path (when table#eligibility or table#memberBenefitsDisplayTable is present)
+            if (
+                self._find_locator("table#eligibility").count() > 0
+                or self._find_locator("table#memberBenefitsDisplayTable").count() > 0
+            ):
+                return self._extract_vcp_benefit_details_model(routing)
 
-        blocks: list[Any] = []
-        if self.selectors.detail_plan_block_selector:
-            b_locs = self._find_locator(self.selectors.detail_plan_block_selector)
-            blocks = [b_locs.nth(i) for i in range(b_locs.count())]
-        if not blocks:
-            blocks = [self.page]
+            blocks: list[Any] = []
+            if self.selectors.detail_plan_block_selector:
+                b_locs = self._find_locator(self.selectors.detail_plan_block_selector)
+                blocks = [b_locs.nth(i) for i in range(b_locs.count())]
+            if not blocks:
+                blocks = [self.page]
 
-        plans: list[PlanBenefit] = []
-        for scope in blocks:
-            plan_name = self._subtext(scope, self.selectors.detail_plan_name_selector) or routing.canonical_carrier
-            mem_id = self._subtext(scope, self.selectors.detail_member_id_selector)
-            auth_id = self._subtext(scope, self.selectors.detail_auth_id_selector) or None
-            p_first = self._subtext(scope, self.selectors.detail_patient_first_name_selector) or None
-            p_last = self._subtext(scope, self.selectors.detail_patient_last_name_selector) or None
-            p_dob_raw = self._subtext(scope, self.selectors.detail_patient_dob_selector) or None
-            vcp_dob = parse_date(p_dob_raw) if p_dob_raw else None
+            plans: list[PlanBenefit] = []
+            for scope in blocks:
+                plan_name = self._subtext(scope, self.selectors.detail_plan_name_selector) or routing.canonical_carrier
+                mem_id = self._subtext(scope, self.selectors.detail_member_id_selector)
+                auth_id = self._subtext(scope, self.selectors.detail_auth_id_selector) or None
+                p_first = self._subtext(scope, self.selectors.detail_patient_first_name_selector) or None
+                p_last = self._subtext(scope, self.selectors.detail_patient_last_name_selector) or None
+                p_dob_raw = self._subtext(scope, self.selectors.detail_patient_dob_selector) or None
+                vcp_dob = parse_date(p_dob_raw) if p_dob_raw else None
 
-            sub_name = self._subtext(scope, self.selectors.detail_subscriber_name_selector) or None
-            sub_dob_raw = self._subtext(scope, self.selectors.detail_subscriber_dob_selector) or None
-            sub_dob, is_def_1900 = parse_subscriber_dob(sub_dob_raw)
-            ben_level = self._subtext(scope, self.selectors.detail_benefit_level_selector) or None
+                sub_name = self._subtext(scope, self.selectors.detail_subscriber_name_selector) or None
+                sub_dob_raw = self._subtext(scope, self.selectors.detail_subscriber_dob_selector) or None
+                sub_dob, is_def_1900 = parse_subscriber_dob(sub_dob_raw)
+                ben_level = self._subtext(scope, self.selectors.detail_benefit_level_selector) or None
 
-            exam = parse_vcp_exam_fields(
-                eligible_text=self._subtext(scope, self.selectors.detail_exam_eligible_selector) or None,
-                copay_text=self._subtext(scope, self.selectors.detail_exam_copay_selector) or None,
-                reimbursement_text=self._subtext(scope, self.selectors.detail_exam_reimbursement_selector) or None,
-                next_eligible_text=self._subtext(scope, self.selectors.detail_exam_next_eligible_selector) or None,
-                is_vsp=routing.is_vsp,
-            )
-
-            frame_ben = parse_vcp_allowance_benefit(
-                "frame",
-                self._subtext(scope, self.selectors.detail_frame_allowance_selector) or None,
-                self._subtext(scope, self.selectors.detail_frame_eligible_selector) or None,
-                self._subtext(scope, self.selectors.detail_frame_next_eligible_selector) or None,
-            )
-            assert frame_ben is None or isinstance(frame_ben, FrameBenefit)
-
-            sv_ben = parse_vcp_sv_benefit(
-                self._subtext(scope, self.selectors.detail_sv_copay_selector) or None,
-                self._subtext(scope, self.selectors.detail_sv_eligible_selector) or None,
-                self._subtext(scope, self.selectors.detail_sv_next_eligible_selector) or None,
-            )
-
-            cls_ben = parse_vcp_allowance_benefit(
-                "contacts",
-                self._subtext(scope, self.selectors.detail_contacts_allowance_selector) or None,
-                self._subtext(scope, self.selectors.detail_contacts_eligible_selector) or None,
-                self._subtext(scope, self.selectors.detail_contacts_next_eligible_selector) or None,
-            )
-            assert cls_ben is None or isinstance(cls_ben, ContactsBenefit)
-
-            plans.append(
-                PlanBenefit(
-                    plan_name=plan_name,
-                    member_id=mem_id,
-                    auth_id=auth_id,
-                    subscriber=sub_name,
-                    subscriber_dob=sub_dob,
-                    subscriber_dob_is_default_1900=is_def_1900,
-                    exam=exam,
-                    frame=frame_ben,
-                    sv=sv_ben,
-                    contacts=cls_ben,
-                    verified_via="VCP",
-                    vcp_patient_dob=vcp_dob,
-                    portal_first_name=p_first,
-                    portal_last_name=p_last,
-                    benefit_level=ben_level,
+                exam = parse_vcp_exam_fields(
+                    eligible_text=self._subtext(scope, self.selectors.detail_exam_eligible_selector) or None,
+                    copay_text=self._subtext(scope, self.selectors.detail_exam_copay_selector) or None,
+                    reimbursement_text=self._subtext(scope, self.selectors.detail_exam_reimbursement_selector) or None,
+                    next_eligible_text=self._subtext(scope, self.selectors.detail_exam_next_eligible_selector) or None,
+                    is_vsp=routing.is_vsp,
                 )
-            )
 
-        self._return_to_submitted()
-        return plans
+                frame_ben = parse_vcp_allowance_benefit(
+                    "frame",
+                    self._subtext(scope, self.selectors.detail_frame_allowance_selector) or None,
+                    self._subtext(scope, self.selectors.detail_frame_eligible_selector) or None,
+                    self._subtext(scope, self.selectors.detail_frame_next_eligible_selector) or None,
+                )
+                assert frame_ben is None or isinstance(frame_ben, FrameBenefit)
+
+                sv_ben = parse_vcp_sv_benefit(
+                    self._subtext(scope, self.selectors.detail_sv_copay_selector) or None,
+                    self._subtext(scope, self.selectors.detail_sv_eligible_selector) or None,
+                    self._subtext(scope, self.selectors.detail_sv_next_eligible_selector) or None,
+                )
+
+                cls_ben = parse_vcp_allowance_benefit(
+                    "contacts",
+                    self._subtext(scope, self.selectors.detail_contacts_allowance_selector) or None,
+                    self._subtext(scope, self.selectors.detail_contacts_eligible_selector) or None,
+                    self._subtext(scope, self.selectors.detail_contacts_next_eligible_selector) or None,
+                )
+                assert cls_ben is None or isinstance(cls_ben, ContactsBenefit)
+
+                plans.append(
+                    PlanBenefit(
+                        plan_name=plan_name,
+                        member_id=mem_id,
+                        auth_id=auth_id,
+                        subscriber=sub_name,
+                        subscriber_dob=sub_dob,
+                        subscriber_dob_is_default_1900=is_def_1900,
+                        exam=exam,
+                        frame=frame_ben,
+                        sv=sv_ben,
+                        contacts=cls_ben,
+                        verified_via="VCP",
+                        vcp_patient_dob=vcp_dob,
+                        portal_first_name=p_first,
+                        portal_last_name=p_last,
+                        benefit_level=ben_level,
+                    )
+                )
+
+            return plans
+        finally:
+            self._return_to_submitted()
 
     def _extract_vcp_benefit_details_model(self, routing: CarrierRouting) -> list[PlanBenefit]:
         """Extract PlanBenefit(s) from VCP's live `#benefitDetailsModel` DOM structure (§2.5)."""
@@ -1396,29 +1921,59 @@ class PlaywrightVcpBackend:
 
                 const svEl = document.querySelector('#category-0Row td.member-pays');
                 const svMemberPays = svEl ? (svEl.innerText || '').trim() : '';
+                const modelEl = document.getElementById('benefitDetailsModel');
+                const fullText = modelEl ? (modelEl.innerText || '') : (document.body ? (document.body.innerText || '') : '');
 
                 return {
                     headerFields,
                     summaryRows,
                     eligibilityRows,
                     benefitRows,
-                    svMemberPays
+                    svMemberPays,
+                    fullText
                 };
             }"""
         )
 
         hdr = raw.get("headerFields") or {}
+        full_txt = raw.get("fullText") or ""
         sub_name = hdr.get("subscriber") or None
+        if not sub_name:
+            m_sub = re.search(
+                r"Subscriber\s*:\s*([^\r\n]+?)(?:\s{2,}|Subscriber\s+Date|$)",
+                full_txt,
+                re.IGNORECASE,
+            )
+            if m_sub:
+                sub_name = m_sub.group(1).strip() or None
         sub_dob_raw = hdr.get("subscriber date of birth") or None
+        if not sub_dob_raw:
+            m_sdob = re.search(
+                r"Subscriber\s+Date\s+of\s+Birth\s*:\s*(\d{1,2}/\d{1,2}/\d{2,4})",
+                full_txt,
+                re.IGNORECASE,
+            )
+            if m_sdob:
+                sub_dob_raw = m_sdob.group(1).strip()
         sub_dob, is_def_1900 = parse_subscriber_dob(sub_dob_raw)
         sub_ssn4 = hdr.get("subscriber last # of ssn") or hdr.get("subscriber last 4 of ssn") or ""
 
         p_dob_raw = hdr.get("date of birth") or hdr.get("patient date of birth") or None
-        vcp_dob = parse_date(p_dob_raw) if p_dob_raw else None
-
         p_first: str | None = None
         p_last: str | None = None
         pat_name_raw = hdr.get("patient") or hdr.get("patient name") or ""
+        if not pat_name_raw or not p_dob_raw:
+            m_show = re.search(
+                r"Showing\s+results\s+for\s+([^\r\n]+?)\s+Date\s+of\s+Birth\s*:\s*(\d{1,2}/\d{1,2}/\d{2,4})",
+                full_txt,
+                re.IGNORECASE,
+            )
+            if m_show:
+                if not pat_name_raw:
+                    pat_name_raw = m_show.group(1).strip()
+                if not p_dob_raw:
+                    p_dob_raw = m_show.group(2).strip()
+        vcp_dob = parse_date(p_dob_raw) if p_dob_raw else None
         if pat_name_raw:
             if "," in pat_name_raw:
                 lp, fp = pat_name_raw.split(",", 1)
@@ -1440,16 +1995,36 @@ class PlaywrightVcpBackend:
                 if not plan_name and not is_occupational_plan(srow["planName"]):
                     plan_name = srow["planName"]
             if not auth_id:
-                m_auth = re.search(r"Authorization\s*ID\s*:\s*([A-Za-z0-9-]+)", rtxt, re.IGNORECASE)
-                if m_auth:
+                m_auth = re.search(r"Authorization\s*ID\s*:\s*([A-Za-z0-9/-]+)", rtxt, re.IGNORECASE)
+                if m_auth and m_auth.group(1).strip().upper() not in {"N/A", "NA", "NONE"}:
                     auth_id = m_auth.group(1).strip()
             if not mem_id:
-                m_mid = re.search(r"Member\s*ID\s*:\s*([A-Za-z0-9-]+)", rtxt, re.IGNORECASE)
-                if m_mid:
+                m_mid = re.search(r"(?:Member|Insurance)\s*Id\s*:\s*([A-Za-z0-9/-]+)", rtxt, re.IGNORECASE)
+                if m_mid and m_mid.group(1).strip().upper() not in {"N/A", "NA", "NONE"}:
                     mem_id = m_mid.group(1).strip()
 
+        if not auth_id:
+            m_auth_full = re.search(r"Authorization\s*ID\s*:\s*([A-Za-z0-9/-]+)", full_txt, re.IGNORECASE)
+            if m_auth_full and m_auth_full.group(1).strip().upper() not in {"N/A", "NA", "NONE"}:
+                auth_id = m_auth_full.group(1).strip()
+        if not mem_id:
+            m_ins_full = re.search(r"Insurance\s+Id\s*:\s*([A-Za-z0-9/-]+)", full_txt, re.IGNORECASE)
+            if m_ins_full and m_ins_full.group(1).strip().upper() not in {"N/A", "NA", "NONE"}:
+                mem_id = m_ins_full.group(1).strip()
         if not mem_id and sub_ssn4:
             mem_id = sub_ssn4.strip()
+        if not mem_id:
+            m_ssn = re.search(
+                r"(?:Subscriber\s+)?Last\s+(?:4|#)\s+of\s+SSN\s*:\s*([A-Za-z0-9/-]+)",
+                full_txt,
+                re.IGNORECASE,
+            )
+            if m_ssn and m_ssn.group(1).strip().upper() not in {"N/A", "NA", "NONE"}:
+                mem_id = m_ssn.group(1).strip()
+            else:
+                m_pos = re.search(r"Member\s+ID\s*\(([A-Za-z0-9-]+)\)", full_txt, re.IGNORECASE)
+                if m_pos:
+                    mem_id = m_pos.group(1).strip()
         if not plan_name:
             plan_name = routing.canonical_carrier
 
@@ -1464,7 +2039,7 @@ class PlaywrightVcpBackend:
         exam_elig_txt, _ = _find_elig(("exam",))
         frame_elig_txt, frame_rem = _find_elig(("frame",))
         lens_elig_txt, _ = _find_elig(("lens", "lenses"))
-        cls_elig_txt, cls_rem = _find_elig(("contact lens", "contacts"))
+        cls_elig_txt, cls_rem = None, None
         # Distinguish "contact lenses" from "contact lens fit & follow-up"
         for k, val in elig_map.items():
             if "contact" in k and "fit" not in k:
@@ -1530,10 +2105,15 @@ class PlaywrightVcpBackend:
             _extract_next_date(frame_elig_txt),
         )
         assert frame_ben is None or isinstance(frame_ben, FrameBenefit)
-        sv_ben = parse_vcp_sv_benefit(
-            sv_val_txt or None,
-            lens_elig_txt,
-            _extract_next_date(lens_elig_txt),
+        sv_next = _extract_next_date(lens_elig_txt)
+        sv_inelig = bool(
+            lens_elig_txt
+            and lens_elig_txt.strip().lower() in {"no", "not eligible", "ineligible", "false", "inactive", "n"}
+        )
+        sv_ben = (
+            parse_vcp_sv_benefit(sv_val_txt or None, lens_elig_txt, sv_next)
+            if (sv_val_txt or sv_next or sv_inelig)
+            else None
         )
         cls_ben = parse_vcp_allowance_benefit(
             "contacts",
@@ -1562,12 +2142,45 @@ class PlaywrightVcpBackend:
             )
         ]
 
+    def _wait_for_overlay_hidden(self, timeout_sec: float = 20.0) -> None:
+        overlay = self._find_locator(".ui-widget-overlay, #overlayScreen, #loader")
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                any_vis = False
+                for i in range(overlay.count()):
+                    if overlay.nth(i).is_visible():
+                        any_vis = True
+                        break
+                if not any_vis:
+                    return
+            except Exception:
+                return
+            time.sleep(0.15)
+
     def _return_to_submitted(self) -> None:
+        sel = ".ui-dialog-titlebar-close"
         if self.selectors.back_to_submitted_selector:
-            back = self._find_locator(self.selectors.back_to_submitted_selector)
-            if back.count() > 0 and back.first.is_visible():
-                back.first.click()
-                self._wait_for_settle()
+            sel = f".ui-dialog-titlebar-close, {self.selectors.back_to_submitted_selector}"
+        back = self._find_locator(sel)
+        for i in range(back.count()):
+            el = back.nth(i)
+            try:
+                if el.is_visible() and el.is_enabled():
+                    el.click()
+                    self._wait_for_overlay_hidden(timeout_sec=5.0)
+                    self._wait_for_settle()
+                    self._wait_for_submitted_table_loaded()
+                    return
+            except Exception:
+                continue
+        if "luxotticavisioncareportal.com" in (getattr(self.page, "url", "") or "").lower():
+            self.page.goto(
+                "https://luxotticavisioncareportal.com/luxvisioncare/submittedrequest.emvc",
+                wait_until="domcontentloaded",
+            )
+            self._wait_for_settle()
+            self._wait_for_submitted_table_loaded()
 
     def _subtext(self, parent: Any, selector: str) -> str:
         if not selector:
@@ -1604,6 +2217,11 @@ class PlaywrightEyefinityBackend:
         self.pause_prompt_fn = pause_prompt_fn or self._default_terminal_pause
         self.settle_timeout_ms = settle_timeout_ms
         self.vault = vault
+        self._submitted_date_span: tuple[date, date] | None = None
+
+    def set_submitted_date_span(self, span_start: date, span_end: date) -> None:
+        """Set the 6-day Submitted Requests filter window used by refresh_submitted_requests()."""
+        self._submitted_date_span = (span_start, span_end)
 
     @staticmethod
     def _default_terminal_pause(message: str) -> None:
@@ -1675,12 +2293,58 @@ class PlaywrightEyefinityBackend:
             pass
         return True
 
+    def _ensure_open_page(self) -> None:
+        """Recreate the Eyefinity tab cleanly if it was closed before fallback ran."""
+        if getattr(self.page, "is_closed", lambda: False)():
+            ctx = self.page.context
+            try:
+                self.page = ctx.new_page()
+            except Exception:
+                browser = getattr(ctx, "browser", None)
+                if browser is None:
+                    raise
+                self.page = browser.new_context().new_page()
+
+    def _wait_for_eyefinity_auth_or_home(self, timeout_sec: float) -> None:
+        """Wait for secure-welcome -> sso.vspvision.com redirect or signed-in home header."""
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                if (
+                    (
+                        self.selectors.signed_in_indicator_selector
+                        and self._any_visible(self.selectors.signed_in_indicator_selector)
+                    )
+                    or self._any_visible(self.selectors.login_form_selector)
+                    or self._any_visible(self.selectors.challenge_selector)
+                ):
+                    return
+            except Exception:
+                pass
+            time.sleep(0.25)
+
+    def _wait_for_signed_in_home(self, timeout_sec: float) -> None:
+        """Wait for post-login OAuth / login-forward redirects to land on the signed-in Eyefinity header."""
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                if (
+                    self.selectors.signed_in_indicator_selector
+                    and self._any_visible(self.selectors.signed_in_indicator_selector)
+                ) or self._any_visible(self.selectors.challenge_selector):
+                    return
+            except Exception:
+                pass
+            time.sleep(0.25)
+
     def ensure_signed_in(self) -> dict[str, Any]:
         if not self.selectors.confirmed_on_live_run:
             raise UnconfirmedSelectorsError(
                 "Eyefinity [TO CONFIRM] selectors have not been verified yet (§2.6 & §5)."
             )
+        self._ensure_open_page()
         self.page.goto(self.selectors.start_url, wait_until="domcontentloaded")
+        self._wait_for_eyefinity_auth_or_home(min(self.settle_timeout_ms / 1000.0, 12.0))
         challenge_seen = False
 
         needs_auth = self._any_visible(self.selectors.login_form_selector) or self._any_visible(
@@ -1688,9 +2352,13 @@ class PlaywrightEyefinityBackend:
         )
         if needs_auth and self.vault is not None and not self._any_visible(self.selectors.challenge_selector):
             self._attempt_vault_login()
-            needs_auth = self._any_visible(self.selectors.login_form_selector) or self._any_visible(
-                self.selectors.challenge_selector
-            )
+            self._wait_for_signed_in_home(min(self.settle_timeout_ms / 1000.0, 15.0))
+            try:
+                needs_auth = self._any_visible(self.selectors.login_form_selector) or self._any_visible(
+                    self.selectors.challenge_selector
+                )
+            except Exception:
+                needs_auth = False
 
         if needs_auth:
             if self._any_visible(self.selectors.challenge_selector):
@@ -1698,29 +2366,200 @@ class PlaywrightEyefinityBackend:
             self.pause_prompt_fn(
                 "Sign in to Eyefinity using saved vault credentials (complete any challenge if prompted, §2.6)."
             )
+            url_low = (self.page.url or "").lower()
+            if any(tok in url_low for tok in ("login-forward", "secure-welcome", "sso.")):
+                self._wait_for_signed_in_home(min(self.settle_timeout_ms / 1000.0, 10.0))
 
         return {"challenge_observed": challenge_seen, "current_url": self.page.url}
+
+    def _type_angular_input(self, selector: str, value: str) -> None:
+        if not selector or not value:
+            return
+        try:
+            loc = self.page.locator(selector)
+            if loc.count() == 0:
+                return
+            el = loc.first
+            if not el.is_visible() or not el.is_enabled():
+                return
+            el.click()
+            el.fill("")
+            if hasattr(el, "press_sequentially"):
+                el.press_sequentially(value, delay=15)
+            else:
+                el.type(value, delay=15)
+            el.press("Tab")
+        except Exception:
+            pass
+
+    def _click_patient_selection_coverage_row(self, request: EyefinitySearchRequest) -> bool:
+        """Handle intermediate Eyefinity patient-selection screen with two mat-tables."""
+        rows = self.page.locator(self.selectors.member_row_selector)
+        candidates: list[Any] = []
+        for i in range(rows.count()):
+            r = rows.nth(i)
+            if not r.is_visible():
+                continue
+            r_fn = self._subtext(r, self.selectors.member_row_first_name_selector)
+            r_ln = self._subtext(r, self.selectors.member_row_last_name_selector)
+            if (not r_fn and not r_ln) and self.selectors.member_row_name_selector:
+                combined_name = self._subtext(r, self.selectors.member_row_name_selector)
+                if "," in combined_name:
+                    last_part, first_part = combined_name.split(",", 1)
+                    r_ln = last_part.strip()
+                    r_fn = first_part.strip()
+                else:
+                    parts = combined_name.split()
+                    if len(parts) >= 2:
+                        r_fn = " ".join(parts[:-1])
+                        r_ln = parts[-1]
+            r_dob_txt = self._subtext(r, self.selectors.member_row_dob_selector)
+            r_dob = parse_date(r_dob_txt) if r_dob_txt else None
+            if (
+                (not r_ln or _norm_last(r_ln) == _norm_last(request.patient_last_name))
+                and first_name_compatible(request.patient_first_name, r_fn)
+                and (r_dob is None or r_dob == request.patient_dob)
+            ):
+                candidates.append(r)
+
+        if not candidates:
+            return False
+
+        # Prefer row under "View Coverage Summary and Issue Authorization" (or lacking an existing Auth number)
+        chosen = candidates[-1]
+        for r in candidates:
+            try:
+                sec_hit = r.evaluate(
+                    """el => {
+                        let p = el.closest('table, mat-table, div, section');
+                        while (p) {
+                            const txt = (p.innerText || '').toLowerCase();
+                            if (txt.includes('view coverage summary')) return true;
+                            if (txt.includes('retrieve or delete an existing authorization')) return false;
+                            p = p.parentElement;
+                        }
+                        return null;
+                    }"""
+                )
+            except Exception:
+                sec_hit = None
+            if sec_hit is True:
+                chosen = r
+                break
+
+        if self.selectors.member_row_open_selector:
+            open_loc = chosen.locator(self.selectors.member_row_open_selector)
+            if open_loc.count() > 0:
+                open_loc.first.click()
+            else:
+                chosen.click()
+        else:
+            chosen.click()
+        self.page.wait_for_load_state("domcontentloaded")
+        return True
+
+    def _extract_exam_copay_from_plan_summary_popup(self) -> int | float | None:
+        """Click VSP Plan Summary link, read ONLY WellVision Exam copay from about:blank popup, close tab."""
+        link_sel = getattr(self.selectors, "vsp_plan_summary_link_selector", "")
+        if not link_sel:
+            return None
+        link_loc = self.page.locator(link_sel)
+        if link_loc.count() == 0 or not link_loc.first.is_visible():
+            return None
+
+        popup = None
+        try:
+            with self.page.context.expect_page(timeout=self.settle_timeout_ms) as popup_info:
+                link_loc.first.click()
+            popup = popup_info.value
+            try:
+                popup.wait_for_load_state("domcontentloaded", timeout=self.settle_timeout_ms)
+            except Exception:
+                pass
+            popup_text = popup.locator("body").inner_text()
+        except Exception:
+            return None
+        finally:
+            if popup is not None:
+                try:
+                    popup.close()
+                except Exception:
+                    pass
+
+        m_exam = re.search(
+            r"WellVision[^\n]*Exam[\s\S]{0,160}?\$(\d+(?:\.\d+)?)",
+            popup_text,
+            re.IGNORECASE,
+        )
+        if not m_exam:
+            m_exam = re.search(
+                r"Exam[\s\S]{0,80}?\$(\d+(?:\.\d+)?)",
+                popup_text,
+                re.IGNORECASE,
+            )
+        if not m_exam:
+            return None
+        val = float(m_exam.group(1))
+        return int(val) if val.is_integer() else val
 
     def lookup_exam_by_subscriber(
         self, request: EyefinitySearchRequest
     ) -> EyefinityExamResult:
         """§2.6 items 3–5: Search by primary subscriber, select patient row, extract ONLY exam copay."""
-        self.page.goto(self.selectors.member_search_url, wait_until="domcontentloaded")
+        self._ensure_open_page()
+        for attempt in range(3):
+            try:
+                self.page.goto(self.selectors.member_search_url, wait_until="domcontentloaded")
+                break
+            except Exception as exc:
+                msg = str(exc)
+                if attempt < 2 and (
+                    "ERR_ABORTED" in msg or "interrupted by another navigation" in msg
+                ):
+                    time.sleep(1.5)
+                    continue
+                raise
+        try:
+            self.page.locator(self.selectors.subscriber_first_name_selector).first.wait_for(
+                state="visible", timeout=min(self.settle_timeout_ms, 8000)
+            )
+        except Exception:
+            pass
+
+        dos_str = request.dos.strftime("%m/%d/%Y")
+        dob_str = request.subscriber_dob.strftime("%m/%d/%Y") if request.subscriber_dob else ""
         self._fill_if_present(self.selectors.subscriber_first_name_selector, request.subscriber_first_name)
         self._fill_if_present(self.selectors.subscriber_last_name_selector, request.subscriber_last_name)
-        if request.subscriber_dob:
+        if dob_str:
+            self._fill_if_present(self.selectors.subscriber_dob_selector, dob_str)
+        if request.subscriber_member_id and getattr(self.selectors, "subscriber_member_id_selector", ""):
             self._fill_if_present(
-                self.selectors.subscriber_dob_selector,
-                request.subscriber_dob.strftime("%m/%d/%Y"),
+                self.selectors.subscriber_member_id_selector,
+                request.subscriber_member_id,
             )
         if request.subscriber_ssn_last4:
             self._fill_if_present(
                 self.selectors.subscriber_ssn_last4_selector,
                 request.subscriber_ssn_last4,
             )
-        self._fill_if_present(self.selectors.dos_selector, request.dos.strftime("%m/%d/%Y"))
+        self._fill_if_present(self.selectors.dos_selector, dos_str)
 
-        self.page.locator(self.selectors.search_submit_selector).first.click()
+        search_btn = self.page.locator(self.selectors.search_submit_selector).first
+        try:
+            if not search_btn.is_enabled():
+                self._type_angular_input(self.selectors.subscriber_first_name_selector, request.subscriber_first_name)
+                self._type_angular_input(self.selectors.subscriber_last_name_selector, request.subscriber_last_name)
+                if dob_str:
+                    self._type_angular_input(self.selectors.subscriber_dob_selector, dob_str)
+                if request.subscriber_member_id and getattr(self.selectors, "subscriber_member_id_selector", ""):
+                    self._type_angular_input(self.selectors.subscriber_member_id_selector, request.subscriber_member_id)
+                if request.subscriber_ssn_last4:
+                    self._type_angular_input(self.selectors.subscriber_ssn_last4_selector, request.subscriber_ssn_last4)
+                self._type_angular_input(self.selectors.dos_selector, dos_str)
+        except Exception:
+            pass
+
+        search_btn.click()
         self.page.wait_for_load_state("domcontentloaded")
 
         if self.selectors.no_results_selector and self._any_visible(self.selectors.no_results_selector):
@@ -1730,6 +2569,8 @@ class PlaywrightEyefinityBackend:
         matched_row = None
         for i in range(rows.count()):
             r = rows.nth(i)
+            if not r.is_visible():
+                continue
             r_fn = self._subtext(r, self.selectors.member_row_first_name_selector)
             r_ln = self._subtext(r, self.selectors.member_row_last_name_selector)
             if (not r_fn and not r_ln) and self.selectors.member_row_name_selector:
@@ -1762,19 +2603,29 @@ class PlaywrightEyefinityBackend:
             matched_row.click()
         self.page.wait_for_load_state("domcontentloaded")
 
+        if self.selectors.exam_eligible_selector and not self._any_visible(self.selectors.exam_eligible_selector):
+            if self._any_visible(self.selectors.member_row_selector):
+                self._click_patient_selection_coverage_row(request)
+
         # §2.6 item 4: Extract ONLY exam copay & exam eligibility — NEVER read frame/SV/CLS!
+        copay_txt = self._subtext(self.page, self.selectors.exam_copay_selector) or None
         exam_parsed = parse_vcp_exam_fields(
             eligible_text=self._subtext(self.page, self.selectors.exam_eligible_selector) or None,
-            copay_text=self._subtext(self.page, self.selectors.exam_copay_selector) or None,
+            copay_text=copay_txt,
             reimbursement_text=None,
             next_eligible_text=self._subtext(self.page, self.selectors.exam_next_eligible_selector) or None,
             is_vsp=False,
         )
+        exam_copay = exam_parsed.copay
+        if exam_copay is None and exam_parsed.eligible:
+            popup_copay = self._extract_exam_copay_from_plan_summary_popup()
+            if popup_copay is not None:
+                exam_copay = popup_copay
         sub_full = f"{request.subscriber_last_name}, {request.subscriber_first_name}"
         return EyefinityExamResult(
             found=True,
             exam_eligible=exam_parsed.eligible,
-            exam_copay=exam_parsed.copay,
+            exam_copay=exam_copay,
             next_eligible=exam_parsed.next_eligible,
             subscriber_name=sub_full,
             subscriber_dob=request.subscriber_dob,

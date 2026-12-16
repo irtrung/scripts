@@ -157,9 +157,14 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertEqual(res.tab_status, "Approved")
         self.assertEqual(
             res.appointment_note,
-            "12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/1980. ID 4321. -D",
+            "12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/80. ID 4321. -D",
         )
         self.assertEqual(res.notes_column_note, "DC VSP 0.")
+        # Filing extract includes VSP with Auth 1 (§4.1 / filing rule)
+        self.assertEqual(
+            res.filing_line,
+            "David Chen | DOS 12/01/26 | VSP Choice Plan | ID 4321 | Auth 1 | DOB (confirm from VCP detail)",
+        )
 
     def test_dependent_ordering_vsp_vs_non_vsp_assignment(self) -> None:
         """§4.2: VSP puts Primary BEFORE ID (no Auth); non-VSP puts Primary AFTER Auth."""
@@ -189,8 +194,13 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         res_vsp = evaluate_verification(pat_vsp, [plan_vsp], verification_date=VERIF_DATE)
         self.assertEqual(
             res_vsp.appointment_note,
-            "12/01/26 VSP E15/50. F70. SV40. CLS105. Primary Park, Hannah 2/9/1983. ID 8899. -D",
+            "12/01/26 VSP E15/50. F70. SV40. CLS105. Primary Park, Hannah 2/9/83. ID 8899. -D",
         )
+        self.assertEqual(
+            res_vsp.filing_line,
+            "Leo Park | DOS 12/01/26 | VSP Signature | ID 8899 | Auth 1 | DOB 07/10/2012",
+        )
+        self.assertEqual(res_vsp.to_dict()["plans"][0]["auth_id"], "555111")
 
         pat_spec = PatientInput(
             first_name="Leo",
@@ -218,7 +228,7 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         res_spec = evaluate_verification(pat_spec, [plan_spec], verification_date=VERIF_DATE)
         self.assertEqual(
             res_spec.appointment_note,
-            "12/01/26 SPECTERA U6 E10. F150. SV15. CLS150. ID 777888999. Auth AUTH42. Primary Park, Hannah 2/9/1983. -D",
+            "12/01/26 SPECTERA U6 E10. F150. SV15. CLS150. ID 777888999. Auth AUTH42. Primary Park, Hannah 2/9/83. -D",
         )
 
 
@@ -363,9 +373,17 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
             verified_via="VCP",
             vcp_patient_dob=date(1991, 8, 19),
         )
-        res = evaluate_verification(p, [plan], verification_date=VERIF_DATE)
+        # Without Eyefinity check first, VSP VCP not-eligible triggers safety guard (Dec 14 rule: date or not)
+        res_guard = evaluate_verification(p, [plan], verification_date=VERIF_DATE)
+        self.assertEqual(res_guard.status, "needs_review")
+        self.assertIn("eyefinity_fallback_required", res_guard.flags)
+
+        res = evaluate_verification(
+            p, [plan], verification_date=VERIF_DATE, pre_flags=["eyefinity_checked"]
+        )
         self.assertEqual(res.status, "not_eligible")
         self.assertEqual(res.tab_status, "Declined")
+        self.assertIn("eyemed_check_before_text", res.flags)
         self.assertTrue(res.do_not_file)
         self.assertTrue(res.to_dict()["do_not_file"])
         self.assertTrue(res.to_dict()["plans"][0]["filing"]["do_not_file"])
@@ -376,15 +394,19 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
         self.assertEqual(res.notes_column_note, "ML VSP exam eligible 3/5/27.")
 
     def test_cigna_bcbs_no_portal_and_eyemed_humana_out_of_scope(self) -> None:
-        """§0, §1.3, §3.9: Cigna & BCBS -> no_portal/verify_by_phone; EyeMed/Humana/Aetna -> out_of_scope."""
-        for carrier_nm in ("Cigna", "BCBS", "Blue Cross Blue Shield"):
+        """§0, §1.3, §3.9: Non-FEP/non-Blue-View BCBS -> no_portal; Cigna/Aetna/EyeMed/Humana/Blue View -> out_of_scope."""
+        for carrier_nm in ("BCBS", "Blue Cross Blue Shield"):
             p = PatientInput(first_name="Sam", last_name="Patel", dob=date(1984, 2, 19), carrier=carrier_nm)
             res = evaluate_verification(p, [], verification_date=VERIF_DATE)
             self.assertEqual(res.status, "no_portal")
             self.assertIn("verify_by_phone", res.flags)
             self.assertIsNone(res.appointment_note)
 
-        for oos_nm in ("EyeMed", "Humana Vision", "Aetna", "Anthem Blue View Vision"):
+        fep_routing = classify_carrier("FEP Blue")
+        self.assertEqual(fep_routing.route, "vcp")
+        self.assertEqual(fep_routing.vcp_carrier_option, "FEP (Davis TO)")
+
+        for oos_nm in ("Cigna", "EyeMed", "Humana Vision", "Aetna", "Anthem Blue View Vision"):
             p = PatientInput(first_name="Sam", last_name="Patel", dob=date(1984, 2, 19), carrier=oos_nm)
             res = evaluate_verification(p, [], verification_date=VERIF_DATE)
             self.assertEqual(res.status, "out_of_scope")
@@ -476,9 +498,90 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
         self.assertEqual(res.status, "eligible")
         self.assertEqual(len(res.plans), 1)
         self.assertEqual(res.plans[0].plan_name, "DAVIS PREMIER")
-        self.assertIn("id_mismatch", res.flags)
+        self.assertNotIn("id_mismatch", res.flags)
+        self.assertNotIn("id_mismatch", res.to_dict())
         self.assertIn("assignment_lookup_needed", res.flags)
         self.assertIn("VCP DAVIS PREMIER: FN = Tiffany Uyen", res.flags)
+
+    def test_dec14_rules_id_hunt_initials_title_case_tried_ids_and_em_gate(self) -> None:
+        """Dec 14 rules: concatenated VSP4829, prior_appointment_notes, multi-word initials, title-case M/D/YY, Tried ID."""
+        vsp_routing = classify_carrier("VSP")
+
+        # 1. Concatenated insurance name without space ("VSP4829")
+        p_concat = PatientInput(
+            first_name="Alex",
+            last_name="Stone",
+            dob=date(1985, 3, 10),
+            carrier="VSP",
+            primary_insurance_name="VSP4829",
+        )
+        self.assertEqual(hunt_member_id(p_concat, vsp_routing), ("4829", "primary_insurance_name"))
+
+        # 2. Prior appointment notes fallback checked before need_id
+        p_prior = PatientInput(
+            first_name="Alex",
+            last_name="Stone",
+            dob=date(1985, 3, 10),
+            carrier="VSP",
+            prior_appointment_notes="12/01/25 VSP E10/45. ID 8492. -D",
+        )
+        self.assertEqual(hunt_member_id(p_prior, vsp_routing), ("8492", "prior_appointment_notes"))
+
+        # 3. Multi-word last name initials (ARG) + lowercase subscriber -> title case M/D/YY
+        p_multi = PatientInput(
+            first_name="alex",
+            last_name="rivera gomez",
+            dob=date(2005, 5, 1),
+            carrier="VSP",
+            subscriber_first_name="elena",
+            subscriber_last_name="martinez",
+            subscriber_dob=date(1982, 7, 15),
+            subscriber_ssn_last4="9102",
+        )
+        self.assertEqual(p_multi.initials, "ARG")
+        plan_multi = PlanBenefit(
+            plan_name="VSP Signature",
+            member_id="9102",
+            subscriber="elena martinez",
+            subscriber_dob=date(1982, 7, 15),
+            exam=ExamBenefit(eligible=True, copay=10, reimbursement=45),
+            frame=FrameBenefit(allowance=70),
+            sv=SvBenefit(copay=30),
+            contacts=ContactsBenefit(allowance=105),
+            verified_via="VCP",
+            vcp_patient_dob=date(2005, 5, 1),
+        )
+        res_multi = evaluate_verification(p_multi, [plan_multi], verification_date=VERIF_DATE)
+        self.assertEqual(
+            res_multi.appointment_note,
+            "12/01/26 VSP E10/45. F70. SV30. CLS105. Primary Martinez, Elena 7/15/82. ID 9102. -D",
+        )
+        self.assertEqual(res_multi.notes_column_note, "ARG VSP 10.")
+
+        # 4. need_id and non-EyeMed not_found emit eyemed_check_before_text + Tried ID = ...
+        p_missing = PatientInput(
+            first_name="Alex",
+            last_name="Stone",
+            dob=date(1985, 3, 10),
+            carrier="VSP",
+        )
+        res_need = evaluate_verification(p_missing, [], verification_date=VERIF_DATE)
+        self.assertEqual(res_need.status, "need_id")
+        self.assertIn("eyemed_check_before_text", res_need.flags)
+
+        res_nf = evaluate_verification(
+            p_multi,
+            [],
+            verification_date=VERIF_DATE,
+            pre_flags=["eyefinity_checked"],
+            tried_ids=["1235", "1234324"],
+        )
+        self.assertEqual(res_nf.status, "not_found")
+        self.assertIn("eyemed_check_before_text", res_nf.flags)
+        self.assertEqual(
+            res_nf.appointment_note,
+            "12/01/26 VSP not found. Tried ID = 1235, 1234324. -D",
+        )
 
     def test_parse_vcp_live_exam_formats(self) -> None:
         """Confirmed Dec 1, 2026 VCP strings: 'Copay $10 and $45 Allowance' and 'VSP EXAM $45 ALLOW $10 CPY TARGET'."""

@@ -44,7 +44,7 @@ class VcpSelectors:
     post_login_store_input_selector: str = "#storeExternalID, input[name='storeExternalID']"
     post_login_store_submit_selector: str = "#setStore, button:has-text('Set Store'), input[value*='Set Store' i]"
     challenge_selector: str = (
-        "[data-testid*='mfa' i], [id*='otp' i], input[name*='code' i], input[autocomplete='one-time-code']"
+        "[data-testid*='mfa' i], input[id*='otp' i], input[name*='code' i], input[autocomplete='one-time-code']"
     )
     store_header_selector: str = "header, .header, #header, .store-info, body"
     logout_selector: str = "a[href='/luxvisioncare/j_spring_security_logout.emvc'], a:has-text('Log Out')"
@@ -61,7 +61,8 @@ class VcpSelectors:
     patient_first_name_selector: str = "#memberFirstName"
     patient_last_name_selector: str = "#memberLastName"
     patient_dob_selector: str = "#memberDob"
-    member_id_selector: str = "#memberId"
+    member_id_selector: str = "#insurance, #memberId"
+    insurance_not_available_selector: str = "#insuranceNotAvailable"
     ssn_last4_selector: str = "#lastSsn"
     is_dependent_selector: str = "#sameascustomerno"
     subscriber_same_as_customer_yes_selector: str = "#sameascustomeryes"
@@ -148,7 +149,7 @@ class VcpSelectors:
     detail_contacts_eligible_selector: str = ""
     detail_contacts_next_eligible_selector: str = ""
 
-    back_to_submitted_selector: str = "a[href='/luxvisioncare/submittedrequest.emvc'], input#close"
+    back_to_submitted_selector: str = "input#close, a[href='/luxvisioncare/submittedrequest.emvc']"
 
 
 @dataclass(slots=True)
@@ -158,9 +159,9 @@ class EyefinitySelectors:
     start_url: str = "https://portal.eyefinity.com/secure-ecp-central/home"
     member_search_url: str = "https://eclaim.eyefinity.com/secure/eInsurance/member-search"
 
-    # Confirmed §2.6: No sign-in challenge observed; member-search form, mat-row, & coverage-summary confirmed.
-    # [TO CONFIRM §2.6] `VSP Plan Summary` exam-copay ($) rendering (PDF/popup vs inline DOM) before enabling live Eyefinity fallback.
-    confirmed_on_live_run: bool = False
+    # Confirmed Dec 15, 2026: sign-in, Angular member-search typing, two-step patient-selection -> coverage-summary,
+    # [id='0-availability-0'], and #coverage-summary-vsp-plan-summary-link about:blank Plan Summary popup.
+    confirmed_on_live_run: bool = True
 
     login_form_selector: str = (
         "input[type='password'], form[action*='login' i], form[action*='sso' i], input[name*='username' i]"
@@ -175,7 +176,7 @@ class EyefinitySelectors:
         "button:has-text('Log In'), button:has-text('Login')"
     )
     challenge_selector: str = (
-        "[data-testid*='mfa' i], [id*='otp' i], input[name*='code' i], input[autocomplete='one-time-code']"
+        "[data-testid*='mfa' i], input[id*='otp' i], input[name*='code' i], input[autocomplete='one-time-code']"
     )
     signed_in_indicator_selector: str = "#header-top-row-profile, #header-home-link"
     loading_spinner_selector: str = ".spinner, .loading, [aria-busy='true']"
@@ -200,7 +201,8 @@ class EyefinitySelectors:
     member_row_open_selector: str = ".mat-column-name, [id^='member-search-result-name-data']"
 
     # §2.6 item 4: Extract ONLY exam eligibility & exam copay — NEVER frame/SV/CLS!
-    exam_eligible_selector: str = "#0-availability-0"
+    # Note: CSS IDs starting with a digit (#0-...) require [id='0-...'] in querySelectorAll.
+    exam_eligible_selector: str = "[id='0-availability-0']"
     vsp_plan_summary_link_selector: str = "#coverage-summary-vsp-plan-summary-link"
     exam_copay_selector: str = ""
     exam_next_eligible_selector: str = ""

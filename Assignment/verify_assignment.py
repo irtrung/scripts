@@ -39,6 +39,8 @@ from assignment_verifier.runner import (
 from assignment_verifier.selectors import DEFAULT_EYEFINITY_SELECTORS, DEFAULT_VCP_SELECTORS
 from assignment_verifier.vault import default_credential_vault, prompt_and_save_credentials
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+
 
 def _print_human_summary(results: list[VerificationResult]) -> None:
     print("\n" + "=" * 82)
@@ -197,8 +199,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-file", help="Run log JSONL path (defaults to runs/run_<timestamp>.jsonl).")
     parser.add_argument(
         "--state-file",
-        default="runs/state.json",
-        help="Local state file for pending VCP requests & not-found fingerprints (default: runs/state.json).",
+        default=str(SCRIPT_DIR / "runs" / "state.json"),
+        help="Local state file for pending VCP requests & not-found fingerprints (default: Assignment/runs/state.json).",
     )
     parser.add_argument(
         "--store-header",
@@ -266,6 +268,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable OS credential vault auto-login fallback and always prompt manually if session is expired.",
     )
+    parser.add_argument(
+        "--read-only-submitted",
+        action="store_true",
+        help="Read existing VCP Submitted Requests rows only without submitting new searches (§2.4 ownership guard).",
+    )
     return parser
 
 
@@ -323,9 +330,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_path = Path(args.output or f"runs/results_{ts}.json")
-    filing_path = Path(args.filing_output or f"runs/filing_{ts}.txt")
-    log_path = Path(args.log_file or f"runs/run_{ts}.jsonl")
+    runs_dir = SCRIPT_DIR / "runs"
+    out_path = Path(args.output) if args.output else runs_dir / f"results_{ts}.json"
+    filing_path = Path(args.filing_output) if args.filing_output else runs_dir / f"filing_{ts}.txt"
+    log_path = Path(args.log_file) if args.log_file else runs_dir / f"run_{ts}.jsonl"
     logger = RunLogger(log_path)
     state_store = RunStateStore(args.state_file) if args.state_file else None
 
@@ -367,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
                 poll_interval_sec=args.poll_interval,
                 poll_timeout_sec=args.poll_timeout,
                 human_delay_sec=args.delay,
+                allow_submit=not args.read_only_submitted,
             )
             results = runner.run_batch(patients)
         finally:

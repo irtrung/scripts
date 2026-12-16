@@ -7,8 +7,9 @@ Read-only Playwright verification script for VSP and Assignment vision plans via
 - **VCP-first always (§0, §1.1, §1.2, §3.19):** All VSP searches go through VCP first. Verifies the signed-in store header reads `TARGET OPTICAL - 9669` and stops immediately if signed into a different location. If VCP sign-in fails twice, stops and reports — never reroutes to `sso.vspvision.com` or `vspvision.com`.
 - **No hardcoded credentials or PHI (§0):** Launches a headed Chromium browser and pauses at sign-in so the operator can manually enter the 6-digit Lux ID, vault password, and 4-digit Store ID (`9669`), plus complete any verification challenge. To avoid re-entering credentials on every run, logins persist across runs via the git-ignored Chromium profile (`browser_state/profile`) and an optional encrypted OS credential vault fallback (Windows Credential Manager on the office PC, macOS Keychain on Mac) (`--save-login` / `--clear-login`, opt-out via `--ephemeral` / `--no-keychain`) with zero secrets written to code, config, or logs. All `runs/`, `inputs/`, `state/`, `browser_state/`, and live patient files are git-ignored.
 - **Asynchronous VCP submission & polling (§2.4):** Submits **VSP searches first** (using a max 6-day date span), then clicks **Submitted Requests** on a configurable polling loop (`--poll-interval`, `--poll-timeout`), tracking status transitions and persisting `pending` submissions to `runs/state.json` for the next run without re-submitting.
-- **VSP Member-ID hunt (§2.2 & §3.1):** Hunts across Member Number, Subscriber/Patient SSN last 4, Primary Insurance Name (e.g. `"VSP 5231"`), Group Number, Patient Notes, and Symptoms before outputting `VSP need ID. -D`. Never searches VSP with `0000`.
-- **Eyefinity VSP-only fallback (§2.6, §3.4, §3.5):** Triggered ONLY when VCP reports a VSP patient not eligible for the exam with **no next eligible date** (or VCP cannot find the VSP plan). Searches Eyefinity by the **primary subscriber**, extracts **only the exam copay**, and never uses Eyefinity's in-network frame/SV/CLS figures.
+- **VSP Member-ID hunt (§2.2 & §3.1):** Hunts across Member Number, Subscriber/Patient SSN last 4, Primary Insurance Name (e.g. `"VSP 5231"` or `"VSP5231"`), Group Number, Patient Notes, Symptoms, and prior appointment notes before outputting `VSP need ID. -D`. Never searches VSP with `0000`.
+- **Eyefinity VSP-only fallback (§2.6, §3.4, §3.5):** Triggered whenever VCP reports a VSP patient not eligible for the exam (with or without a next eligible date) or VCP cannot find the VSP plan. Searches Eyefinity by the **primary subscriber**, extracts **only the exam copay** (from `VSP Plan Summary` popup when needed), and never uses Eyefinity's in-network frame/SV/CLS figures.
+- **Ownership & double-submit guard (§2.4):** Checks existing `Submitted Requests` (newest matching row wins) before submitting, and supports `--read-only-submitted` when another operator submits VCP searches.
 
 ## Quick Commands
 
@@ -43,6 +44,9 @@ python3 verify_assignment.py --clear-login
 ```bash
 # Batch CSV or JSON
 python3 verify_assignment.py --input path/to/patients.csv
+
+# Batch CSV or JSON (read existing Submitted Requests only, do not submit new VCP searches)
+python3 verify_assignment.py --input path/to/patients.csv --read-only-submitted
 
 # Single patient via CLI flags
 python3 verify_assignment.py \

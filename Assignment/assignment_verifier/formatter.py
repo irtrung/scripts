@@ -110,7 +110,7 @@ def _build_primary_segment(
     patient: PatientInput,
     plan: PlanBenefit,
     *,
-    primary_dob_four_digit_year: bool = True,
+    primary_dob_four_digit_year: bool = False,
 ) -> str | None:
     """Build `Primary <Last>, <First> <DOB>` when patient is a dependent (§4.2 & §4.4 Example 3)."""
     if not is_subscriber_different_from_patient(patient, plan.subscriber):
@@ -144,7 +144,7 @@ def format_single_plan_appointment_line(
     verification_date: date,
     *,
     include_leading_date: bool = True,
-    primary_dob_four_digit_year: bool = True,
+    primary_dob_four_digit_year: bool = False,
 ) -> str:
     """Format one plan line for the TAB Appointment text boxes (§4.2, §4.3, §4.4)."""
     prefix_date = f"{format_verification_date(verification_date)} " if include_leading_date else ""
@@ -214,7 +214,8 @@ def format_appointment_note(
     verification_date: date,
     *,
     status: str,
-    primary_dob_four_digit_year: bool = True,
+    primary_dob_four_digit_year: bool = False,
+    tried_ids: list[str] | None = None,
 ) -> str | None:
     """Format the full Appointment text-box note for Symptoms & Patient Notes (§4.2 & §4.3)."""
     verif_str = format_verification_date(verification_date)
@@ -224,6 +225,9 @@ def format_appointment_note(
 
     if status == "not_found":
         label = "VSP" if routing.is_vsp else routing.canonical_carrier
+        unique_ids = list(dict.fromkeys(t.strip() for t in (tried_ids or []) if t and t.strip()))
+        if unique_ids and routing.route != "out_of_scope":
+            return f"{verif_str} {label} not found. Tried ID = {', '.join(unique_ids)}. -D"
         return f"{verif_str} {label} not found. -D"
 
     if status not in {"eligible", "not_eligible"} or not plans:
@@ -327,7 +331,11 @@ def format_filing_extract_line(
     else:
         dob_part = "DOB (confirm from VCP detail)"
 
-    auth_part = f"Auth {chosen.auth_id}" if chosen.auth_id else "Auth none"
+    auth_part = (
+        "Auth 1"
+        if chosen.plan_name.strip().upper().startswith("VSP")
+        else (f"Auth {chosen.auth_id}" if chosen.auth_id else "Auth none")
+    )
     return (
         f"{patient.first_last_name} | DOS {dos_str} | {chosen.plan_name} | "
         f"ID {chosen.member_id} | {auth_part} | {dob_part}"
@@ -344,7 +352,8 @@ def evaluate_verification(
     hunted_id: str | None = None,
     pre_flags: list[str] | None = None,
     raw_portal_text: str | None = None,
-    primary_dob_four_digit_year: bool = True,
+    primary_dob_four_digit_year: bool = False,
+    tried_ids: list[str] | None = None,
 ) -> VerificationResult:
     """Evaluate pre-checks, VCP submission state, and extracted plans into the §4.1 JSON record."""
     effective_routing = routing or classify_carrier(patient.carrier, patient.primary_insurance_name)
@@ -432,7 +441,9 @@ def evaluate_verification(
     resolved_id = hunted_id
     if resolved_id is None and vcp_submission is None and not extracted_plans:
         resolved_id, _ = hunt_member_id(patient, effective_routing)
-    if effective_routing.is_vsp and resolved_id is None and not extracted_plans:
+    if effective_routing.is_vsp and resolved_id is None and not extracted_plans and "not_submitted_in_vcp" not in flags:
+        if "eyemed_check_before_text" not in flags:
+            flags.append("eyemed_check_before_text")
         return VerificationResult(
             patient=patient.tab_display_name,
             dob=patient.dob_iso,
@@ -458,6 +469,7 @@ def evaluate_verification(
         "last_name_mismatch",
         "unclassifiable_portal_result",
         "portal_error",
+        "not_submitted_in_vcp",
     }
     if any(f in review_blockers for f in flags):
         return VerificationResult(
@@ -523,6 +535,9 @@ def evaluate_verification(
 
     # 10. §3.7 Not found (no vision plan record at all)
     if not vision_plans:
+        effective_tried = list(tried_ids or ([resolved_id] if resolved_id else []))
+        if "eyemed_check_before_text" not in flags:
+            flags.append("eyemed_check_before_text")
         return VerificationResult(
             patient=patient.tab_display_name,
             dob=patient.dob_iso,
@@ -533,7 +548,12 @@ def evaluate_verification(
             status="not_found",
             tab_status=None,
             appointment_note=format_appointment_note(
-                patient, [], effective_routing, verification_date, status="not_found"
+                patient,
+                [],
+                effective_routing,
+                verification_date,
+                status="not_found",
+                tried_ids=effective_tried,
             ),
             notes_column_note=format_notes_column(
                 patient, [], effective_routing, status="not_found"
@@ -551,19 +571,6 @@ def evaluate_verification(
     ):
         if "confirm_primary_dob" not in flags:
             flags.append("confirm_primary_dob")
-
-    #   - §3.12: TAB vs VCP member-ID mismatch
-    id_mismatch_detail: dict[str, Any] | None = None
-    tab_explicit_id = (patient.member_id or "").strip()
-    if tab_explicit_id:
-        portal_ids = [p.member_id.strip() for p in vision_plans if p.member_id and p.member_id.strip()]
-        if portal_ids and not any(pid.lower() == tab_explicit_id.lower() for pid in portal_ids):
-            if "id_mismatch" not in flags:
-                flags.append("id_mismatch")
-            id_mismatch_detail = {
-                "tab_member_id": tab_explicit_id,
-                "portal_member_ids": portal_ids,
-            }
 
     #   - §2.5 / §3.13: Two first names / differing portal first names across plans
     distinct_portal_fns = {
@@ -615,14 +622,11 @@ def evaluate_verification(
             if "assignment_lookup_needed" not in flags:
                 flags.append("assignment_lookup_needed")
 
-    # 12. §3.4 Safety check: if VSP from VCP is not eligible with NO next_eligible date and Eyefinity
-    #     has NOT been run yet, mark needs_review rather than writing "not eligible" from VCP alone!
+    # 12. Dec 14 rule: ANY VCP "VSP not eligible" (with or without next_eligible date) triggers Eyefinity.
+    #     Safety check: if Eyefinity has NOT been run yet, mark needs_review rather than concluding not_eligible from VCP alone.
     if (
         effective_routing.is_vsp
-        and all(
-            not p.exam.eligible and p.exam.next_eligible is None and p.verified_via == "VCP"
-            for p in vision_plans
-        )
+        and all(not p.exam.eligible and p.verified_via == "VCP" for p in vision_plans)
         and "eyefinity_checked" not in flags
     ):
         if "eyefinity_fallback_required" not in flags:
@@ -648,6 +652,8 @@ def evaluate_verification(
     any_exam_eligible = any(p.exam.eligible for p in vision_plans)
     status = "eligible" if any_exam_eligible else "not_eligible"
     tab_status = "Approved" if any_exam_eligible else "Declined"
+    if status == "not_eligible" and "eyemed_check_before_text" not in flags:
+        flags.append("eyemed_check_before_text")
 
     # Use VCP submission date if available, else verification_date (§4.2: "verification date (the VCP submission date)")
     note_verif_date = verification_date
@@ -692,5 +698,4 @@ def evaluate_verification(
         flags=flags,
         do_not_file=(status != "eligible"),
         filing_line=filing_line,
-        id_mismatch_detail=id_mismatch_detail,
     )

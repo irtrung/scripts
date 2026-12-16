@@ -22,7 +22,7 @@ from assignment_verifier.models import (
     SvBenefit,
     VcpSubmissionInfo,
 )
-from assignment_verifier.parsers import CarrierRouting, format_date_span_iso
+from assignment_verifier.parsers import CarrierRouting, classify_carrier, format_date_span_iso
 from assignment_verifier.run_logger import RunLogger
 from assignment_verifier.runner import (
     AssignmentBatchRunner,
@@ -78,6 +78,7 @@ class FakeVcpBackend:
         # submission_id -> list of statuses returned across successive poll calls
         self.status_schedule_by_id: dict[str, list[str]] = {}
         self.plans_by_id: dict[str, list[PlanBenefit]] = {}
+        self.existing_submitted_rows: list[SubmittedRequestSummary] = []
         self._id_counter = 0
 
     def ensure_signed_in(self, *, is_retry: bool = False) -> dict[str, Any]:
@@ -120,6 +121,8 @@ class FakeVcpBackend:
         return info
 
     def refresh_submitted_requests(self) -> list[SubmittedRequestSummary]:
+        if self.existing_submitted_rows and not self.submitted_payloads:
+            return list(self.existing_submitted_rows)
         if self.expire_on_poll_call is not None and self.poll_calls == self.expire_on_poll_call:
             self.expire_on_poll_call = None
             raise SessionExpiredError("VCP session expired during Submitted Requests poll")
@@ -361,7 +364,7 @@ class TestBatchRunnerAsyncAndGotchas(unittest.TestCase):
             subscriber_dob=date(1980, 5, 4),
             subscriber_ssn_last4="4321",
         )
-        # Patient 2: VSP not eligible in VCP WITH next_eligible date -> MUST NOT trigger Eyefinity (§3.6)!
+        # Patient 2: VSP not eligible in VCP WITH next_eligible date -> ALSO triggers Eyefinity under Dec 14 rule!
         p_dated = PatientInput(
             first_name="Sarah",
             last_name="Lee",
@@ -396,23 +399,123 @@ class TestBatchRunnerAsyncAndGotchas(unittest.TestCase):
         )
         res_nodate, res_dated = runner.run_batch([p_nodate, p_dated])
 
-        # Only 1 Eyefinity lookup ran, and it searched by subscriber MARIA CHEN (not David Chen!)
-        self.assertEqual(len(eyefinity.requests), 1)
+        # Both VSP not-eligible cases run Eyefinity fallback (searching by subscriber!)
+        self.assertEqual(len(eyefinity.requests), 2)
         self.assertEqual(eyefinity.requests[0].subscriber_first_name, "Maria")
         self.assertEqual(eyefinity.requests[0].subscriber_last_name, "Chen")
 
         self.assertEqual(res_nodate.status, "eligible")
         self.assertEqual(
             res_nodate.appointment_note,
-            "12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/1980. ID 4321. -D",
+            "12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/80. ID 4321. -D",
         )
 
-        self.assertEqual(res_dated.status, "not_eligible")
-        self.assertEqual(res_dated.tab_status, "Declined")
-        self.assertEqual(
-            res_dated.appointment_note,
-            "12/01/26 VSP exam eligible 6/1/27. F70. ID 9876. -D",
+        self.assertEqual(res_dated.status, "eligible")
+        self.assertEqual(res_dated.plans[0].verified_via, "Eyefinity")
+
+    def test_ownership_precheck_reuses_newest_row_and_read_only_submitted_mode(self) -> None:
+        """Ownership guard: reuse newest existing VCP row without double-submit; --read-only-submitted."""
+        vcp = FakeVcpBackend()
+        vcp.existing_submitted_rows = [
+            SubmittedRequestSummary(
+                submission_id="1001",
+                status="Completed",
+                patient_first_name="Jordan",
+                patient_last_name="Ellis",
+                carrier="VSP (TARGET OPTICAL)",
+                raw_text="12/01/2026 08:00 AM | 12/01/2026 08:05 AM | Ellis, Jordan | VSP (TARGET OPTICAL) | 9669 | Completed",
+            ),
+            SubmittedRequestSummary(
+                submission_id="1002",
+                status="Completed",
+                patient_first_name="Jordan",
+                patient_last_name="Ellis",
+                carrier="VSP (TARGET OPTICAL)",
+                raw_text="12/01/2026 10:15 AM | 12/01/2026 10:20 AM | Ellis, Jordan | VSP (TARGET OPTICAL) | 9669 | Completed",
+            ),
+        ]
+        vcp.plans_by_id["1002"] = [
+            PlanBenefit(
+                plan_name="VSP Choice",
+                member_id="5678",
+                exam=ExamBenefit(eligible=True, copay=10, reimbursement=45),
+                frame=FrameBenefit(allowance=70),
+                sv=SvBenefit(copay=50),
+                contacts=ContactsBenefit(allowance=105),
+                vcp_patient_dob=date(1988, 6, 14),
+            )
+        ]
+        p_existing = PatientInput(
+            first_name="Jordan",
+            last_name="Ellis",
+            dob=date(1988, 6, 14),
+            carrier="VSP",
+            ssn_last4="5678",
         )
+        p_unsubmitted = PatientInput(
+            first_name="Alex",
+            last_name="Rivera",
+            dob=date(1995, 11, 8),
+            carrier="VSP",
+        )
+
+        # Read-only submitted mode attaches newest matching row (1002) and flags unsubmitted as needs_review
+        runner_ro = AssignmentBatchRunner(
+            vcp,
+            verification_date=VERIF_DATE,
+            allow_submit=False,
+            sleep_fn=lambda _: None,
+        )
+        res_existing, res_unsub = runner_ro.run_batch([p_existing, p_unsubmitted])
+        self.assertEqual(len(vcp.submitted_payloads), 0)
+        self.assertEqual(res_existing.status, "eligible")
+        self.assertEqual(res_existing.vcp_submission.submission_id, "1002")
+        self.assertEqual(res_unsub.status, "needs_review")
+        self.assertIn("not_submitted_in_vcp", res_unsub.flags)
+
+        # Even with allow_submit=True, reuse_existing_submitted skips double-submitting existing patient
+        runner_rw = AssignmentBatchRunner(
+            vcp,
+            verification_date=VERIF_DATE,
+            allow_submit=True,
+            reuse_existing_submitted=True,
+            sleep_fn=lambda _: None,
+        )
+        res_rw = runner_rw.run_batch([p_existing])[0]
+        self.assertEqual(len(vcp.submitted_payloads), 0)
+        self.assertEqual(res_rw.status, "eligible")
+
+    def test_multiword_last_name_and_placeholder_zeros_member_id_override(self) -> None:
+        """Multi-word portal last name parses without last_name_mismatch; hunted_id overrides VCP 0000."""
+        vcp = FakeVcpBackend()
+        vcp.status_schedule_by_id["REQ-1"] = ["Completed"]
+        # Simulate Showing results for ALEX RIVERA GOMEZ split naively into toks[:-1], toks[-1]
+        vcp.plans_by_id["REQ-1"] = [
+            PlanBenefit(
+                plan_name="VSP Choice",
+                member_id="0000",
+                portal_first_name="ALEX RIVERA",
+                portal_last_name="GOMEZ",
+                exam=ExamBenefit(eligible=True, copay=10, reimbursement=45),
+                frame=FrameBenefit(allowance=70),
+                sv=SvBenefit(copay=50),
+                contacts=ContactsBenefit(allowance=105),
+                vcp_patient_dob=date(1986, 9, 30),
+            )
+        ]
+        p = PatientInput(
+            first_name="Alex",
+            last_name="Rivera Gomez",
+            dob=date(1986, 9, 30),
+            carrier="VSP",
+            ssn_last4="4321",
+        )
+        runner = AssignmentBatchRunner(vcp, verification_date=VERIF_DATE, sleep_fn=lambda _: None)
+        res = runner.run_batch([p])[0]
+        self.assertEqual(res.status, "eligible")
+        self.assertEqual(res.flags, [])
+        self.assertEqual(res.plans[0].member_id, "4321")
+        self.assertEqual(res.notes_column_note, "ARG VSP 10.")
 
     def test_metlife_substitutes_vsp_and_versant_down_flags_needs_review(self) -> None:
         """§1.3, §3.10, §3.16: MetLife with no plan uses VSP; Davis/Superior Versant outage -> needs_review."""
@@ -584,15 +687,19 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
       document.getElementById('confirm-id').innerText = id;
     }
     // §2.4 item 3: Status ONLY updates when Submitted Requests is clicked again!
+    window.__pollClicks = 0;
     function openSubmittedRequests() {
       window.__submittedClicks += 1;
+      if (window.__requests.length > 0) {
+        window.__pollClicks += 1;
+      }
       document.getElementById('new-form').style.display = 'none';
       document.getElementById('detail-view').style.display = 'none';
       document.getElementById('submitted-view').style.display = 'block';
       const tbody = document.getElementById('sub-tbody');
       tbody.innerHTML = '';
       for (const r of window.__requests) {
-        const st = window.__submittedClicks >= 2 ? 'Completed' : 'Pending';
+        const st = window.__pollClicks >= 2 ? 'Completed' : 'Pending';
         tbody.innerHTML += `
           <tr class="sub-row">
             <td class="sid">${r.id}</td>
@@ -842,7 +949,7 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
             self.assertEqual(results[0].notes_column_note, "PN Spectera 10.")
             self.assertEqual(
                 results[1].appointment_note,
-                "12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/1980. ID 4321. -D",
+                "12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/80. ID 4321. -D",
             )
             self.assertEqual(results[1].notes_column_note, "DC VSP 0.")
 
@@ -1048,8 +1155,313 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
             self.assertEqual(res.notes_column_note, "JE VSP 10.")
             self.assertEqual(
                 res.filing_line,
-                "Jordan Ellis | DOS 12/01/26 | VSP CONTACT $105 ALLOW PLAN TARGET | ID 5678 | Auth 99887766 | DOB 06/14/1988",
+                "Jordan Ellis | DOS 12/01/26 | VSP CONTACT $105 ALLOW PLAN TARGET | ID 5678 | Auth 1 | DOB 06/14/1988",
             )
+            self.assertEqual(res.plans[0].auth_id, "99887766")
+
+    def test_playwright_spectera_plain_header_and_not_found_footer_dom(self) -> None:
+        """Live VCP quirks: plain-text headerFields, Contact Lens Fit non-leak, blank SV, and Member Not Found footer."""
+        from dataclasses import replace
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+        from assignment_verifier.selectors import DEFAULT_VCP_SELECTORS
+
+        html = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Mock Spectera + Not Found</title></head>
+<body>
+  <header>TARGET OPTICAL - 9669</header>
+  <table id="submittedRequest">
+    <thead><tr><th>Req</th><th>Resp</th><th>Patient</th><th>Carrier</th><th>Store</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr>
+        <td class="sorting_1">12/01/2026 09:00 AM</td><td>12/01/2026 09:05 AM</td>
+        <td>Patel, Asha</td><td>UNITED HEALTH CARE (SPECTERA)</td><td>9669</td>
+        <td><a href="#sp" onclick="event.preventDefault(); showSpec();">Completed</a></td>
+      </tr>
+      <tr>
+        <td class="sorting_1">12/01/2026 09:10 AM</td><td>12/01/2026 09:12 AM</td>
+        <td>Stone, Alex</td><td>VSP (TARGET OPTICAL)</td><td>9669</td>
+        <td><a href="#nf" onclick="event.preventDefault(); showNf();">Completed</a></td>
+      </tr>
+    </tbody>
+  </table>
+  <section id="benefitDetailsModel" style="display:none;"></section>
+  <script>
+    function showSpec() {
+      document.getElementById('benefitDetailsModel').style.display = 'block';
+      document.getElementById('benefitDetailsModel').innerHTML = `
+        <div class="benefit_det_container">
+          Subscriber: PATEL ASHA &nbsp;&nbsp; Subscriber Date of Birth: 04/12/1990
+          Showing results for ASHA PATEL Date of Birth: 04/12/1990
+        </div>
+        <table><tr>
+          <td><label class="bold">Plan Name:</label><label id="planName">SPECTERA E1</label>
+              Authorization ID: AUTH-SP-77  Insurance Id: N/A</td>
+        </tr></table>
+        <table id="eligibility">
+          <thead><tr><th>Service</th><th>Member is Eligible?</th><th>Remaining Allowance</th></tr></thead>
+          <tbody>
+            <tr><td>Exam</td><td>Yes</td><td></td></tr>
+            <tr><td>Lenses</td><td>Yes</td><td></td></tr>
+            <tr><td>Frames</td><td>Yes</td><td>$150</td></tr>
+            <tr><td>Contact Lens Fit &amp; Follow-up</td><td>Yes</td><td></td></tr>
+          </tbody>
+        </table>
+        <table id="memberBenefitsDisplayTable">
+          <tbody>
+            <tr><td>Exam</td><td>Copay $10</td></tr>
+            <tr><td>Frame</td><td>$150 Allowance</td></tr>
+          </tbody>
+        </table>
+        <table id="benefitDetails"><tbody><tr id="category-0Row"><td>Single Vision</td><td class="member-pays"></td></tr></tbody></table>
+      `;
+    }
+    function showNf() {
+      document.getElementById('benefitDetailsModel').style.display = 'block';
+      document.getElementById('benefitDetailsModel').innerHTML = `
+        <div id="MainContent_tableDetailFooter">Member was not found with the information provided.</div>
+      `;
+    }
+  </script>
+</body></html>"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "spec_nf.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(DEFAULT_VCP_SELECTORS, start_url=html_path.as_uri())
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True)
+                    page = browser.new_page()
+                    page.goto(html_path.as_uri(), wait_until="domcontentloaded")
+                    backend = PlaywrightVcpBackend(page, selectors=sel, pause_prompt_fn=lambda _: None)
+
+                    spec_plans = backend.extract_completed_detail(
+                        VcpSubmissionInfo(submission_id="", patient_first_name="Asha", patient_last_name="Patel"),
+                        classify_carrier("SPECTERA"),
+                    )
+                    nf_plans = backend.extract_completed_detail(
+                        VcpSubmissionInfo(submission_id="", patient_first_name="Alex", patient_last_name="Stone"),
+                        classify_carrier("VSP"),
+                    )
+                    browser.close()
+            except PlaywrightError as exc:
+                if "Executable doesn't exist" in str(exc) or "Operation not permitted" in str(exc):
+                    self.skipTest(f"Chromium launch unavailable in sandbox: {exc}")
+                raise
+
+            self.assertEqual(len(spec_plans), 1)
+            self.assertEqual(spec_plans[0].plan_name, "SPECTERA E1")
+            self.assertEqual(spec_plans[0].auth_id, "AUTH-SP-77")
+            self.assertEqual(spec_plans[0].vcp_patient_dob, date(1990, 4, 12))
+            self.assertEqual(spec_plans[0].subscriber_dob, date(1990, 4, 12))
+            self.assertEqual(spec_plans[0].exam.copay, 10)
+            self.assertEqual(spec_plans[0].frame.allowance, 150)
+            self.assertIsNone(spec_plans[0].sv)
+            self.assertIsNone(spec_plans[0].contacts)
+            self.assertEqual(nf_plans, [])
+
+    def test_playwright_eyefinity_full_id_two_step_and_plan_summary_popup(self) -> None:
+        """Live Eyefinity flow: #member-search-full-id vs last4, two-step patient-selection, about:blank Plan Summary popup."""
+        from dataclasses import replace
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+        from assignment_verifier.selectors import DEFAULT_EYEFINITY_SELECTORS
+
+        mock_ef = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Mock Eyefinity Popup</title></head>
+<body>
+  <a id="header-home-link">Home</a>
+  <div id="search-panel">
+    <input id="member-search-first-name" />
+    <input id="member-search-last-name" />
+    <input id="member-search-dob" />
+    <input id="member-search-last-four" />
+    <input id="member-search-full-id" />
+    <input id="member-search-dos" />
+    <button id="member-search-search-button" onclick="showStep1()">Search</button>
+    <div id="step1-rows"></div>
+  </div>
+  <div id="patient-selection" style="display:none;">
+    <section>
+      <h3>Retrieve or Delete an Existing Authorization</h3>
+      <mat-table><mat-row class="mat-row"><span class="mat-column-name">ELLIS, JORDAN</span></mat-row></mat-table>
+    </section>
+    <section>
+      <h3>View Coverage Summary and Issue Authorization</h3>
+      <mat-table>
+        <mat-row class="mat-row">
+          <span class="mat-column-name" onclick="showCoverage()">ELLIS, JORDAN</span>
+          <span class="mat-column-dateOfBirth">06/14/1988</span>
+        </mat-row>
+      </mat-table>
+    </section>
+  </div>
+  <div id="coverage-summary" style="display:none;">
+    <div id="0-availability-0">Authorized</div>
+    <a id="coverage-summary-vsp-plan-summary-link" href="#summary" onclick="event.preventDefault(); openSummary();">VSP Plan Summary</a>
+  </div>
+  <script>
+    window.__captured = {};
+    function showStep1() {
+      window.__captured = {
+        fullId: document.getElementById('member-search-full-id').value,
+        lastFour: document.getElementById('member-search-last-four').value
+      };
+      document.getElementById('step1-rows').innerHTML = `
+        <mat-table><mat-row class="mat-row">
+          <span class="mat-column-name" onclick="showPatientSelection()">ELLIS, JORDAN</span>
+          <span class="mat-column-dateOfBirth">06/14/1988</span>
+        </mat-row></mat-table>`;
+    }
+    function showPatientSelection() {
+      document.getElementById('search-panel').style.display = 'none';
+      document.getElementById('patient-selection').style.display = 'block';
+    }
+    function showCoverage() {
+      document.getElementById('patient-selection').style.display = 'none';
+      document.getElementById('coverage-summary').style.display = 'block';
+    }
+    function openSummary() {
+      const w = window.open('about:blank', '_blank');
+      w.document.write('<html><body><h2>VSP Plan Summary</h2><div>WellVision® Exam Copay: $10.00</div><div>Frame: $150 Allowance</div></body></html>');
+      w.document.close();
+    }
+  </script>
+</body></html>"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ef_path = Path(tmpdir) / "mock_ef_popup.html"
+            ef_path.write_text(mock_ef, encoding="utf-8")
+            sel = replace(
+                DEFAULT_EYEFINITY_SELECTORS,
+                start_url=ef_path.as_uri(),
+                member_search_url=ef_path.as_uri(),
+            )
+            req = EyefinitySearchRequest(
+                subscriber_first_name="Jordan",
+                subscriber_last_name="Ellis",
+                subscriber_dob=date(1988, 6, 14),
+                subscriber_ssn_last4="5678",
+                subscriber_member_id="555123456",
+                patient_first_name="Jordan",
+                patient_last_name="Ellis",
+                patient_dob=date(1988, 6, 14),
+                dos=VERIF_DATE,
+            )
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True)
+                    page = browser.new_page()
+                    backend = PlaywrightEyefinityBackend(page, selectors=sel, pause_prompt_fn=lambda _: None)
+                    ef_res = backend.lookup_exam_by_subscriber(req)
+                    captured = page.evaluate("window.__captured")
+                    open_tabs = len([p for p in page.context.pages if not p.is_closed()])
+                    browser.close()
+            except PlaywrightError as exc:
+                if "Executable doesn't exist" in str(exc) or "Operation not permitted" in str(exc):
+                    self.skipTest(f"Chromium launch unavailable in sandbox: {exc}")
+                raise
+
+            self.assertEqual(captured, {"fullId": "555123456", "lastFour": "5678"})
+            self.assertTrue(ef_res.found)
+            self.assertTrue(ef_res.exam_eligible)
+            self.assertEqual(ef_res.exam_copay, 10)
+            self.assertEqual(open_tabs, 1)  # Popup tab was closed cleanly!
+
+    def test_playwright_submitted_date_filter_fetches_older_six_day_rows(self) -> None:
+        """Read-only Submitted Requests filters by the batch's 6-day appointment window (not just last 2 days)."""
+        from dataclasses import replace
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+        from assignment_verifier.selectors import DEFAULT_VCP_SELECTORS
+
+        html = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Mock Submitted Date Filter</title></head>
+<body>
+  <header>TARGET OPTICAL - 9669</header>
+  <nav>
+    <a href="/luxvisioncare/submittedrequest.emvc" onclick="event.preventDefault(); openSub();">Submitted Request</a>
+  </nav>
+  <div id="sub-panel">
+    <input id="datepickerfrom" value="12/15/2026" />
+    <input id="datepickerto" value="12/16/2026" />
+    <input type="button" id="MainContentbtnSearch" value="Search" onclick="applyFilter();" />
+    <table id="submittedRequest">
+      <thead><tr><th>Req</th><th>Resp</th><th>Patient</th><th>Carrier</th><th>Store</th><th>Status</th></tr></thead>
+      <tbody id="sub-body"></tbody>
+    </table>
+  </div>
+  <section id="benefitDetailsModel" style="display:none;">
+    <div class="benefit_det_container">
+      Subscriber: JORDAN ELLIS &nbsp;&nbsp; Subscriber Date of Birth: 06/14/1988
+      Showing results for JORDAN ELLIS Date of Birth: 06/14/1988
+    </div>
+    <table><tr>
+      <td><label class="bold">Plan Name:</label><label id="planName">VSP EXAM $45 ALLOW $10 CPY TARGET</label></td>
+    </tr></table>
+    <table id="eligibility"><tbody>
+      <tr><td>Exam</td><td>Yes</td><td>$45</td></tr>
+      <tr><td>Frames</td><td>Yes</td><td>$70</td></tr>
+      <tr><td>Contact Lenses</td><td>Yes</td><td>$105</td></tr>
+    </tbody></table>
+    <table id="memberBenefitsDisplayTable"><tbody>
+      <tr><td>Exam</td><td>Copay $10 and $45 Allowance</td></tr>
+      <tr><td>Frame</td><td>$70 Allowance</td></tr>
+      <tr><td>Contact Lens</td><td>$105 Allowance</td></tr>
+    </tbody></table>
+    <table id="benefitDetails"><tbody><tr id="category-0Row"><td>Single Vision</td><td class="member-pays">$50</td></tr></tbody></table>
+    <input type="submit" id="close" value="Close" onclick="event.preventDefault(); openSub();" />
+  </section>
+  <script>
+    function openSub() {
+      document.getElementById('benefitDetailsModel').style.display = 'none';
+      document.getElementById('sub-panel').style.display = 'block';
+      document.getElementById('datepickerfrom').value = '12/15/2026';
+      document.getElementById('datepickerto').value = '12/16/2026';
+      document.getElementById('sub-body').innerHTML = '';
+    }
+    function applyFilter() {
+      const f = document.getElementById('datepickerfrom').value;
+      const t = document.getElementById('datepickerto').value;
+      if (f === '12/06/2026' && t === '12/12/2026') {
+        document.getElementById('sub-body').innerHTML = `
+          <tr>
+            <td class="sorting_1">12/12/2026 09:00 AM</td><td>12/12/2026 09:05 AM</td>
+            <td>Ellis, Jordan</td><td>VSP (TARGET OPTICAL)</td><td>9669</td>
+            <td><a href="#det" onclick="event.preventDefault(); document.getElementById('sub-panel').style.display='none'; document.getElementById('benefitDetailsModel').style.display='block';">Completed</a></td>
+          </tr>`;
+      }
+    }
+  </script>
+</body></html>"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "sub_filter.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(DEFAULT_VCP_SELECTORS, start_url=html_path.as_uri())
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True)
+                    page = browser.new_page()
+                    backend = PlaywrightVcpBackend(page, selectors=sel, pause_prompt_fn=lambda _: None)
+                    runner = AssignmentBatchRunner(
+                        backend,
+                        verification_date=date(2026, 12, 16),
+                        allow_submit=False,
+                        poll_interval_sec=0.01,
+                    )
+                    p = PatientInput(
+                        first_name="Jordan",
+                        last_name="Ellis",
+                        dob=date(1988, 6, 14),
+                        carrier="VSP",
+                        appointment_date=date(2026, 12, 12),
+                        ssn_last4="5678",
+                    )
+                    res = runner.run_batch([p])[0]
+                    browser.close()
+            except PlaywrightError as exc:
+                if "Executable doesn't exist" in str(exc) or "Operation not permitted" in str(exc):
+                    self.skipTest(f"Chromium launch unavailable in sandbox: {exc}")
+                raise
+
+            self.assertEqual(res.status, "eligible")
+            self.assertEqual(res.appointment_note, "12/16/26 VSP E10/45. F70. SV50. CLS105. ID 5678. -D")
 
 
 class _InMemoryVault:
@@ -1267,6 +1679,35 @@ class TestPlaywrightPersistentLoginAndVault(unittest.TestCase):
             self.assertEqual(pause_calls, 0)
             self.assertEqual(vault.vcp_load_calls, 1)
 
+    def test_eyefinity_recreates_tab_if_closed_before_fallback(self) -> None:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+
+        html = """<!doctype html>
+<html><body><header id="header-home-link">Home</header></body></html>"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "ef_home.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(DEFAULT_EYEFINITY_SELECTORS, start_url=html_path.as_uri())
+
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True)
+                    context = browser.new_context()
+                    _vcp_page = context.new_page()
+                    ef_page = context.new_page()
+                    backend = PlaywrightEyefinityBackend(ef_page, selectors=sel, pause_prompt_fn=lambda _: None)
+                    ef_page.close()
+                    info = backend.ensure_signed_in()
+                    reopened = not backend.page.is_closed()
+                    browser.close()
+            except PlaywrightError as exc:
+                if "Executable doesn't exist" in str(exc) or "Operation not permitted" in str(exc):
+                    self.skipTest(f"Chromium launch unavailable in sandbox: {exc}")
+                raise
+
+            self.assertTrue(reopened)
+            self.assertEqual(info["current_url"], html_path.as_uri())
+
     def test_vcp_empty_vault_falls_back_to_pause(self) -> None:
         html = """<!doctype html>
 <html><body>
@@ -1370,6 +1811,74 @@ class TestPlaywrightPersistentLoginAndVault(unittest.TestCase):
             self.assertEqual(pause_calls, 0)
             self.assertEqual(vault.vcp_load_calls, 0)
 
+    def test_vcp_vault_autologin_waits_for_async_redirect(self) -> None:
+        html = """<!doctype html>
+<html><body>
+  <form id="LoginForm" onsubmit="event.preventDefault(); setTimeout(() => {
+    document.getElementById('LoginForm').style.display = 'none';
+    document.getElementById('hdr').style.display = 'block';
+  }, 400);">
+    <input id="UserName" name="j_username" type="text" />
+    <input id="Password" name="j_password" type="password" />
+    <input id="storeList" name="j_store" type="text" />
+    <input type="submit" name="_eventId_loginStore" value="Login" />
+  </form>
+  <header id="hdr" style="display:none;">TARGET OPTICAL - 9669</header>
+</body></html>"""
+        vault = _InMemoryVault(
+            vcp=VcpCredentials(lux_id="123456", password="test-password", store_id="9669")
+        )
+        pause_calls = 0
+
+        def fake_pause(_: str) -> None:
+            nonlocal pause_calls
+            pause_calls += 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "vcp_delayed_login.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(DEFAULT_VCP_SELECTORS, start_url=html_path.as_uri())
+
+            def run(page: Any) -> dict[str, Any]:
+                backend = PlaywrightVcpBackend(
+                    page, selectors=sel, pause_prompt_fn=fake_pause, vault=vault
+                )
+                return backend.ensure_signed_in()
+
+            info = self._launch_and_run(run)
+            self.assertFalse(info["challenge_observed"])
+            self.assertEqual(pause_calls, 0)
+            self.assertEqual(vault.vcp_load_calls, 1)
+
+    def test_eyefinity_recreates_tab_if_closed_before_fallback(self) -> None:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+
+        html = """<!doctype html>
+<html><body><header id="header-home-link">Home</header></body></html>"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "ef_home.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(DEFAULT_EYEFINITY_SELECTORS, start_url=html_path.as_uri())
+
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True)
+                    context = browser.new_context()
+                    _vcp_page = context.new_page()
+                    ef_page = context.new_page()
+                    backend = PlaywrightEyefinityBackend(ef_page, selectors=sel, pause_prompt_fn=lambda _: None)
+                    ef_page.close()
+                    info = backend.ensure_signed_in()
+                    reopened = not backend.page.is_closed()
+                    browser.close()
+            except PlaywrightError as exc:
+                if "Executable doesn't exist" in str(exc) or "Operation not permitted" in str(exc):
+                    self.skipTest(f"Chromium launch unavailable in sandbox: {exc}")
+                raise
+
+            self.assertTrue(reopened)
+            self.assertEqual(info["current_url"], html_path.as_uri())
+
     def test_eyefinity_vault_autologin_skips_pause(self) -> None:
         html = """<!doctype html>
 <html><body>
@@ -1377,6 +1886,7 @@ class TestPlaywrightPersistentLoginAndVault(unittest.TestCase):
     <form action="/sso" onsubmit="event.preventDefault(); doEfLogin();">
       <input name="username" type="text" />
       <input name="password" type="password" />
+      <a id="forgotPasswordLink">Forgot your password?</a>
       <button type="submit">Sign In</button>
     </form>
   </div>
@@ -1403,6 +1913,67 @@ class TestPlaywrightPersistentLoginAndVault(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             html_path = Path(tmpdir) / "ef_login.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(
+                DEFAULT_EYEFINITY_SELECTORS,
+                confirmed_on_live_run=True,
+                start_url=html_path.as_uri(),
+            )
+
+            def run(page: Any) -> tuple[dict[str, Any], bool]:
+                backend = PlaywrightEyefinityBackend(
+                    page, selectors=sel, pause_prompt_fn=fake_pause, vault=vault
+                )
+                info = backend.ensure_signed_in()
+                home_visible = page.locator("#header-home-link").is_visible()
+                return info, home_visible
+
+            info, home_visible = self._launch_and_run(run)
+            self.assertFalse(info["challenge_observed"])
+            self.assertTrue(home_visible)
+            self.assertEqual(pause_calls, 0)
+            self.assertEqual(vault.eyefinity_load_calls, 1)
+
+    def test_eyefinity_vault_autologin_waits_for_delayed_sso_redirect(self) -> None:
+        html = """<!doctype html>
+<html><body>
+  <div id="ef-login" style="display:none;">
+    <form action="/sso" onsubmit="event.preventDefault(); doEfLogin();">
+      <input name="username" type="text" />
+      <input name="password" type="password" />
+      <a id="forgotPasswordLink">Forgot your password?</a>
+      <button type="submit">Sign In</button>
+    </form>
+  </div>
+  <a id="header-home-link" style="display:none;">Home</a>
+  <script>
+    // Simulate secure-welcome blank screen before redirecting to SSO login form
+    setTimeout(() => {
+      document.getElementById('ef-login').style.display = 'block';
+    }, 350);
+    function doEfLogin() {
+      const u = document.querySelector('input[name="username"]').value;
+      const p = document.querySelector('input[name="password"]').value;
+      if (u === 'ef_test' && p === 'ef_password') {
+        document.getElementById('ef-login').style.display = 'none';
+        setTimeout(() => {
+          document.getElementById('header-home-link').style.display = 'inline';
+        }, 250);
+      }
+    }
+  </script>
+</body></html>"""
+        vault = _InMemoryVault(
+            eyefinity=EyefinityCredentials(username="ef_test", password="ef_password")
+        )
+        pause_calls = 0
+
+        def fake_pause(_: str) -> None:
+            nonlocal pause_calls
+            pause_calls += 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "ef_delayed_sso.html"
             html_path.write_text(html, encoding="utf-8")
             sel = replace(
                 DEFAULT_EYEFINITY_SELECTORS,
