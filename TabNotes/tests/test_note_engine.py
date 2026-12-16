@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from tab_notes.io_loader import load_inputs
+from tab_notes.io_loader import load_inputs, parse_input_record
 from tab_notes.models import (
     PatientFlags,
     SameDayCancelFlag,
@@ -375,6 +375,262 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertEqual(out.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
         self.assertEqual(out.actions.status_set, "Approved")
         self.assertEqual(out.actions.will_use_insurance_set, "Yes")
+
+    def test_same_day_cancel_complete_and_no_finished_button_skips_edit(self) -> None:
+        for status, has_fin in (("Complete", True), ("Confirmed", False)):
+            inp = TabNoteInput(
+                patient="Torres, Elena",
+                dob="1982-06-18",
+                appointment_date="2026-12-05",
+                appointment_time="9:10 AM",
+                exam_type="EP",
+                flags=PatientFlags(
+                    same_day_cancel=SameDayCancelFlag(
+                        action="cancel", at_time="8:05 AM", cancel_date="2026-12-05"
+                    )
+                ),
+                tab_state=TabState(
+                    appointment_status=status,
+                    has_finished_button=has_fin,
+                    audit_history=["12/05/26 08:05 AM Cancelled PATIENT@ ONLINE"],
+                ),
+            )
+            plan = build_note_plan(inp)
+            self.assertFalse(plan.should_edit_tab)
+            self.assertEqual(plan.skip_reason, "completed")
+            self.assertEqual(plan.note_for_clinical_record, "12/05/26 Sat same day cancel via text.")
+
+    def test_out_of_state_and_id_mismatch_produce_no_notes_or_flags(self) -> None:
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-01",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            verification=VerificationRecord(
+                status="eligible",
+                carrier="EM",
+                appointment_note="12/01/26 EM E10. Optos 25. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                notes_column_note="JR EM 10. Optos 25. CLE 40/90%.",
+                tab_status="Approved",
+            ),
+            tab_state=TabState(appointment_status="Confirmed", intake_forms="Completed"),
+            flags=PatientFlags(out_of_state_address=True, id_mismatch=True),
+        )
+        plan = build_note_plan(inp)
+        self.assertTrue(plan.should_edit_tab)
+        self.assertEqual(plan.flags, [])
+        self.assertNotIn("Out-of-state", plan.target_patient_notes or "")
+        self.assertNotIn("Out-of-state", plan.target_notes_column or "")
+        self.assertNotIn("Check DOB", plan.target_notes_column or "")
+        self.assertEqual(plan.target_notes_column, "[DIF] JR EM 10. Optos 25. CLE 40/90%.")
+
+    def test_check_dob_copay_appends_notes_column_only_when_explicit(self) -> None:
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-01",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            verification=VerificationRecord(
+                status="eligible",
+                carrier="EM",
+                appointment_note="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                notes_column_note="JR EM 10. CLE 40/90%.",
+                tab_status="Approved",
+            ),
+            tab_state=TabState(appointment_status="Confirmed", intake_forms="Incomplete"),
+            flags=PatientFlags(check_dob_copay=True),
+        )
+        plan = build_note_plan(inp)
+        self.assertEqual(plan.flags, ["check_dob_copay"])
+        self.assertEqual(plan.target_notes_column, "JR EM 10. CLE 40/90%. Check DOB, copay.")
+
+    def test_lee_goes_in_notes_column_only_never_appointment_note(self) -> None:
+        inp = TabNoteInput(
+            patient="Kim, Jamie",
+            dob="1992-03-03",
+            appointment_date="2026-12-01",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=VerificationRecord(
+                status="not_eligible",
+                carrier="EM",
+                appointment_note="12/01/26 EM exam eligible 1/1/27. F150 eligible 1/1/27. ID 55500112200. -D",
+                notes_column_note="JK EM not eligible.",
+                tab_status="Declined",
+            ),
+            tab_state=TabState(appointment_status="Confirmed"),
+            flags=PatientFlags(lee="LEE May 2026"),
+        )
+        plan = build_note_plan(inp)
+        self.assertNotIn("LEE", plan.target_symptoms or "")
+        self.assertNotIn("LEE", plan.target_patient_notes or "")
+        self.assertEqual(plan.target_notes_column, "JK EM not eligible. LEE May 2026.")
+
+    def test_already_approved_skip_still_emits_alert_phrases(self) -> None:
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-01",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=VerificationRecord(
+                status="eligible",
+                carrier="EM",
+                appointment_note="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                notes_column_note="JR EM 10. CLE 40/90%.",
+                tab_status="Approved",
+            ),
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                insurance_status="Approved",
+                symptoms_text="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D\nTogether double book",
+                patient_notes_text="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                notes_column_text="JR EM 10. CLE 40/90%.",
+            ),
+        )
+        plan = build_note_plan(inp)
+        self.assertFalse(plan.should_edit_tab)
+        self.assertEqual(plan.skip_reason, "already_approved")
+        self.assertEqual(len(plan.alerts), 1)
+        self.assertIn("double book", plan.alerts[0])
+
+    def test_validator_rejects_vsp_auth_single_em_plan_name_and_portal_sentence(self) -> None:
+        vsp_auth = VerificationRecord(
+            status="eligible",
+            carrier="VSP",
+            appointment_note="12/01/26 VSP E10/50. F130. SV20. CLS130. ID 1234. Auth 999888. -D",
+            notes_column_note="JR VSP 10.",
+        )
+        errs_vsp, _ = validate_verification_notes(vsp_auth)
+        self.assertTrue(any("Auth" in e for e in errs_vsp))
+
+        em_plan_name = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM Insight E10. F150. SV10. CLS150. ID 1234. -D",
+            notes_column_note="JR EM 10.",
+        )
+        errs_em1, _ = validate_verification_notes(em_plan_name)
+        self.assertTrue(any("plan name" in e for e in errs_em1))
+
+        # Two-plan EM notes retain plan names per §2.1
+        em_two_plan = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note=(
+                "12/01/26 EM Insight E10. F150. SV10. CLS150. ID 1234. -D\n"
+                "EM Advantage E20. F130. SV20. CLS130. ID 5678. -D"
+            ),
+            notes_column_note="JR EM 10.",
+        )
+        errs_em2, _ = validate_verification_notes(em_two_plan)
+        self.assertEqual(errs_em2, [])
+
+        boilerplate = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. Member is eligible for routine exam. ID 1234. -D",
+            notes_column_note="JR EM 10.",
+        )
+        errs_bp, _ = validate_verification_notes(boilerplate)
+        self.assertTrue(any("explanatory sentence" in e for e in errs_bp))
+
+    def test_em_materials_only_does_not_force_will_use_insurance_yes(self) -> None:
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-01",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=VerificationRecord(
+                status="materials_only",
+                carrier="EM",
+                appointment_note="12/01/26 EM materials only. F150. SV10. CLS150. ID 55500112233. -D",
+                notes_column_note="JR EM materials only.",
+                materials_only=True,
+            ),
+            tab_state=TabState(appointment_status="Confirmed"),
+        )
+        plan = build_note_plan(inp)
+        self.assertTrue(plan.should_edit_tab)
+        self.assertIsNone(plan.target_will_use_insurance)
+        self.assertIsNone(plan.target_insurance_status)
+
+    def test_dec14_eyemed_gate_blocks_and_allows_vsp_need_id(self) -> None:
+        base = TabNoteInput(
+            patient="Webb, Marcus",
+            dob="1990-01-25",
+            appointment_date="2026-12-04",
+            appointment_time="11:00 AM",
+            exam_type="NP",
+            verification_date="2026-12-01",
+            verification=None,
+            tab_state=TabState(appointment_status="Confirmed", primary_insurance_name="VSP"),
+        )
+        blocked = build_note_plan(base)
+        self.assertFalse(blocked.should_edit_tab)
+        self.assertIn("EyeMed name/DOB check required", blocked.needs_review_reason or "")
+
+        base.flags = PatientFlags(eyemed_checked=True)
+        allowed = build_note_plan(base)
+        self.assertTrue(allowed.should_edit_tab)
+        self.assertEqual(allowed.target_symptoms, "12/01/26 VSP need ID. -D")
+
+    def test_together_and_texts_sent_order_with_inst_fragment(self) -> None:
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-01",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=VerificationRecord(
+                status="eligible",
+                carrier="EM",
+                appointment_note="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                notes_column_note="JR EM 10. CLE 40/90%.",
+                tab_status="Approved",
+            ),
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                notes_column_text="JR EM 10. CLE 40/90%. | InsT 10:00 AM",
+            ),
+            flags=PatientFlags(
+                together_group=["Jordan Reyes", "Alex Reyes"],
+                texts_sent=[TextSentRecord(code="InsT", date="12/1", time="9:30 AM")],
+            ),
+        )
+        plan = build_note_plan(inp)
+        self.assertEqual(
+            plan.target_symptoms,
+            "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D\n"
+            "Together: Jordan Reyes, Alex Reyes. -D\n"
+            "Ins text 12/1 9:30 AM.",
+        )
+        self.assertEqual(plan.target_notes_column, "JR EM 10. CLE 40/90%. | InsT 12/1 9:30 AM")
+
+    def test_parse_flat_portal_json_record(self) -> None:
+        raw = {
+            "patient": "Reyes, Jordan",
+            "dob": "1988-04-12",
+            "date_of_service": "2026-12-11",
+            "carrier": "VSP",
+            "vcp_submission": "2026-12-11",
+            "status": "need_id",
+            "tab_status": None,
+            "appointment_note": "12/11/26 VSP need ID. EM not found. -D",
+            "notes_column_note": "JR VSP need ID.",
+            "flags": ["verify_by_phone"],
+        }
+        parsed = parse_input_record(raw)
+        self.assertEqual(parsed.appointment_date, "2026-12-11")
+        self.assertEqual(parsed.appointment_time, "")
+        self.assertEqual(parsed.exam_type, "")
+        self.assertTrue(parsed.flags.eyemed_checked)
+        self.assertIsNotNone(parsed.verification)
+        self.assertEqual(parsed.verification.status, "need_id")
+        self.assertEqual(parsed.verification.source, "assignment")
 
 
 if __name__ == "__main__":

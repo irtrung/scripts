@@ -32,7 +32,9 @@
       "will_use_insurance": null,
       "audit_history": []
     },
-    "flags": {}
+    "flags": {
+      "eyemed_checked": true
+    }
   },
   {
     "patient": "Nair, Priya",
@@ -90,7 +92,9 @@
       "will_use_insurance": null,
       "audit_history": []
     },
-    "flags": {}
+    "flags": {
+      "eyemed_checked": true
+    }
   },
   {
     "patient": "Torres, Elena",

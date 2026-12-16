@@ -29,6 +29,7 @@ def _parse_verification(raw: dict[str, Any] | None) -> VerificationRecord | None
         notes_column_note=raw.get("notes_column_note"),
         tab_status=raw.get("tab_status"),
         source=raw.get("source"),
+        materials_only=bool(raw.get("materials_only", False)),
     )
 
 
@@ -122,7 +123,10 @@ def _parse_flags(raw: dict[str, Any] | list[str] | None) -> PatientFlags:
         id_mismatch=bool(raw.get("id_mismatch", False)),
         tab_member_id=raw.get("tab_member_id"),
         portal_member_id=raw.get("portal_member_id"),
+        check_dob_copay=bool(raw.get("check_dob_copay", False)),
         out_of_state_address=bool(raw.get("out_of_state_address", False)),
+        eyemed_checked=bool(raw.get("eyemed_checked", False)),
+        materials_only=bool(raw.get("materials_only", False)),
         lee=raw.get("lee"),
         needs_lee_check=bool(raw.get("needs_lee_check", False)),
         together_group=list(raw["together_group"]) if raw.get("together_group") else None,
@@ -139,17 +143,53 @@ def _parse_flags(raw: dict[str, Any] | list[str] | None) -> PatientFlags:
 
 
 def parse_input_record(raw: dict[str, Any]) -> TabNoteInput:
-    """Parse one §4.1 JSON dict into a TabNoteInput."""
+    """Parse one §4.1 JSON dict (or flat Eyemed/Assignment output dict) into a TabNoteInput."""
+    verif_raw = raw.get("verification")
+    if verif_raw is None and "status" in raw:
+        source_guess = raw.get("source")
+        if not source_guess:
+            source_guess = "assignment" if "vcp_submission" in raw else "eyemed"
+        carrier_guess = raw.get("carrier")
+        if not carrier_guess and "search" in raw:
+            carrier_guess = "EM"
+        verif_raw = {
+            "status": raw.get("status"),
+            "carrier": carrier_guess,
+            "appointment_note": raw.get("appointment_note"),
+            "notes_column_note": raw.get("notes_column_note"),
+            "tab_status": raw.get("tab_status"),
+            "source": source_guess,
+            "materials_only": raw.get("materials_only", False),
+        }
+
+    verification = _parse_verification(verif_raw)
+    tab_state = _parse_tab_state(raw.get("tab_state"))
+    flags = _parse_flags(raw.get("flags"))
+    if raw.get("eyemed_checked"):
+        flags.eyemed_checked = True
+    if verification and verification.source == "eyemed":
+        flags.eyemed_checked = True
+    if verification and "em not found" in (verification.appointment_note or "").lower():
+        flags.eyemed_checked = True
+    if verification and verification.materials_only:
+        flags.materials_only = True
+
+    appt_date = str(raw.get("appointment_date") or raw.get("date_of_service") or "").strip()
+    appt_time = str(raw.get("appointment_time") or "").strip()
+    raw_exam = str(raw.get("exam_type") or "").strip().upper()
+    if not raw_exam and appt_time and tab_state is not None:
+        raw_exam = "NP"
+
     return TabNoteInput(
         patient=str(raw["patient"]).strip(),
         dob=str(raw.get("dob") or "").strip(),
-        appointment_date=str(raw["appointment_date"]).strip(),
-        appointment_time=str(raw["appointment_time"]).strip(),
-        exam_type=str(raw.get("exam_type") or "NP").strip().upper(),
-        verification=_parse_verification(raw.get("verification")),
-        tab_state=_parse_tab_state(raw.get("tab_state")),
-        flags=_parse_flags(raw.get("flags")),
-        verification_date=raw.get("verification_date"),
+        appointment_date=appt_date,
+        appointment_time=appt_time,
+        exam_type=raw_exam,
+        verification=verification,
+        tab_state=tab_state,
+        flags=flags,
+        verification_date=raw.get("verification_date") or raw.get("date_of_service"),
     )
 
 

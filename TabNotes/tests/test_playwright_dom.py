@@ -170,6 +170,7 @@ MOCK_TAB_HTML = """<!doctype html>
     function saveNotesModal() {
       const ef = eventForm();
       window.__activeSlot.innerText = ef.querySelector("input[name='eventName']").value;
+      window.__activeSlot.dataset.notesBody = ef.querySelector("textarea[name='notes']").value;
       ef.style.display = 'none';
     }
   </script>
@@ -430,6 +431,10 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 self.assertTrue(page.evaluate("window.__difEmail"))
                 self.assertTrue(page.evaluate("window.__difText"))
                 self.assertEqual(r1.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
+                self.assertEqual(
+                    page.locator("#notes-col .notes-slot[data-notes-time='10:10 AM']").get_attribute("data-notes-body"),
+                    "",
+                )
                 self.assertEqual(page.evaluate("window.__db['Reyes, Jordan'].insStatus"), "APPROVE")
                 self.assertEqual(page.evaluate("window.__db['Reyes, Jordan'].willUse"), "0")
                 self.assertEqual(page.evaluate("window.__db['Reyes, Jordan'].addr"), "100 Fake St ")
@@ -437,7 +442,7 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 state_after = backend.read_patient_state(p1)
                 self.assertEqual(state_after.will_use_insurance, "Yes")
 
-                # Patient 2: §3.2 form-save bug -> fallback to Notes column, AND §3.4 10:30 AM slot occupied -> wrote to 10:40 AM!
+                # Patient 2: §3.2 form-save bug -> fallback to Notes column bottom textarea, AND §3.4 10:30 AM slot occupied -> wrote to 10:40 AM!
                 r2 = results[1]
                 self.assertEqual(r2.status, "save_fallback")
                 self.assertEqual(r2.actions.save_fallback, "notes_column")
@@ -450,6 +455,10 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 self.assertEqual(
                     page.locator("#notes-col .notes-slot[data-notes-time='10:40 AM']").inner_text().strip(),
                     "[DIF] SB EM 20. CLE 40/90%.",
+                )
+                self.assertEqual(
+                    page.locator("#notes-col .notes-slot[data-notes-time='10:40 AM']").get_attribute("data-notes-body"),
+                    "12/01/26 EM E20. CLE 40/90%. F150. SV20. CLS150. ID 55500999991. -D\nold note",
                 )
             finally:
                 browser.close()
@@ -634,6 +643,420 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 self.assertFalse(page.evaluate("window.__goClicked"))
                 self.assertEqual(page.evaluate("window.__nextClicks"), 1)
                 self.assertEqual(page.locator("input[name='appDate']").input_value(), "12/03/2026")
+            finally:
+                browser.close()
+
+    def test_dif_clicks_run_before_form_edits_even_when_dif_closes_form(self) -> None:
+        html = """<!doctype html>
+<html>
+<head><style>.notes-slot { min-height: 20px; border: 1px solid #ccc; }</style></head>
+<body>
+  <form name="scheduleForm" action="/totalrecall/action/schedulelist">
+    <input type="text" name="appDate" value="12/01/2026" />
+    <div id="exam-col">
+      <div class="appt-block" onclick="openForm()">10:10 AM Reyes, Jordan (NP)</div>
+    </div>
+    <div id="notes-col">
+      <div class="notes-slot" data-notes-time="10:10 AM" onclick="openNotes(this)"></div>
+    </div>
+  </form>
+  <form name="scheduleForm" action="/totalrecall/action/appt/edit" style="display:none;">
+    <table>
+      <tr><td>Status:</td><td>Active</td></tr>
+      <tr>
+        <td><span>Intake Forms</span> <span>Incomplete</span></td>
+        <td><a class="text-underline-link" onclick="sendDifEmail()">Send Email Reminder</a></td>
+      </tr>
+    </table>
+    <textarea name="reason"></textarea>
+    <textarea name="notes"></textarea>
+    <input type="radio" name="insStatus" value="APPROVE" />
+    <select name="cashPatient"><option value=""></option><option value="0">Yes</option></select>
+    <select name="smsOpt"><option value=""></option><option value="Yes">Yes</option></select>
+    <input type="text" name="smsNumber" value="" />
+    <input type="text" name="primaryPhone" value="555-010-1122" />
+    <select name="twoWayOpt"><option value=""></option><option value="Yes">Yes</option></select>
+    <select name="mailOpt"><option value=""></option><option value="Yes">Yes</option></select>
+    <input type="text" name="address" value="100 Fake St" />
+    <input type="button" value="< back" onclick="closeForm()" />
+    <input type="button" value="finished" onclick="saveForm()" />
+  </form>
+  <form name="EventForm" action="/totalrecall/action/EditEvent" style="display:none;" onsubmit="saveNotes(); return false;">
+    <select name="eventList"><option value=""></option><option value="Other...">Other...</option></select>
+    <input type="text" name="eventName" maxlength="50" />
+    <textarea name="notes"></textarea>
+    <input type="submit" value="save" />
+  </form>
+  <script>
+    window.__log = [];
+    window.__db = { reason: '', notes: '', insStatus: '', cashPatient: '' };
+    window.__activeSlot = null;
+    function apptForm() { return document.querySelector("form[name='scheduleForm'][action*='appt/edit']"); }
+    function openForm() {
+      const f = apptForm();
+      f.querySelector("textarea[name='reason']").value = window.__db.reason;
+      f.querySelector("textarea[name='notes']").value = window.__db.notes;
+      f.style.display = 'block';
+    }
+    function closeForm() { apptForm().style.display = 'none'; }
+    function sendDifEmail() {
+      window.__log.push('dif_email:' + apptForm().querySelector("textarea[name='reason']").value);
+      // Simulate TAB sendEmail returning to schedule (closing form)
+      apptForm().style.display = 'none';
+    }
+    function saveForm() {
+      const f = apptForm();
+      window.__log.push('finished');
+      window.__db.reason = f.querySelector("textarea[name='reason']").value;
+      window.__db.notes = f.querySelector("textarea[name='notes']").value;
+      f.style.display = 'none';
+    }
+    function openNotes(el) {
+      window.__activeSlot = el;
+      document.querySelector("form[name='EventForm']").style.display = 'block';
+    }
+    function saveNotes() {
+      const ef = document.querySelector("form[name='EventForm']");
+      window.__activeSlot.innerText = ef.querySelector("input[name='eventName']").value;
+      ef.style.display = 'none';
+    }
+  </script>
+</body>
+</html>"""
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            try:
+                page.set_content(html)
+                sel = _mock_selectors(confirmed=True)
+                sel.dif_send_text_selector = ""
+                backend = PlaywrightTabBackend(page, selectors=sel)
+                runner = TabNotesBatchRunner(backend, human_delay_sec=0)
+                p = TabNoteInput(
+                    patient="Reyes, Jordan",
+                    dob="1988-04-12",
+                    appointment_date="2026-12-01",
+                    appointment_time="10:10 AM",
+                    exam_type="NP",
+                    verification=VerificationRecord(
+                        status="eligible",
+                        carrier="EM",
+                        appointment_note="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                        notes_column_note="JR EM 10. CLE 40/90%.",
+                        tab_status="Approved",
+                    ),
+                )
+                out = runner.run_batch([p])[0]
+                self.assertEqual(out.status, "done")
+                self.assertTrue(out.read_back_verified)
+                self.assertTrue(out.actions.dif_sent.email)
+                # DIF must have been clicked when reason was still empty, BEFORE finished
+                self.assertEqual(page.evaluate("window.__log"), ["dif_email:", "finished"])
+            finally:
+                browser.close()
+
+    def test_locked_notes_slot_retries_twice_then_adjacent_slot_below(self) -> None:
+        html = """<!doctype html>
+<html>
+<head><style>.notes-slot { min-height: 20px; border: 1px solid #ccc; }</style></head>
+<body>
+  <form name="scheduleForm" action="/totalrecall/action/schedulelist">
+    <input type="text" name="appDate" value="12/01/2026" />
+    <div id="notes-col">
+      <div class="notes-slot" data-notes-time="10:10 AM" onclick="openSlot(this)"></div>
+      <div class="notes-slot" data-notes-time="10:20 AM" onclick="openSlot(this)"></div>
+    </div>
+  </form>
+  <form name="EventForm" action="/totalrecall/action/EditEvent" style="display:none;" onsubmit="saveSlot(); return false;">
+    <select name="eventList"><option value=""></option><option value="Other...">Other...</option></select>
+    <input type="text" name="eventName" maxlength="50" />
+    <textarea name="notes"></textarea>
+    <input type="submit" value="save" />
+    <input type="button" value="< back" onclick="document.querySelector(\"form[name='EventForm']\").style.display='none'" />
+  </form>
+  <script>
+    window.__saveTries = [];
+    window.__activeSlot = null;
+    function openSlot(el) {
+      window.__activeSlot = el;
+      document.querySelector("form[name='EventForm']").style.display = 'block';
+    }
+    function saveSlot() {
+      const t = window.__activeSlot.getAttribute('data-notes-time');
+      window.__saveTries.push(t);
+      if (t === '10:10 AM') {
+        // Locked slot: EventForm stays visible and does not persist
+        return;
+      }
+      window.__activeSlot.innerText = document.querySelector("form[name='EventForm'] input[name='eventName']").value;
+      document.querySelector("form[name='EventForm']").style.display = 'none';
+    }
+  </script>
+</body>
+</html>"""
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            try:
+                page.set_content(html)
+                backend = PlaywrightTabBackend(page, selectors=_mock_selectors(confirmed=True))
+                p = TabNoteInput(
+                    patient="Reyes, Jordan",
+                    dob="1988-04-12",
+                    appointment_date="2026-12-01",
+                    appointment_time="10:10 AM",
+                    exam_type="EP",
+                )
+                ok, rb = backend.write_notes_column(p, "JR EM 10.", "10:10 AM")
+                self.assertTrue(ok)
+                self.assertEqual(rb, "JR EM 10.")
+                self.assertEqual(page.evaluate("window.__saveTries"), ["10:10 AM", "10:10 AM", "10:20 AM"])
+            finally:
+                browser.close()
+
+    def test_duplicate_notes_cleanup_and_middle_column_migration(self) -> None:
+        html = """<!doctype html>
+<html>
+<head><style>.notes-slot { min-height: 20px; border: 1px solid #ccc; }</style></head>
+<body>
+  <form name="scheduleForm" action="/totalrecall/action/schedulelist">
+    <input type="text" name="appDate" value="12/01/2026" />
+    <div id="exam-col">
+      <div class="appt-block" onclick="openForm()">10:10 AM Reyes, Jordan (EP)</div>
+    </div>
+    <div id="mid-check-col">JR VSP 15.</div>
+    <div id="notes-col">
+      <div class="notes-slot" data-notes-time="10:10 AM" onclick="openSlot(this)"></div>
+      <div class="notes-slot" data-notes-time="11:00 AM" onclick="openSlot(this)">JR EM 10. old</div>
+    </div>
+  </form>
+  <form name="scheduleForm" action="/totalrecall/action/appt/edit" style="display:none;">
+    <table>
+      <tr><td>Status:</td><td>Confirmed</td></tr>
+      <tr><td><span>Intake Forms</span> <span>Incomplete</span></td><td></td></tr>
+    </table>
+    <input type="text" name="primeInsName" value="VSP" />
+    <input type="text" name="primePolicy" value="123456" />
+    <textarea name="reason"></textarea>
+    <textarea name="notes"></textarea>
+    <input type="button" value="< back" onclick="closeForm()" />
+    <input type="button" value="finished" onclick="saveForm()" />
+  </form>
+  <form name="EventForm" action="/totalrecall/action/EditEvent" style="display:none;" onsubmit="saveSlot(); return false;">
+    <select name="eventList"><option value="Other...">Other...</option></select>
+    <input type="text" name="eventName" maxlength="50" />
+    <textarea name="notes"></textarea>
+    <input type="submit" value="save" />
+  </form>
+  <script>
+    window.__db = { reason: '', notes: '' };
+    window.__activeSlot = null;
+    function apptForm() { return document.querySelector("form[name='scheduleForm'][action*='appt/edit']"); }
+    function openForm() {
+      const f = apptForm();
+      f.querySelector("textarea[name='reason']").value = window.__db.reason;
+      f.querySelector("textarea[name='notes']").value = window.__db.notes;
+      f.style.display = 'block';
+    }
+    function closeForm() { apptForm().style.display = 'none'; }
+    function saveForm() {
+      const f = apptForm();
+      window.__db.reason = f.querySelector("textarea[name='reason']").value;
+      window.__db.notes = f.querySelector("textarea[name='notes']").value;
+      f.style.display = 'none';
+    }
+    function openSlot(el) {
+      window.__activeSlot = el;
+      const ef = document.querySelector("form[name='EventForm']");
+      ef.querySelector("input[name='eventName']").value = el.innerText.trim();
+      ef.style.display = 'block';
+    }
+    function saveSlot() {
+      const ef = document.querySelector("form[name='EventForm']");
+      window.__activeSlot.innerText = ef.querySelector("input[name='eventName']").value;
+      ef.style.display = 'none';
+    }
+  </script>
+</body>
+</html>"""
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            try:
+                page.set_content(html)
+                backend = PlaywrightTabBackend(page, selectors=_mock_selectors(confirmed=True))
+                runner = TabNotesBatchRunner(backend, human_delay_sec=0)
+                p = TabNoteInput(
+                    patient="Reyes, Jordan",
+                    dob="1988-04-12",
+                    appointment_date="2026-12-01",
+                    appointment_time="10:10 AM",
+                    exam_type="EP",
+                    verification=VerificationRecord(
+                        status="not_found",
+                        carrier="VSP",
+                        appointment_note="12/01/26 VSP not found. EM not found. -D",
+                        notes_column_note=None,
+                    ),
+                )
+                out = runner.run_batch([p])[0]
+                self.assertEqual(out.status, "done")
+                # Stray middle-column note migrated into 10:10 AM N. Notes
+                self.assertEqual(out.notes_column_after, "JR VSP 15.")
+                # Duplicate N. Notes entry at 11:00 AM marked Delete note
+                self.assertEqual(
+                    page.locator("#notes-col .notes-slot[data-notes-time='11:00 AM']").inner_text().strip(),
+                    "Delete note",
+                )
+            finally:
+                browser.close()
+
+    def test_schedule_bridge_resolves_unique_and_flags_ambiguous_or_missing(self) -> None:
+        html = """<!doctype html>
+<html>
+<body>
+  <form name="scheduleForm" action="/totalrecall/action/schedulelist">
+    <input type="text" name="appDate" value="12/01/2026" />
+    <table class="select-list-table">
+      <tr>
+        <td class="header body-text">Time</td>
+        <td class="header body-text">D. Nguyen</td>
+        <td class="header body-text">D. Nguyen</td>
+        <td class="header body-text">N. Notes</td>
+      </tr>
+      <tr>
+        <td class="time">10:10 AM</td>
+        <td class="ev"><a href="#a1" onclick="openForm('Reyes, Jordan', '04/12/1988', 'NP'); return false;">Jordan Reyes NP EEX</a></td>
+        <td class="em"></td>
+        <td class="em"><a href="#e1" onclick="openNotes(this.parentElement); return false;">(e)</a></td>
+      </tr>
+      <tr>
+        <td class="time">10:30 AM</td>
+        <td class="ev"><a href="#a2" onclick="openForm('Nguyen, Alex (1)', '01/01/1980', 'EP'); return false;">Alex Nguyen EP EEX</a></td>
+        <td class="em"></td>
+        <td class="em"><a href="#e2" onclick="openNotes(this.parentElement); return false;">(e)</a></td>
+      </tr>
+      <tr>
+        <td class="time">10:50 AM</td>
+        <td class="ev"><a href="#a3" onclick="openForm('Nguyen, Alex (2)', '01/01/1980', 'EP'); return false;">Alex Nguyen EP EEX</a></td>
+        <td class="em"></td>
+        <td class="em"><a href="#e3" onclick="openNotes(this.parentElement); return false;">(e)</a></td>
+      </tr>
+    </table>
+  </form>
+  <form name="scheduleForm" action="/totalrecall/action/appt/edit" style="display:none;">
+    <table>
+      <tr><td>Status:</td><td>Active</td></tr>
+      <tr><td><span>Intake Forms</span> <span>Completed</span></td><td></td></tr>
+    </table>
+    <input type="text" name="birthDate" value="" />
+    <select name="appType"><option value="EEX">EEX</option></select>
+    <textarea name="reason"></textarea>
+    <textarea name="notes"></textarea>
+    <input type="radio" name="insStatus" value="APPROVE" />
+    <select name="cashPatient"><option value=""></option><option value="0">Yes</option></select>
+    <input type="button" value="< back" onclick="closeForm()" />
+    <input type="button" value="finished" onclick="saveForm()" />
+  </form>
+  <form name="EventForm" action="/totalrecall/action/EditEvent" style="display:none;" onsubmit="saveNotes(); return false;">
+    <select name="eventList"><option value=""></option><option value="Other...">Other...</option></select>
+    <input type="text" name="eventName" maxlength="50" />
+    <textarea name="notes"></textarea>
+    <input type="submit" value="save" />
+  </form>
+  <script>
+    window.__db = {};
+    window.__cur = null;
+    window.__activeSlot = null;
+    function apptForm() { return document.querySelector("form[name='scheduleForm'][action*='appt/edit']"); }
+    function openForm(key, dob, _) {
+      window.__cur = key;
+      const d = window.__db[key] || { reason: '', notes: '' };
+      window.__db[key] = d;
+      const f = apptForm();
+      f.querySelector("input[name='birthDate']").value = dob;
+      f.querySelector("textarea[name='reason']").value = d.reason;
+      f.querySelector("textarea[name='notes']").value = d.notes;
+      f.style.display = 'block';
+    }
+    function closeForm() { apptForm().style.display = 'none'; }
+    function saveForm() {
+      const f = apptForm();
+      const d = window.__db[window.__cur];
+      d.reason = f.querySelector("textarea[name='reason']").value;
+      d.notes = f.querySelector("textarea[name='notes']").value;
+      f.style.display = 'none';
+    }
+    function openNotes(cell) {
+      window.__activeSlot = cell;
+      document.querySelector("form[name='EventForm']").style.display = 'block';
+    }
+    function saveNotes() {
+      const ef = document.querySelector("form[name='EventForm']");
+      window.__activeSlot.innerText = ef.querySelector("input[name='eventName']").value;
+      ef.style.display = 'none';
+    }
+  </script>
+</body>
+</html>"""
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            try:
+                page.set_content(html)
+                backend = PlaywrightTabBackend(
+                    page, selectors=_mock_selectors(grid_mode=True, confirmed=True)
+                )
+                runner = TabNotesBatchRunner(backend, human_delay_sec=0)
+
+                unique_flat = TabNoteInput(
+                    patient="Reyes, Jordan",
+                    dob="1988-04-12",
+                    appointment_date="2026-12-01",
+                    verification=VerificationRecord(
+                        status="eligible",
+                        carrier="EM",
+                        appointment_note="12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                        notes_column_note="JR EM 10. CLE 40/90%.",
+                        tab_status="Approved",
+                    ),
+                )
+                ambiguous_flat = TabNoteInput(
+                    patient="Nguyen, Alex",
+                    dob="1980-01-01",
+                    appointment_date="2026-12-01",
+                    verification=VerificationRecord(
+                        status="eligible",
+                        carrier="EM",
+                        appointment_note="12/01/26 EM E10. F150. ID 12345. -D",
+                        notes_column_note="AN EM 10.",
+                        tab_status="Approved",
+                    ),
+                )
+                missing_flat = TabNoteInput(
+                    patient="Nobody, Ghost",
+                    dob="1999-09-09",
+                    appointment_date="2026-12-01",
+                    verification=VerificationRecord(
+                        status="eligible",
+                        carrier="EM",
+                        appointment_note="12/01/26 EM E10. F150. ID 99999. -D",
+                        notes_column_note="GN EM 10.",
+                        tab_status="Approved",
+                    ),
+                )
+
+                r_ok, r_amb, r_miss = runner.run_batch([unique_flat, ambiguous_flat, missing_flat])
+                self.assertEqual(r_ok.status, "done")
+                self.assertEqual(r_ok.appointment_time, "10:10 AM")
+                self.assertEqual(unique_flat.exam_type, "NP")
+                self.assertEqual(r_ok.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
+
+                self.assertEqual(r_amb.status, "needs_review")
+                self.assertTrue(any("Ambiguous" in w for w in r_amb.warnings))
+
+                self.assertEqual(r_miss.status, "needs_review")
+                self.assertTrue(any("No TAB schedule match" in w for w in r_miss.warnings))
             finally:
                 browser.close()
 

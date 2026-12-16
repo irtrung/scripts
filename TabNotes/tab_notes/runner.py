@@ -40,7 +40,7 @@ class TabBackend(Protocol):
         self, patient: TabNoteInput, plan: NotePlan, current_state: TabState
     ) -> tuple[bool, DifSentResult]: ...
     def write_notes_column(
-        self, patient: TabNoteInput, note_text: str, slot_time: str
+        self, patient: TabNoteInput, note_text: str, slot_time: str, body_text: str = ""
     ) -> tuple[bool, str | None]: ...
     def read_notes_column(self, slot_time: str) -> str | None: ...
     def recover_to_home(self) -> None: ...
@@ -71,6 +71,7 @@ class PlaywrightTabBackend:
         self.slow_signin_timeout_ms = slow_signin_timeout_ms
         self.supervised_pause_before_save = supervised_pause_before_save
         self.allow_unconfirmed_supervised = allow_unconfirmed_supervised
+        self._cached_resolved_state: tuple[str, str, str, TabState] | None = None
 
     @staticmethod
     def _default_pause(message: str) -> None:
@@ -264,6 +265,12 @@ class PlaywrightTabBackend:
     def _is_http_page(self) -> bool:
         return (self.page.url or "").startswith(("http://", "https://"))
 
+    def _appt_form_wait_selector(self) -> str | None:
+        parts = [
+            s for s in (self.sel.update_form_container_selector, self.sel.back_button_selector) if s
+        ]
+        return ", ".join(parts) if parts else None
+
     def _click_and_wait_reload(
         self,
         locator: Any,
@@ -271,15 +278,18 @@ class PlaywrightTabBackend:
         timeout_ms: int = 15_000,
     ) -> None:
         if self._is_http_page():
+            navigated = False
             try:
                 with self.page.expect_navigation(wait_until="domcontentloaded", timeout=timeout_ms):
                     locator.click()
+                navigated = True
             except Exception:
                 # Some Struts/JS actions update in-place or fail to navigate (§3.2)
                 pass
             if wait_selector:
+                wait_ms = min(timeout_ms, 2_500) if navigated else timeout_ms
                 try:
-                    self.page.locator(wait_selector).first.wait_for(state="visible", timeout=timeout_ms)
+                    self.page.locator(wait_selector).first.wait_for(state="visible", timeout=wait_ms)
                 except Exception:
                     pass
         else:
@@ -307,6 +317,7 @@ class PlaywrightTabBackend:
             return None
 
     def navigate_to_date(self, appointment_date: str) -> None:
+        self._cached_resolved_state = None
         self._check_session_expired()
         if not (self.sel.date_input_selector and self.page.locator(self.sel.date_input_selector).count() > 0):
             return
@@ -401,6 +412,132 @@ class PlaywrightTabBackend:
             return (raw, last_first)
         return (raw,)
 
+    @classmethod
+    def _candidate_name_matches(cls, cell_text: str, patient_name: str) -> bool:
+        """Match full name variants or last-name + first-initial/token for schedule bridging."""
+        txt = " ".join((cell_text or "").lower().split())
+        if not txt:
+            return False
+        variants = cls._patient_name_variants(patient_name)
+        if any(v and v in txt for v in variants):
+            return True
+        raw = " ".join((patient_name or "").strip().lower().split())
+        if "," in raw:
+            last, first = [p.strip() for p in raw.split(",", 1)]
+        else:
+            parts = raw.split()
+            if len(parts) < 2:
+                return False
+            last, first = parts[-1], " ".join(parts[:-1])
+        first_tokens = [t for t in re.split(r"[\s.-]+", first) if t]
+        if not last or not re.search(rf"\b{re.escape(last)}\b", txt):
+            return False
+        return any(re.search(rf"\b{re.escape(tok)}\b", txt) for tok in first_tokens)
+
+    @staticmethod
+    def _infer_exam_type_from_text(cell_text: str, app_type_label: str = "") -> str:
+        combined = f"{cell_text} {app_type_label}".strip()
+        if re.search(r"\bNP\b|new\s+patient", combined, re.IGNORECASE):
+            return "NP"
+        if re.search(r"\bEP\b|established|existing", combined, re.IGNORECASE):
+            return "EP"
+        return ""
+
+    def resolve_schedule_match(self, patient: TabNoteInput) -> tuple[bool, str | None]:
+        """Bridge flat portal records to live TAB schedule by name + DOB (§pipeline)."""
+        self._check_session_expired()
+        self._cached_resolved_state = None
+        candidates: list[tuple[str, str, Any, str | None, str | None]] = []
+        grid_snap = None
+
+        if self.sel.appointment_block_selector:
+            blocks = self.page.locator(self.sel.appointment_block_selector)
+            for idx in range(blocks.count()):
+                blk = blocks.nth(idx)
+                txt = " ".join((blk.inner_text() or "").split())
+                if self._candidate_name_matches(txt, patient.patient):
+                    m = re.search(r"\b(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b", txt, re.IGNORECASE)
+                    slot_t = m.group(1) if m else patient.appointment_time
+                    candidates.append((slot_t, txt, blk, None, None))
+        else:
+            grid_snap = self._read_schedule_grid_snapshot()
+            if grid_snap is not None:
+                exam_idx, _, _, snap_rows = grid_snap
+                for r in snap_rows:
+                    txt = " ".join((r["exam_text"] or "").split())
+                    if self._candidate_name_matches(txt, patient.patient):
+                        notes_clean = self._clean_notes_cell_text(r["notes_text"] or "")
+                        mid_clean = self._clean_notes_cell_text(r["middle_text"] or "")
+                        candidates.append((r["time"], txt, (exam_idx, r["row_idx"]), notes_clean, mid_clean))
+
+        if not candidates:
+            return False, "No TAB schedule match found for portal record (name + DOB)"
+
+        target_dob = self._try_parse_date(patient.dob) if patient.dob else None
+        matched: list[tuple[str, str, TabState]] = []
+        for slot_t, cell_txt, target_ref, cand_notes, cand_mid in candidates:
+            if isinstance(target_ref, tuple):
+                exam_idx, row_idx = target_ref
+                tbl = self._schedule_table()
+                if tbl is None:
+                    continue
+                self._annotate_schedule_grid(tbl)
+                cell = tbl.locator(f"tr[data-tab-time-row='{row_idx}'] > td[data-tab-vcol='{exam_idx}']").first
+                links = cell.locator("a:not(.help)")
+                click_target = links.first if links.count() > 0 else cell
+                notes_col_text = cand_notes
+                middle_col_note = cand_mid
+            else:
+                click_target = target_ref
+                notes_col_text = self.read_notes_column(slot_t)
+                middle_col_note = None
+
+            self._click_and_wait_reload(
+                click_target, wait_selector=self._appt_form_wait_selector()
+            )
+            tab_dob_raw = self._safe_input_value(self.sel.birth_date_selector)
+            tab_dob = self._try_parse_date(tab_dob_raw) if tab_dob_raw else None
+            app_type_lbl = self._read_select_label(self.sel.app_type_selector)
+            opened_state = self._read_open_appointment_form(
+                notes_col_text=notes_col_text,
+                middle_col_note=middle_col_note,
+                in_check=False,
+            )
+            if self.sel.back_button_selector and self.page.locator(self.sel.back_button_selector).count() > 0:
+                self._click_and_wait_reload(
+                    self.page.locator(self.sel.back_button_selector).first,
+                    wait_selector=self.sel.schedule_container_selector or None,
+                )
+
+            if target_dob is not None and tab_dob is not None and tab_dob != target_dob:
+                continue
+            if target_dob is not None and tab_dob is None and len(candidates) > 1:
+                continue
+            inferred = patient.exam_type.strip().upper() or self._infer_exam_type_from_text(
+                cell_txt, app_type_lbl
+            )
+            matched.append((slot_t, inferred, opened_state))
+
+        if not matched:
+            return False, "No TAB schedule match found for portal record (name + DOB)"
+        if len(matched) > 1:
+            return False, f"Ambiguous TAB schedule match ({len(matched)} candidates for name + DOB)"
+
+        chosen_time, chosen_type, chosen_state = matched[0]
+        if not patient.appointment_time:
+            patient.appointment_time = chosen_time
+        if not patient.exam_type:
+            if not chosen_type:
+                return False, "Unable to determine exam_type (NP/EP) from TAB schedule"
+            patient.exam_type = chosen_type
+        self._cached_resolved_state = (
+            patient.patient,
+            patient.appointment_date,
+            patient.appointment_time,
+            chosen_state,
+        )
+        return True, None
+
     def _schedule_table(self) -> Any | None:
         sel = self.sel.schedule_table_selector
         if not sel:
@@ -412,8 +549,46 @@ class PlaywrightTabBackend:
         return loc.nth(cnt - 1)
 
     def _annotate_schedule_grid(self, tbl: Any) -> None:
-        """Annotate each direct cell in `tbl` with data-tab-vcol accounting for rowSpan/colSpan."""
+        """Annotate each direct cell in `tbl` with data-tab-vcol and time rows with data-tab-time-row."""
         tbl.evaluate(
+            """(table) => {
+              const occupied = [];
+              const rows = Array.from(table.rows || []);
+              let trIdx = 0;
+              for (let r = 0; r < rows.length; r++) {
+                if (!occupied[r]) occupied[r] = [];
+                let c = 0;
+                for (const cell of Array.from(rows[r].cells || [])) {
+                  while (occupied[r][c]) c++;
+                  const rs = cell.rowSpan || 1;
+                  const cs = cell.colSpan || 1;
+                  cell.setAttribute('data-tab-vcol', String(c));
+                  for (let dr = 0; dr < rs; dr++) {
+                    if (!occupied[r + dr]) occupied[r + dr] = [];
+                    for (let dc = 0; dc < cs; dc++) {
+                      occupied[r + dr][c + dc] = true;
+                    }
+                  }
+                  c += cs;
+                }
+                const hasTime = Array.from(rows[r].children || []).some(
+                  el => el.tagName === 'TD' && el.classList.contains('time')
+                );
+                if (hasTime) {
+                  rows[r].setAttribute('data-tab-time-row', String(trIdx++));
+                }
+              }
+            }"""
+        )
+
+    def _read_schedule_grid_snapshot(
+        self,
+    ) -> tuple[int, int, int, list[dict[str, Any]]] | None:
+        """Single-IPC snapshot of schedule grid columns + time rows."""
+        tbl = self._schedule_table()
+        if tbl is None:
+            return None
+        res = tbl.evaluate(
             """(table) => {
               const occupied = [];
               const rows = Array.from(table.rows || []);
@@ -434,8 +609,54 @@ class PlaywrightTabBackend:
                   c += cs;
                 }
               }
+              let examIdx = 1, notesIdx = 3;
+              const hRow = table.querySelector('tr:has(td.header.body-text)');
+              if (hRow) {
+                const hCells = Array.from(hRow.children || []);
+                for (const cell of hCells) {
+                  const txt = (cell.innerText || '').trim().toLowerCase();
+                  const vcol = parseInt(cell.getAttribute('data-tab-vcol') || '-1', 10);
+                  if (!isNaN(vcol) && txt.includes('n. notes')) {
+                    notesIdx = vcol;
+                    break;
+                  }
+                }
+                for (const cell of hCells) {
+                  const txt = (cell.innerText || '').trim().toLowerCase();
+                  const vcol = parseInt(cell.getAttribute('data-tab-vcol') || '-1', 10);
+                  if (!isNaN(vcol) && vcol < notesIdx && txt && !txt.includes('time')) {
+                    examIdx = vcol;
+                    break;
+                  }
+                }
+              }
+              const middleIdx = (examIdx + 1 < notesIdx) ? (examIdx + 1) : (notesIdx - 1);
+              const outRows = [];
+              let trIdx = 0;
+              for (const row of rows) {
+                const tCell = Array.from(row.children || []).find(
+                  el => el.tagName === 'TD' && el.classList.contains('time')
+                );
+                if (!tCell) continue;
+                row.setAttribute('data-tab-time-row', String(trIdx));
+                const byVcol = {};
+                for (const cell of Array.from(row.children || [])) {
+                  const v = cell.getAttribute('data-tab-vcol');
+                  if (v !== null) byVcol[v] = (cell.innerText || '').trim();
+                }
+                outRows.push({
+                  row_idx: trIdx,
+                  time: (tCell.innerText || '').trim(),
+                  exam_text: byVcol[String(examIdx)] || '',
+                  middle_text: byVcol[String(middleIdx)] || '',
+                  notes_text: byVcol[String(notesIdx)] || '',
+                });
+                trIdx++;
+              }
+              return [examIdx, middleIdx, notesIdx, outRows];
             }"""
         )
+        return int(res[0]), int(res[1]), int(res[2]), list(res[3])
 
     def _schedule_col_indices(self) -> tuple[int, int, int]:
         """Return (exam_col_idx, middle_col_idx, notes_col_idx) from schedule header row."""
@@ -509,14 +730,20 @@ class PlaywrightTabBackend:
                     return blk
             return None
 
-        # Real Struts schedule-table grid fallback (§1.2)
-        exam_idx, _, _ = self._schedule_col_indices()
-        for _, row in self._schedule_time_rows():
-            cell = self._row_cell_at_vcol(row, exam_idx)
-            if cell is None:
-                continue
-            txt = " ".join((cell.inner_text() or "").lower().split())
+        # Real Struts schedule-table grid fallback (§1.2) — single-IPC snapshot
+        snap = self._read_schedule_grid_snapshot()
+        if snap is None:
+            return None
+        exam_idx, _, _, snap_rows = snap
+        tbl = self._schedule_table()
+        if tbl is None:
+            return None
+        for r in snap_rows:
+            txt = " ".join((r["exam_text"] or "").lower().split())
             if any(v in txt for v in name_variants):
+                cell = tbl.locator(
+                    f"tr[data-tab-time-row='{r['row_idx']}'] > td[data-tab-vcol='{exam_idx}']"
+                ).first
                 links = cell.locator("a:not(.help)")
                 if links.count() > 0:
                     return links.first
@@ -531,53 +758,22 @@ class PlaywrightTabBackend:
                 return None
             return self._clean_notes_cell_text(loc.first.inner_text() or "")
 
-        _, _, notes_idx = self._schedule_col_indices()
-        cell = self._find_schedule_cell(slot_time, notes_idx)
-        if cell is None:
+        snap = self._read_schedule_grid_snapshot()
+        if snap is None:
             return None
-        return self._clean_notes_cell_text(cell.inner_text() or "")
+        _, _, _, snap_rows = snap
+        for r in snap_rows:
+            if self._time_matches(r["time"], slot_time):
+                return self._clean_notes_cell_text(r["notes_text"] or "")
+        return None
 
-    def read_patient_state(self, patient: TabNoteInput) -> TabState:
-        self._check_session_expired()
-        notes_col_text = self.read_notes_column(patient.appointment_time)
-
-        # Check if appointment sits in middle check column (§3.22)
-        in_check = False
-        name_variants = self._patient_name_variants(patient.patient)
-        if self.sel.middle_check_column_selector:
-            mid = self.page.locator(self.sel.middle_check_column_selector)
-            if mid.count() > 0:
-                mid_txt = " ".join((mid.first.inner_text() or "").lower().split())
-                if any(v in mid_txt for v in name_variants):
-                    in_check = True
-        elif self._schedule_table() is not None:
-            _, middle_idx, _ = self._schedule_col_indices()
-            for _, row in self._schedule_time_rows():
-                cell = self._row_cell_at_vcol(row, middle_idx)
-                if cell is not None:
-                    cell_txt = " ".join((cell.inner_text() or "").lower().split())
-                    if any(v in cell_txt for v in name_variants):
-                        in_check = True
-                        break
-
-        blk = self._find_appointment_block(patient)
-        if self.supervised_pause_before_save:
-            print(
-                f"[supervised] Exam-column match ({patient.appointment_time}): "
-                f"{'FOUND' if blk is not None else 'NOT FOUND'}"
-            )
-        if blk is None:
-            return TabState(
-                appointment_status="Unknown",
-                notes_column_text=notes_col_text,
-                in_check_column=in_check,
-                raw_page_text=self.page.locator("body").inner_text() if self.page.locator("body").count() else "",
-            )
-
-        self._click_and_wait_reload(
-            blk, wait_selector=self.sel.update_form_container_selector or None
-        )
-
+    def _read_open_appointment_form(
+        self,
+        *,
+        notes_col_text: str | None,
+        middle_col_note: str | None,
+        in_check: bool,
+    ) -> TabState:
         audit_rows: list[str] = []
         if self.sel.audit_history_row_selector:
             rows = self.page.locator(self.sel.audit_history_row_selector)
@@ -601,11 +797,13 @@ class PlaywrightTabBackend:
             and self.page.locator(self.sel.dif_send_text_selector).first.is_enabled()
         )
 
-        state = TabState(
+        return TabState(
             appointment_status=self._safe_text(self.sel.appointment_status_selector) or "Confirmed",
+            birth_date=self._safe_input_value(self.sel.birth_date_selector) or None,
             symptoms_text=self._safe_input_value(self.sel.symptoms_textarea_selector),
             patient_notes_text=self._safe_input_value(self.sel.patient_notes_textarea_selector),
             notes_column_text=notes_col_text,
+            middle_column_note=middle_col_note,
             primary_insurance_name=self._safe_input_value(self.sel.primary_insurance_name_selector)
             or self._safe_text(self.sel.primary_insurance_name_selector)
             or None,
@@ -629,6 +827,87 @@ class PlaywrightTabBackend:
             last_audit_timestamp=audit_rows[0] if audit_rows else None,
         )
 
+    def read_patient_state(self, patient: TabNoteInput) -> TabState:
+        self._check_session_expired()
+        if self._cached_resolved_state is not None:
+            c_pat, c_date, c_time, c_state = self._cached_resolved_state
+            if (c_pat, c_date, c_time) == (
+                patient.patient,
+                patient.appointment_date,
+                patient.appointment_time,
+            ):
+                self._cached_resolved_state = None
+                return c_state
+
+        name_variants = self._patient_name_variants(patient.patient)
+        in_check = False
+        middle_col_note: str | None = None
+        notes_col_text: str | None = None
+        blk: Any | None = None
+
+        if self.sel.appointment_block_selector or self.sel.notes_slot_selector_template:
+            notes_col_text = self.read_notes_column(patient.appointment_time)
+            blk = self._find_appointment_block(patient)
+            if self.sel.middle_check_column_selector:
+                mid = self.page.locator(self.sel.middle_check_column_selector)
+                if mid.count() > 0:
+                    mid_txt = " ".join((mid.first.inner_text() or "").lower().split())
+                    if blk is None and any(v in mid_txt for v in name_variants):
+                        in_check = True
+                    elif blk is not None and (
+                        any(v in mid_txt for v in name_variants)
+                        or patient.initials.lower() in mid_txt
+                    ):
+                        middle_col_note = self._clean_notes_cell_text(mid.first.inner_text() or "")
+        else:
+            snap = self._read_schedule_grid_snapshot()
+            if snap is not None:
+                exam_idx, _, _, snap_rows = snap
+                tbl = self._schedule_table()
+                for r in snap_rows:
+                    if self._time_matches(r["time"], patient.appointment_time):
+                        notes_col_text = self._clean_notes_cell_text(r["notes_text"] or "")
+                    ex_txt = " ".join((r["exam_text"] or "").lower().split())
+                    if blk is None and tbl is not None and any(v in ex_txt for v in name_variants):
+                        cell = tbl.locator(
+                            f"tr[data-tab-time-row='{r['row_idx']}'] > td[data-tab-vcol='{exam_idx}']"
+                        ).first
+                        links = cell.locator("a:not(.help)")
+                        blk = links.first if links.count() > 0 else cell
+                for r in snap_rows:
+                    mid_txt = " ".join((r["middle_text"] or "").lower().split())
+                    if blk is None and any(v in mid_txt for v in name_variants):
+                        in_check = True
+                        break
+                    if blk is not None and self._time_matches(r["time"], patient.appointment_time):
+                        cleaned_mid = self._clean_notes_cell_text(r["middle_text"] or "")
+                        if cleaned_mid:
+                            middle_col_note = cleaned_mid
+                            break
+
+        if self.supervised_pause_before_save:
+            print(
+                f"[supervised] Exam-column match ({patient.appointment_time}): "
+                f"{'FOUND' if blk is not None else 'NOT FOUND'}"
+            )
+        if blk is None:
+            return TabState(
+                appointment_status="Unknown",
+                notes_column_text=notes_col_text,
+                middle_column_note=middle_col_note,
+                in_check_column=in_check,
+                raw_page_text=self.page.locator("body").inner_text() if self.page.locator("body").count() else "",
+            )
+
+        self._click_and_wait_reload(
+            blk, wait_selector=self._appt_form_wait_selector()
+        )
+        state = self._read_open_appointment_form(
+            notes_col_text=notes_col_text,
+            middle_col_note=middle_col_note,
+            in_check=in_check,
+        )
+
         # Close read-only inspection via "< Back"
         if self.supervised_pause_before_save:
             print(
@@ -648,6 +927,7 @@ class PlaywrightTabBackend:
         self, patient: TabNoteInput, plan: NotePlan, current_state: TabState
     ) -> tuple[bool, DifSentResult]:
         """Open Update Appointment form, write fields, commit, and return (committed, dif_sent)."""
+        self._cached_resolved_state = None
         self._check_session_expired()
         dif_result = DifSentResult()
 
@@ -657,6 +937,53 @@ class PlaywrightTabBackend:
         self._click_and_wait_reload(
             blk, wait_selector=self.sel.update_form_container_selector or None
         )
+
+        # DIF send links MUST run BEFORE form edits (or after save+reopen) — never between edits and finished
+        if plan.send_dif_email or plan.send_dif_text:
+            do_dif = True
+            if self.supervised_pause_before_save:
+                do_dif = self._supervised_confirm(
+                    f"SUPERVISED REVIEW (pre-DIF) for {patient.patient}: "
+                    f"about to click DIF links (email={plan.send_dif_email}, text={plan.send_dif_text}). "
+                    "Inspect the Intake Forms row in Chromium (type 'skip' to skip DIF send on this test)."
+                )
+            if do_dif:
+                def _accept_dif_dialog(dialog: Any) -> None:
+                    try:
+                        dialog.accept()
+                    except Exception:
+                        pass
+
+                self.page.on("dialog", _accept_dif_dialog)
+                try:
+                    if plan.send_dif_email and self.sel.dif_send_email_selector:
+                        loc = self.page.locator(self.sel.dif_send_email_selector)
+                        if loc.count() > 0 and loc.first.is_enabled():
+                            loc.first.click()
+                            dif_result.email = True
+                    if plan.send_dif_text and self.sel.dif_send_text_selector:
+                        loc = self.page.locator(self.sel.dif_send_text_selector)
+                        if loc.count() > 0 and loc.first.is_enabled():
+                            loc.first.click()
+                            dif_result.text = True
+                    if (dif_result.email or dif_result.text) and self._is_http_page():
+                        try:
+                            self.page.wait_for_load_state("domcontentloaded", timeout=5_000)
+                        except Exception:
+                            pass
+                finally:
+                    self.page.remove_listener("dialog", _accept_dif_dialog)
+
+                # If DIF click reloaded back to schedule, reopen the appointment before filling edits
+                if self.sel.update_form_container_selector:
+                    form_loc = self.page.locator(self.sel.update_form_container_selector)
+                    if form_loc.count() == 0 or not form_loc.first.is_visible():
+                        blk = self._find_appointment_block(patient)
+                        if blk is None:
+                            return False, dif_result
+                        self._click_and_wait_reload(
+                            blk, wait_selector=self.sel.update_form_container_selector or None
+                        )
 
         # Write Symptoms & Patient Notes
         if plan.target_symptoms is not None and self.sel.symptoms_textarea_selector:
@@ -674,40 +1001,21 @@ class PlaywrightTabBackend:
 
         # Text preference (§1.3, §2.4, §3.6)
         used_finished = False
-        if plan.set_text_pref and self.sel.text_pref_selector:
+        if plan.set_text_pref and self.sel.text_pref_selector and self.page.locator(self.sel.text_pref_selector).count() > 0:
             self.page.locator(self.sel.text_pref_selector).first.select_option(label="Yes")
-            if plan.text_phone_to_fill and self.sel.text_number_selector:
+            if plan.text_phone_to_fill and self.sel.text_number_selector and self.page.locator(self.sel.text_number_selector).count() > 0:
                 self.page.locator(self.sel.text_number_selector).first.fill(plan.text_phone_to_fill)
-            if self.sel.two_way_text_selector:
+            if self.sel.two_way_text_selector and self.page.locator(self.sel.two_way_text_selector).count() > 0:
                 self.page.locator(self.sel.two_way_text_selector).first.select_option(label="Yes")
             used_finished = True
 
         # Mail preference (§1.3, §2.4): add trailing space to street address to trigger Rev sync
-        if plan.set_mail_pref and self.sel.mail_pref_selector:
+        if plan.set_mail_pref and self.sel.mail_pref_selector and self.page.locator(self.sel.mail_pref_selector).count() > 0:
             self.page.locator(self.sel.mail_pref_selector).first.select_option(label="Yes")
-            if self.sel.street_address_selector:
+            if self.sel.street_address_selector and self.page.locator(self.sel.street_address_selector).count() > 0:
                 addr = self._safe_input_value(self.sel.street_address_selector)
                 self.page.locator(self.sel.street_address_selector).first.fill(addr + " ")
             used_finished = True
-
-        # DIF send links (§1.4 step 6 — NEVER reminder texts!)
-        do_dif = True
-        if self.supervised_pause_before_save and (plan.send_dif_email or plan.send_dif_text):
-            do_dif = self._supervised_confirm(
-                f"SUPERVISED REVIEW (pre-DIF) for {patient.patient}: "
-                f"about to click DIF links (email={plan.send_dif_email}, text={plan.send_dif_text}). "
-                "Inspect the Intake Forms row in Chromium (type 'skip' to skip DIF send on this test)."
-            )
-        if do_dif and plan.send_dif_email and self.sel.dif_send_email_selector:
-            loc = self.page.locator(self.sel.dif_send_email_selector)
-            if loc.count() > 0 and loc.first.is_enabled():
-                loc.first.click()
-                dif_result.email = True
-        if do_dif and plan.send_dif_text and self.sel.dif_send_text_selector:
-            loc = self.page.locator(self.sel.dif_send_text_selector)
-            if loc.count() > 0 and loc.first.is_enabled():
-                loc.first.click()
-                dif_result.text = True
 
         # Commit save: Finished when flag changes or commit_notes_with_finished is set; otherwise "< Back" (§1.3)
         use_finished = bool(
@@ -757,10 +1065,171 @@ class PlaywrightTabBackend:
                 return
         cell.click()
 
+    def _click_notes_slot_target(self, slot: Any) -> None:
+        """Click (e) or existing note link in a Notes-column cell (never (a) or (ck))."""
+        e_link = slot.locator("a:text-is('(e)')")
+        if e_link.count() > 0:
+            click_target = e_link.first
+        else:
+            non_help = [
+                slot.locator("a:not(.help)").nth(i)
+                for i in range(slot.locator("a:not(.help)").count())
+                if (slot.locator("a:not(.help)").nth(i).inner_text() or "").strip().lower()
+                not in {"(a)", "(ck)"}
+            ]
+            click_target = non_help[0] if non_help else slot
+        event_form_wait = self.sel.notes_event_list_selector or self.sel.notes_event_title_selector
+        self._click_and_wait_reload(click_target, wait_selector=event_form_wait or None)
+
+    def _try_save_notes_slot(
+        self,
+        slot: Any,
+        patient: TabNoteInput,
+        note_text: str,
+        slot_time: str,
+        body_text: str = "",
+    ) -> bool:
+        """Attempt EventForm open + save up to 2 times on `slot` (Dec 5 locked-slot guard)."""
+        for _attempt in (1, 2):
+            self._click_notes_slot_target(slot)
+            ev_form = self.page.locator("form[name='EventForm']")
+            if ev_form.count() == 0 or not ev_form.first.is_visible():
+                continue
+
+            if self.supervised_pause_before_save:
+                print("[supervised] EventForm opened: True")
+
+            if self.sel.notes_event_list_selector and self.page.locator(self.sel.notes_event_list_selector).count() > 0:
+                list_loc = self.page.locator(self.sel.notes_event_list_selector).first
+                title_loc = (
+                    self.page.locator(self.sel.notes_event_title_selector).first
+                    if self.sel.notes_event_title_selector
+                    and self.page.locator(self.sel.notes_event_title_selector).count() > 0
+                    else None
+                )
+                title_editable = bool(title_loc and title_loc.is_visible() and title_loc.is_enabled())
+                if list_loc.is_visible() and not title_editable:
+                    list_loc.select_option(label="Other...")
+                    if title_loc and not title_loc.is_visible():
+                        list_loc.dispatch_event("change")
+                    if title_loc:
+                        try:
+                            title_loc.wait_for(state="visible", timeout=5_000)
+                        except Exception:
+                            pass
+
+            if self.sel.notes_event_title_selector and self.page.locator(self.sel.notes_event_title_selector).count() > 0:
+                title_input = self.page.locator(self.sel.notes_event_title_selector).first
+                if not title_input.is_visible() or not title_input.is_enabled():
+                    if self.sel.notes_event_cancel_selector and self.page.locator(self.sel.notes_event_cancel_selector).count() > 0:
+                        self._click_and_wait_reload(
+                            self.page.locator(self.sel.notes_event_cancel_selector).first,
+                            wait_selector=self.sel.schedule_container_selector or None,
+                        )
+                    continue
+                title_input.fill(note_text)
+
+            # §1.3: Bottom large text box MUST stay empty on normal writes; full note ONLY on §3.2 fallback
+            if self.sel.notes_event_body_selector and self.page.locator(self.sel.notes_event_body_selector).count() > 0:
+                self.page.locator(self.sel.notes_event_body_selector).first.fill(body_text)
+
+            if self.supervised_pause_before_save:
+                body_msg = "notes body is empty" if not body_text else f"fallback body len={len(body_text)}"
+                self.pause_callback(
+                    f"SUPERVISED REVIEW (pre-save Notes column) for {patient.patient} @ {slot_time}: "
+                    f"verify eventName={note_text!r} ({len(note_text)} chars <= 50) and {body_msg} before clicking 'save'."
+                )
+
+            if self.sel.notes_event_save_selector and self.page.locator(self.sel.notes_event_save_selector).count() > 0:
+                self._click_and_wait_reload(
+                    self.page.locator(self.sel.notes_event_save_selector).first,
+                    wait_selector=self.sel.schedule_container_selector or None,
+                )
+
+            ev_after = self.page.locator("form[name='EventForm']")
+            if ev_after.count() == 0 or not ev_after.first.is_visible():
+                return True
+
+            if self.sel.notes_event_cancel_selector and self.page.locator(self.sel.notes_event_cancel_selector).count() > 0:
+                self._click_and_wait_reload(
+                    self.page.locator(self.sel.notes_event_cancel_selector).first,
+                    wait_selector=self.sel.schedule_container_selector or None,
+                )
+        return False
+
+    def _cleanup_duplicate_notes_column_entries(
+        self, patient: TabNoteInput, keep_time: str
+    ) -> None:
+        """Keep one N. Notes entry per appointment; remove or mark 'Delete note' on duplicates."""
+        initials = patient.initials
+        own_note_re = re.compile(
+            rf"^(?:\[DIF\]\s+)?{re.escape(initials)}\s+(?:EM|VSP|OOP|SPECTERA|SUPERIOR|DAVIS|METLIFE|VBA|AVESIS|CIGNA|AETNA|UHC|HUMANA|BCBS|ANTHEM)\b",
+            re.IGNORECASE,
+        )
+
+        def _is_duplicate_text(txt: str | None) -> bool:
+            if not txt:
+                return False
+            low = txt.lower()
+            if "delete note" in low:
+                return False
+            return patient.patient.lower() in low or bool(own_note_re.match(txt.strip()))
+
+        def _remove_slot(slot: Any) -> None:
+            self._click_notes_slot_target(slot)
+            ev_form = self.page.locator("form[name='EventForm']")
+            if ev_form.count() == 0 or not ev_form.first.is_visible():
+                return
+            del_loc = (
+                self.page.locator(self.sel.notes_event_delete_selector)
+                if self.sel.notes_event_delete_selector
+                else None
+            )
+            if del_loc is not None and del_loc.count() > 0 and del_loc.first.is_visible() and del_loc.first.is_enabled():
+                self._click_and_wait_reload(
+                    del_loc.first, wait_selector=self.sel.schedule_container_selector or None
+                )
+                return
+            if self.sel.notes_event_title_selector and self.page.locator(self.sel.notes_event_title_selector).count() > 0:
+                self.page.locator(self.sel.notes_event_title_selector).first.fill("Delete note")
+            if self.sel.notes_event_body_selector and self.page.locator(self.sel.notes_event_body_selector).count() > 0:
+                self.page.locator(self.sel.notes_event_body_selector).first.fill("")
+            if self.sel.notes_event_save_selector and self.page.locator(self.sel.notes_event_save_selector).count() > 0:
+                self._click_and_wait_reload(
+                    self.page.locator(self.sel.notes_event_save_selector).first,
+                    wait_selector=self.sel.schedule_container_selector or None,
+                )
+
+        if self.sel.notes_all_slots_selector:
+            all_slots = self.page.locator(self.sel.notes_all_slots_selector)
+            for i in range(all_slots.count()):
+                slot = all_slots.nth(i)
+                s_time = (slot.get_attribute("data-notes-time") or "").strip()
+                if self._time_matches(s_time, keep_time):
+                    continue
+                txt = self._clean_notes_cell_text(slot.inner_text() or "")
+                if _is_duplicate_text(txt):
+                    _remove_slot(slot)
+        elif self._schedule_table() is not None:
+            _, _, notes_col_idx = self._schedule_col_indices()
+            for t_txt, row in self._schedule_time_rows():
+                if self._time_matches(t_txt, keep_time):
+                    continue
+                cell = self._row_cell_at_vcol(row, notes_col_idx)
+                if cell is None:
+                    continue
+                txt = self._clean_notes_cell_text(cell.inner_text() or "")
+                if _is_duplicate_text(txt):
+                    _remove_slot(cell)
+
     def write_notes_column(
-        self, patient: TabNoteInput, note_text: str, slot_time: str
+        self,
+        patient: TabNoteInput,
+        note_text: str,
+        slot_time: str,
+        body_text: str = "",
     ) -> tuple[bool, str | None]:
-        """Write note ONLY to top/title field of Notes-column slot; fallback to next slot if occupied (§1.3, §3.4)."""
+        """Write note to Notes-column slot; retry locked slot twice then adjacent slot below (§1.3, §3.4, Dec 5)."""
         self._check_session_expired()
         initials = patient.initials.lower()
 
@@ -777,6 +1246,7 @@ class PlaywrightTabBackend:
         chosen_slot: Any | None = None
         chosen_grid_time: str | None = None
         notes_col_idx: int | None = None
+        fallback_candidates: list[tuple[str | None, Any]] = []
 
         if self.sel.notes_slot_selector_template:
             slot_sel = self.sel.notes_slot_selector_template.format(time=slot_time)
@@ -785,23 +1255,25 @@ class PlaywrightTabBackend:
                 return False, None
 
             existing = self._clean_notes_cell_text(target_slot.first.inner_text() or "")
-            chosen_slot = target_slot.first
-            if not _is_own_or_empty(existing) and self.sel.notes_all_slots_selector:
+            if self.sel.notes_all_slots_selector:
                 all_slots = self.page.locator(self.sel.notes_all_slots_selector)
                 found_current = False
-                fallback_slot = None
                 for i in range(all_slots.count()):
                     s = all_slots.nth(i)
                     s_time = (s.get_attribute("data-notes-time") or "").strip()
                     if found_current:
                         if not self._clean_notes_cell_text(s.inner_text() or ""):
-                            fallback_slot = s
-                            break
-                    elif s_time == slot_time:
+                            fallback_candidates.append((s_time, s))
+                    elif self._time_matches(s_time, slot_time):
                         found_current = True
-                if fallback_slot is None:
-                    return False, None
-                chosen_slot = fallback_slot
+
+            if _is_own_or_empty(existing):
+                chosen_slot = target_slot.first
+                chosen_grid_time = slot_time
+            elif fallback_candidates:
+                chosen_grid_time, chosen_slot = fallback_candidates.pop(0)
+            else:
+                return False, None
         else:
             _, _, notes_col_idx = self._schedule_col_indices()
             time_rows = self._schedule_time_rows()
@@ -815,74 +1287,45 @@ class PlaywrightTabBackend:
             if chosen_slot is None or target_idx is None:
                 return False, None
 
+            for t_txt, row in time_rows[target_idx + 1 :]:
+                candidate = self._row_cell_at_vcol(row, notes_col_idx)
+                if candidate is not None and self._clean_notes_cell_text(candidate.inner_text() or "") is None:
+                    fallback_candidates.append((t_txt, candidate))
+
             existing = self._clean_notes_cell_text(chosen_slot.inner_text() or "")
             if not _is_own_or_empty(existing):
-                fallback_slot = None
-                for t_txt, row in time_rows[target_idx + 1 :]:
-                    candidate = self._row_cell_at_vcol(row, notes_col_idx)
-                    if candidate is not None and self._clean_notes_cell_text(candidate.inner_text() or "") is None:
-                        fallback_slot = candidate
-                        chosen_grid_time = t_txt
-                        break
-                if fallback_slot is None:
+                if fallback_candidates:
+                    chosen_grid_time, chosen_slot = fallback_candidates.pop(0)
+                else:
                     return False, None
-                chosen_slot = fallback_slot
 
-        # Click (e) / existing note link and wait for EventForm to appear
-        event_form_wait = self.sel.notes_event_list_selector or self.sel.notes_event_title_selector
-        e_link = chosen_slot.locator("a:text-is('(e)')")
-        if e_link.count() > 0:
-            click_target = e_link.first
-        else:
-            non_help = [
-                chosen_slot.locator("a:not(.help)").nth(i)
-                for i in range(chosen_slot.locator("a:not(.help)").count())
-                if (chosen_slot.locator("a:not(.help)").nth(i).inner_text() or "").strip().lower() not in {"(a)", "(ck)"}
-            ]
-            click_target = non_help[0] if non_help else chosen_slot
-        self._click_and_wait_reload(click_target, wait_selector=event_form_wait or None)
+        saved = self._try_save_notes_slot(
+            chosen_slot, patient, note_text, chosen_grid_time or slot_time, body_text=body_text
+        )
+        if not saved and fallback_candidates:
+            # Locked slot after 2 attempts -> try adjacent empty slot directly below (Dec 5)
+            fb_time, fb_slot = fallback_candidates[0]
+            saved = self._try_save_notes_slot(
+                fb_slot, patient, note_text, fb_time or slot_time, body_text=body_text
+            )
+            if saved:
+                chosen_slot = fb_slot
+                chosen_grid_time = fb_time
 
-        if self.supervised_pause_before_save:
-            has_ev_form = bool(
-                self.page.locator("form[name='EventForm']").count() > 0
-                and self.page.locator("form[name='EventForm']").first.is_visible()
-            )
-            print(f"[supervised] EventForm opened: {has_ev_form}")
+        if not saved:
+            return False, None
 
-        if self.sel.notes_event_list_selector and self.page.locator(self.sel.notes_event_list_selector).count() > 0:
-            list_loc = self.page.locator(self.sel.notes_event_list_selector).first
-            title_loc = (
-                self.page.locator(self.sel.notes_event_title_selector).first
-                if self.sel.notes_event_title_selector
-                and self.page.locator(self.sel.notes_event_title_selector).count() > 0
-                else None
-            )
-            title_editable = bool(title_loc and title_loc.is_visible() and title_loc.is_enabled())
-            if list_loc.is_visible() and not title_editable:
-                list_loc.select_option(label="Other...")
-                if title_loc and not title_loc.is_visible():
-                    list_loc.dispatch_event("change")
-                if title_loc:
-                    title_loc.wait_for(state="visible", timeout=5_000)
-        if self.sel.notes_event_title_selector:
-            self.page.locator(self.sel.notes_event_title_selector).first.fill(note_text)
-        # §1.3: Bottom large text box MUST stay empty
-        if self.sel.notes_event_body_selector and self.page.locator(self.sel.notes_event_body_selector).count() > 0:
-            self.page.locator(self.sel.notes_event_body_selector).first.fill("")
-        if self.supervised_pause_before_save:
-            self.pause_callback(
-                f"SUPERVISED REVIEW (pre-save Notes column) for {patient.patient} @ {slot_time}: "
-                f"verify eventName={note_text!r} ({len(note_text)} chars <= 50) and notes body is empty before clicking 'save'."
-            )
-        if self.sel.notes_event_save_selector:
-            self._click_and_wait_reload(
-                self.page.locator(self.sel.notes_event_save_selector).first,
-                wait_selector=self.sel.schedule_container_selector or None,
+        if not body_text:
+            self._cleanup_duplicate_notes_column_entries(
+                patient, chosen_grid_time or slot_time
             )
 
         if chosen_grid_time is not None and notes_col_idx is not None:
             refreshed = self._find_schedule_cell(chosen_grid_time, notes_col_idx)
             read_back = self._clean_notes_cell_text(refreshed.inner_text() or "") if refreshed else None
+        elif self.sel.notes_slot_selector_template and chosen_grid_time is not None:
+            fb_loc = self.page.locator(self.sel.notes_slot_selector_template.format(time=chosen_grid_time))
+            read_back = self._clean_notes_cell_text(fb_loc.first.inner_text() or "") if fb_loc.count() > 0 else None
         else:
             read_back = self._clean_notes_cell_text(chosen_slot.inner_text() or "")
         return (read_back == note_text), read_back
@@ -909,6 +1352,23 @@ class TabNotesBatchRunner:
     def process_patient(self, inp: TabNoteInput) -> TabNoteOutput:
         start = time.monotonic()
         self.backend.navigate_to_date(inp.appointment_date)
+
+        # Pipeline bridge: resolve appointment_time + exam_type from TAB schedule (name + DOB)
+        if (not inp.appointment_time or not inp.exam_type) and hasattr(
+            self.backend, "resolve_schedule_match"
+        ):
+            ok, err_reason = self.backend.resolve_schedule_match(inp)
+            if not ok:
+                out = TabNoteOutput(
+                    patient=inp.patient,
+                    appointment_date=inp.appointment_date,
+                    appointment_time=inp.appointment_time,
+                    status="needs_review",
+                    warnings=[err_reason or "Schedule match failed"],
+                )
+                self._log(inp, TabState(appointment_status="Unknown"), out, start)
+                return out
+
         before_state = self.backend.read_patient_state(inp)
 
         plan = build_note_plan(inp, live_tab=before_state)
@@ -1042,15 +1502,16 @@ class TabNotesBatchRunner:
                 out.raw_page_text = after_state.raw_page_text
         else:
             # §3.2 Known Update Appointment form-save bug -> Notes-column fallback!
-            # Do NOT retry the form save in a loop.
-            fallback_text = plan.target_notes_column or (
-                (plan.target_symptoms or "").splitlines()[0][:50] if plan.target_symptoms else None
-            )
+            # Do NOT retry the form save in a loop; put full note in EventForm bottom textarea[name='notes'].
+            fallback_title = (
+                plan.target_notes_column or f"{inp.initials} benefits note"
+            )[:50]
+            fallback_body = plan.target_symptoms or plan.target_patient_notes or ""
             notes_written = False
             notes_after = after_state.notes_column_text
-            if fallback_text:
+            if fallback_body:
                 notes_written, notes_after = self.backend.write_notes_column(
-                    inp, fallback_text, slot_time
+                    inp, fallback_title, slot_time, body_text=fallback_body
                 )
 
             actions.notes_column_written = notes_written

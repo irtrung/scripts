@@ -59,10 +59,11 @@ class _OfflineDemoBackend:
         return True, DifSentResult(email=plan.send_dif_email, text=plan.send_dif_text)
 
     def write_notes_column(
-        self, patient: TabNoteInput, note_text: str, slot_time: str
+        self, patient: TabNoteInput, note_text: str, slot_time: str, body_text: str = ""
     ) -> tuple[bool, str | None]:
         self._notes_col[slot_time] = note_text
         self._states[patient.patient].notes_column_text = note_text
+        self._states[patient.patient].notes_column_body = body_text or None
         return True, note_text
 
     def read_notes_column(self, slot_time: str) -> str | None:
@@ -195,6 +196,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Read live TAB state and print Current vs. Planned diff without saving anything.",
     )
+    parser.add_argument(
+        "--date",
+        default="",
+        help="Override appointment_date (YYYY-MM-DD) for all loaded records (keeps verification_date as-is).",
+    )
     return parser
 
 
@@ -262,6 +268,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     patients = load_inputs(args.input)
+    if args.date.strip():
+        for p in patients:
+            p.appointment_date = args.date.strip()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_path = Path(args.output or f"runs/tab_results_{ts}.json")
     log_path = Path(args.log_file or f"runs/tab_run_{ts}.jsonl")

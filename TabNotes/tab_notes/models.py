@@ -10,12 +10,13 @@ from typing import Any
 class VerificationRecord:
     """Consumed from EyeMed (§4.1) or Assignment/VSP (§4.1) verifier output."""
 
-    status: str  # eligible | not_eligible | not_found | needs_review | none
+    status: str  # eligible | not_eligible | not_found | materials_only | need_id | needs_review | none
     carrier: str | None = None
     appointment_note: str | None = None
     notes_column_note: str | None = None
     tab_status: str | None = None  # Approved | Declined | Pending | None
     source: str | None = None  # eyemed | vcp | eyefinity_fallback | None
+    materials_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -25,10 +26,13 @@ class VerificationRecord:
 class TabState:
     """Live or pre-read state of a patient's TAB appointment (§1.3 & §4.1)."""
 
-    appointment_status: str = "Confirmed"  # Confirmed | Active | Completed | ...
+    appointment_status: str = "Confirmed"  # Confirmed | Active | Complete | Completed | ...
+    birth_date: str | None = None
     symptoms_text: str = ""
     patient_notes_text: str = ""
     notes_column_text: str | None = None
+    notes_column_body: str | None = None
+    middle_column_note: str | None = None
     primary_insurance_name: str | None = None
     member_number: str | None = None
     group_number: str | None = None
@@ -90,10 +94,13 @@ class NsRsFlag:
 class PatientFlags:
     rev_duplicate: bool = False
     duplicate_file_names: list[str] = field(default_factory=list)
-    id_mismatch: bool = False
+    id_mismatch: bool = False  # Deprecated no-op (Dec 4-5: ID mismatch produces no note/flag)
     tab_member_id: str | None = None
     portal_member_id: str | None = None
-    out_of_state_address: bool = False
+    check_dob_copay: bool = False  # Name/DOB/benefits/copay mismatch -> 'Check DOB, copay.' in N. Notes
+    out_of_state_address: bool = False  # Deprecated no-op (Dec 10: flag dropped completely)
+    eyemed_checked: bool = False  # Dec 14 gate: EyeMed name/DOB check ran before VSP need_id/not_found
+    materials_only: bool = False  # Dec 11: EM materials-only exam not covered
     lee: str | None = None
     needs_lee_check: bool = False
     together_group: list[str] | None = None
@@ -118,8 +125,8 @@ class TabNoteInput:
     patient: str  # "Last, First" as in TAB
     dob: str  # YYYY-MM-DD
     appointment_date: str  # YYYY-MM-DD
-    appointment_time: str  # HH:MM AM/PM
-    exam_type: str  # NP | EP (anything else skipped per §1.4 step 1)
+    appointment_time: str = ""  # HH:MM AM/PM (optional on flat portal JSON; resolved via TAB schedule)
+    exam_type: str = ""  # NP | EP (optional on flat portal JSON; resolved via TAB schedule)
     verification: VerificationRecord | None = None
     tab_state: TabState | None = None
     flags: PatientFlags = field(default_factory=PatientFlags)

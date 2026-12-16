@@ -4,6 +4,16 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-16 / 2026-12-15)
+- **TAB Notes rule alignment, pipeline bridge, performance & live verification (`TabNotes/`):**
+  - Updated `TabNotes/tab_notes/note_engine.py`, `models.py`, and `SPEC.md` for Dec 4–14 Muse rules:
+    - Fixed `Complete` status guard (`{"complete", "completed", "checked out"}` + `not has_finished_button`) on same-day cancels.
+    - Deprecated `out_of_state_address` and `id_mismatch` to no-ops (no note, flag, or `Check DOB, copay.`; `Check DOB, copay.` gated to `check_dob_copay`).
+    - Placed `LEE` in `notes_column_note` only (never `appointment_note`).
+    - Added EM `materials_only` support (never forces `cashPatient = Yes`) and Dec 14 EyeMed-check gate (`eyemed_checked` / `EM not found`) before VSP `need_id` / `not_found`.
+    - Added validator checks rejecting `Auth` on VSP, plan names on single-plan EM notes, and portal explanatory sentences.
+  - Hardened `TabNotes/tab_notes/runner.py` & `selectors.py`: DIF clicks run before any form edits (with dialog handling + reopen on reload), §3.2 form-save fallback writes full note to `EventForm` bottom `textarea[name="notes"]`, locked `N. Notes` slot retries twice then falls back to adjacent slot below, duplicate `N. Notes` cleanup + stray middle-column note migration.
+  - Added flat `Eyemed` / `Assignment` JSON ingestion (`io_loader.py`), `--date YYYY-MM-DD` override (`run_tab_notes.py`), and `resolve_schedule_match` (`name + DOB` schedule bridge, emitting `needs_review` on missing/ambiguous matches) using a single-IPC schedule snapshot + cached resolved state.
+  - Verified `36/36` offline unit + Playwright DOM tests passing, `--dry-run-demo` (`4/4`), 22-patient `--dry-run-live` against flat `Assignment` output, and live `--supervised` write on an `eligible`/`Approved` EyeMed patient (`insStatus='Approved'`, `cashPatient='Yes'`, `finished` + `EventForm save` read-back verified).
 - **EyeMed cross-check & rule updates (`Eyemed/`):**
   - Updated `eyemed_verifier/formatter.py` and `Eyemed/SPEC.md`:
     - Multi-plan format: `MM/DD/YY <N> EM plans.` header line, one plan per line starting `EM <trimmed name> ... ID <id>.` (lower exam copay first, labels trimmed only when needed to stay `<= 100` chars, single trailing `-D` on the last line); Notes column uses the lower-copay eligible plan's Optos (`< $39`) + CLE.
@@ -65,7 +75,7 @@
 
 ## Open Items / Next Steps (Office PC)
 1. Confirm the Task Scheduler job runs cleanly (Last Run Result 0) and that a real new booking sends `NEW MM/DD`.
-2. Optional spot-check for `TabNotes`: run `--supervised` once on an `eligible`/`Approved` patient (to observe `insStatus=APPROVE` + `cashPatient=Yes` on `finished`) and once on an `Incomplete` NP appointment (to observe the live `Send Email Reminder` click).
+2. `TabNotes` is ready for live use; optional spot-check: run `--supervised` once on an `Incomplete` NP appointment to observe the live `Send Email Reminder` click.
 3. Live-test vault autofill for CL_Trials (Luna) and Claims (VCP/Rev) on first real runs; 2FA still needs manual input. Claims does not autofill EyeMed yet.
 
 ## Open Items / Next Steps (Mac)

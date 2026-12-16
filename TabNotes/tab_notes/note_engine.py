@@ -65,6 +65,21 @@ ALLOWED_UPPER_TOKENS = {
     "DAVIS", "METLIFE", "VBA", "AVESIS", "UHC", "BCBS", "AETNA", "CIGNA", "HUMANA",
 }
 
+SINGLE_PLAN_EM_VALID_NEXT_RE = re.compile(
+    r"^\d{1,2}/\d{1,2}/\d{2}\s+EM\s+(?:"
+    r"E(?:\d|/)|Optos\b|CLE\b|F(?:\d|/)|SV(?:\d|/)|CLS(?:\d|%)|"
+    r"not\s+eligible\b|not\s+found\b|exam\b|materials\b|eligible\b|"
+    r"need\b|pending\b|OOP\b|Medical\b|ID\b)",
+    re.IGNORECASE,
+)
+
+PORTAL_EXPLANATORY_SENTENCE_RE = re.compile(
+    r"\b(?:member is eligible|patient is eligible|benefits are available|"
+    r"copay applies|subject to eligibility|please verify|coverage includes|"
+    r"this benefit provides|covered in full after)\b",
+    re.IGNORECASE,
+)
+
 
 def format_mmddyy(iso_or_date: str | date) -> str:
     """Format a date as MM/DD/YY (e.g. '12/01/26')."""
@@ -131,12 +146,26 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
             errors.append("appointment_note contains non-ASCII characters (§2.1)")
         if has_disallowed_all_caps(appt_note):
             errors.append("appointment_note contains all-caps prose (§2.1)")
+        if PORTAL_EXPLANATORY_SENTENCE_RE.search(appt_note):
+            errors.append("appointment_note contains portal explanatory sentence (Dec 12 rule)")
+        is_vsp_carrier = bool((verif.carrier or "").strip().upper().startswith("VSP"))
+        non_empty_lines = [ln.strip() for ln in appt_note.splitlines() if ln.strip()]
+        if len(non_empty_lines) == 1 and re.match(
+            r"^\d{1,2}/\d{1,2}/\d{2}\s+EM\s+", non_empty_lines[0], re.IGNORECASE
+        ):
+            if not SINGLE_PLAN_EM_VALID_NEXT_RE.match(non_empty_lines[0]):
+                errors.append(
+                    "Single-plan EM appointment_note must not include plan name (Dec 12 rule)"
+                )
         for idx, line in enumerate(appt_note.splitlines(), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
             if not stripped.endswith("-D"):
                 errors.append(f"appointment_note line {idx} missing trailing ' -D' (§2.1)")
+            is_vsp_line = bool(re.match(r"^\d{1,2}/\d{1,2}/\d{2}\s+VSP\b", stripped, re.IGNORECASE))
+            if (is_vsp_carrier or is_vsp_line) and re.search(r"\bAuth\b", stripped, re.IGNORECASE):
+                errors.append(f"VSP appointment_note line {idx} must not contain 'Auth' (§2.1)")
             if len(stripped) > TEXT_BOX_LINE_CAP:
                 warnings.append(
                     f"appointment_note line {idx} is {len(stripped)} chars (TAB cap {TEXT_BOX_LINE_CAP})"
@@ -398,6 +427,25 @@ def _apply_note_lifecycle(
     return "\n".join(out_lines), replaced_old, removed_old
 
 
+def _is_completed_status(tab: TabState) -> bool:
+    return (
+        tab.appointment_status.strip().lower() in {"complete", "completed", "checked out"}
+        or not tab.has_finished_button
+    )
+
+
+def _has_eyemed_gate_passed(verif: VerificationRecord | None, flags: PatientFlags) -> bool:
+    """Dec 14 gate: EyeMed name/DOB check ran before concluding VSP need_id / not_found."""
+    if flags.eyemed_checked:
+        return True
+    if verif:
+        if verif.source == "eyemed":
+            return True
+        if "em not found" in (verif.appointment_note or "").lower():
+            return True
+    return False
+
+
 def _already_has_practice_note(text: str) -> bool:
     for line in text.splitlines():
         if DATED_BENEFITS_LINE_RE.match(line.strip()):
@@ -435,12 +483,11 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
     plan.alerts.extend(detect_alert_phrases(tab, inp.patient, inp.appointment_time))
 
     # 4. Collect flags for output record (§4.2)
-    if flags.id_mismatch:
-        plan.flags.append("id_mismatch")
+    # Note: id_mismatch (Dec 4-5) and out_of_state_address (Dec 10) emit no flag or note anywhere.
+    if flags.check_dob_copay:
+        plan.flags.append("check_dob_copay")
     if flags.rev_duplicate:
         plan.flags.append("rev_duplicate")
-    if flags.out_of_state_address:
-        plan.flags.append("out_of_state_address")
     if flags.needs_lee_check:
         plan.flags.append("needs_lee_check")
 
@@ -475,7 +522,7 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
             plan.target_notes_column = col_note
             plan.notes_column_slot_override = _notes_col_slot_for_cancel(inp.appointment_date)
             plan.alerts.append(col_note)
-            if tab.appointment_status.strip().lower() in {"completed", "checked out"}:
+            if _is_completed_status(tab):
                 plan.should_edit_tab = False
                 plan.skip_reason = "completed"
                 plan.note_for_clinical_record = top_line
@@ -524,6 +571,19 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
             plan.should_edit_tab = False
             return plan
 
+        # Dec 14 gate: non-EM need_id / not_found requires EyeMed name/DOB check unless OOP confirmed
+        if (
+            verif.status in {"need_id", "not_found"}
+            and not _is_eyemed_plan(tab, verif)
+            and not _is_oop_confirmed(tab, flags)
+            and not _has_eyemed_gate_passed(verif, flags)
+        ):
+            plan.needs_review_reason = (
+                f"EyeMed name/DOB check required before concluding {verif.status} (Dec 14 gate)"
+            )
+            plan.should_edit_tab = False
+            return plan
+
         errors, warnings = validate_verification_notes(verif)
         plan.warnings.extend(warnings)
         if errors:
@@ -539,20 +599,26 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         base_appt_lines = [ln.strip() for ln in verif.appointment_note.strip().splitlines() if ln.strip()]
         base_col_note = (verif.notes_column_note or "").strip() or None
         is_benefits_update = True
+        is_materials_only = (
+            (verif.status == "materials_only") or verif.materials_only or flags.materials_only
+        )
+        if verif.status == "need_id":
+            is_need_id_case = True
 
-        # Status & "Will patient be using insurance?" (§2.4 & §3.23)
-        if verif.status == "eligible":
+        # Status & "Will patient be using insurance?" (§2.4, §3.23, Dec 11 materials-only)
+        if is_materials_only:
+            # Exam isn't covered on materials-only plans -> never force cashPatient='Yes'
+            plan.target_insurance_status = verif.tab_status
+            if _is_oop_confirmed(tab, flags):
+                plan.target_will_use_insurance = "No"
+        elif verif.status == "eligible":
             plan.target_insurance_status = verif.tab_status or "Approved"
             plan.target_will_use_insurance = "Yes"
         elif verif.status == "not_eligible":
             plan.target_insurance_status = verif.tab_status or "Declined"
-            if flags.lee:
-                if base_col_note and flags.lee not in base_col_note:
-                    base_col_note = f"{base_col_note.rstrip('.')} . {flags.lee.rstrip('.')}.".replace(" . ", ". ")
-                if base_appt_lines and flags.lee not in base_appt_lines[0]:
-                    base_appt_lines[0] = base_appt_lines[0].replace(
-                        " -D", f" {flags.lee.rstrip('.')}. -D"
-                    )
+            if flags.lee and base_col_note and flags.lee not in base_col_note:
+                # LEE goes in the Notes-column note only, never in appointment_note
+                base_col_note = f"{base_col_note.rstrip('.')} . {flags.lee.rstrip('.')}.".replace(" . ", ". ")
         elif verif.status == "not_found":
             # §2.2.8: Leave status as-is
             pass
@@ -562,6 +628,12 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         if _is_vsp_plan(tab, verif):
             found_id = hunt_vsp_member_id(tab)
             if found_id is None:
+                if not _is_oop_confirmed(tab, flags) and not _has_eyemed_gate_passed(verif, flags):
+                    plan.needs_review_reason = (
+                        "EyeMed name/DOB check required before writing VSP need ID (Dec 14 gate)"
+                    )
+                    plan.should_edit_tab = False
+                    return plan
                 # §2.2.9 & §3.8: VSP with no ID anywhere -> VSP need ID
                 base_appt_lines = [f"{verif_date_str} VSP need ID. -D"]
                 base_col_note = f"{inp.initials} VSP need ID."
@@ -623,10 +695,8 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         # Remove stale Rev duplicate? if fixed (§2.2.16)
         if not flags.rev_duplicate:
             col = _strip_rev_duplicate(col)
-        if flags.id_mismatch and "Check DOB, copay." not in col:
+        if flags.check_dob_copay and "Check DOB, copay." not in col:
             col = f"{col.rstrip('.')}. Check DOB, copay."
-        if flags.out_of_state_address and "Out-of-state address" not in col:
-            col = f"{col.rstrip('.')}. Out-of-state address."
         if flags.rev_duplicate:
             col = _append_rev_duplicate(col)
         if with_frag:
@@ -641,6 +711,9 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
                 f"Final notes_column_note is {len(col)} chars (TAB cap {NOTES_COLUMN_CAP}): {col!r}"
             )
         plan.target_notes_column = col
+    elif tab.middle_column_note and not tab.in_check_column and plan.target_notes_column is None:
+        # Migrate stray middle-column note to N. Notes (§1.2)
+        plan.target_notes_column = tab.middle_column_note.strip()[:NOTES_COLUMN_CAP]
 
     # 10. Check if already Approved with practice-format note in BOTH boxes (§2.3 & §3.21)
     both_have_practice_note = (
@@ -680,8 +753,6 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
     )
 
     pat_top_lines = list(all_top_lines)
-    if flags.out_of_state_address:
-        pat_top_lines.append("Out-of-state address. -D")
 
     pat_text, pat_replaced, pat_removed = _apply_note_lifecycle(
         tab.patient_notes_text,
@@ -707,10 +778,7 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
     plan.old_note_removed = sym_removed or pat_removed
 
     # 12. Completed / checked-out appointment check (§3.1) — MUST NOT edit TAB
-    if (
-        tab.appointment_status.strip().lower() in {"completed", "checked out"}
-        or not tab.has_finished_button
-    ):
+    if _is_completed_status(tab):
         plan.should_edit_tab = False
         plan.skip_reason = "completed"
         plan.note_for_clinical_record = "\n".join(all_top_lines)

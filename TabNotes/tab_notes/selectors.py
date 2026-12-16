@@ -63,6 +63,8 @@ class TabSelectors:
     # §1.3 Update Appointment form fields (confirmed via task-127 & task-213)
     update_form_container_selector: str = "form[name='scheduleForm'][action*='appt/edit']"
     appointment_status_selector: str = "tr:has(> td:text-is('Status:')) > td:nth-child(2)"
+    birth_date_selector: str = "input[name='birthDate']"
+    app_type_selector: str = "select[name='appType']"
     symptoms_textarea_selector: str = "textarea[name='reason']"
     patient_notes_textarea_selector: str = "textarea[name='notes']"
     primary_insurance_name_selector: str = "input[name='primeInsName']"
@@ -107,8 +109,12 @@ class TabSelectors:
     notes_all_slots_selector: str = ""
     notes_event_list_selector: str = "form[name='EventForm'] select[name='eventList']"
     notes_event_title_selector: str = "form[name='EventForm'] input[name='eventName']"
-    notes_event_body_selector: str = "form[name='EventForm'] textarea[name='notes']"  # MUST stay empty (§1.3)
+    notes_event_body_selector: str = "form[name='EventForm'] textarea[name='notes']"  # Empty on normal writes; full note on §3.2 fallback
     notes_event_save_selector: str = "form[name='EventForm'] input[type='submit'][value='save']"
+    notes_event_delete_selector: str = (
+        "form[name='EventForm'] input[type='button'][value*='delete' i], "
+        "form[name='EventForm'] input[type='submit'][value*='delete' i]"
+    )
     notes_event_cancel_selector: str = "form[name='EventForm'] input[type='button'][value='< back']"
 
 
