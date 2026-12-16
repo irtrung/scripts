@@ -778,7 +778,7 @@ class AssignmentBatchRunner:
             return "Completed"
         if low in {"incomplete"}:
             return "Incomplete"
-        if low in {"pending", "in progress", "submitted", "processing"}:
+        if low in {"pending", "in process", "in progress", "submitted", "processing", "queued"}:
             return "Pending"
         return raw_status.strip() or "Pending"
 
@@ -1311,9 +1311,27 @@ class PlaywrightVcpBackend:
 
     def submit_search(self, payload: VcpSubmissionPayload) -> VcpSubmissionInfo:
         self._check_session_valid()
+        dismiss_loc = self._find_locator(".ui-dialog-titlebar-close, input#close")
+        for i in range(dismiss_loc.count()):
+            el = dismiss_loc.nth(i)
+            try:
+                if el.is_visible() and el.is_enabled():
+                    el.click()
+                    self._wait_for_overlay_hidden(timeout_sec=5.0)
+            except Exception:
+                continue
         self._wait_for_overlay_hidden(timeout_sec=20.0)
         if self.selectors.new_request_nav_selector:
-            self._find_locator(self.selectors.new_request_nav_selector).first.click()
+            try:
+                self._find_locator(self.selectors.new_request_nav_selector).first.click(timeout=5000)
+            except Exception:
+                if "luxotticavisioncareportal.com" in (getattr(self.page, "url", "") or "").lower():
+                    self.page.goto(
+                        "https://luxotticavisioncareportal.com/luxvisioncare/membersearch.emvc",
+                        wait_until="domcontentloaded",
+                    )
+                else:
+                    raise
             self._wait_for_settle()
             self._check_session_valid()
 
@@ -1754,7 +1772,7 @@ class PlaywrightVcpBackend:
                 ).lower()
             except Exception:
                 detail_text_low = ""
-            if "member was not found with the information provided" in detail_text_low:
+            if "member was not found" in detail_text_low:
                 return []
 
             # Wait briefly for async lens pricing spinner (#category-0LoadText) if present (§2.5)

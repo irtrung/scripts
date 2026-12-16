@@ -110,7 +110,7 @@ class VcpSelectors:
 
     # Status label mapping in Submitted Requests
     completed_status_labels: tuple[str, ...] = ("completed", "complete")
-    pending_status_labels: tuple[str, ...] = ("pending", "in progress", "submitted", "processing")
+    pending_status_labels: tuple[str, ...] = ("pending", "in process", "in progress", "submitted", "processing", "queued")
     incomplete_status_labels: tuple[str, ...] = ("incomplete",)
 
     # Confirmed §2.5 Completed VCP Eligibility Detail selectors (`#benefitDetailsModel`)

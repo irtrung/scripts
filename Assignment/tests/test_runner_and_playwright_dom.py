@@ -483,6 +483,22 @@ class TestBatchRunnerAsyncAndGotchas(unittest.TestCase):
         )
         res_rw = runner_rw.run_batch([p_existing])[0]
         self.assertEqual(len(vcp.submitted_payloads), 0)
+        # Simulate "In Process" status label returned by live VCP
+        self.assertEqual(AssignmentBatchRunner._normalize_request_status("In Process"), "Pending")
+        vcp_inproc = FakeVcpBackend()
+        vcp_inproc.status_schedule_by_id["REQ-1"] = ["In Process"]
+        runner_ip = AssignmentBatchRunner(
+            vcp_inproc,
+            verification_date=VERIF_DATE,
+            poll_interval_sec=0.0,
+            poll_timeout_sec=0.0,
+            max_poll_attempts=1,
+            sleep_fn=lambda _: None,
+        )
+        res_ip = runner_ip.run_batch(
+            [PatientInput(first_name="Alex", last_name="Rivera", dob=date(1995, 11, 8), carrier="MetLife", ssn_last4="5544")]
+        )[0]
+        self.assertEqual(res_ip.status, "pending")
         self.assertEqual(res_rw.status, "eligible")
 
     def test_multiword_last_name_and_placeholder_zeros_member_id_override(self) -> None:
@@ -1218,7 +1234,7 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
     function showNf() {
       document.getElementById('benefitDetailsModel').style.display = 'block';
       document.getElementById('benefitDetailsModel').innerHTML = `
-        <div id="MainContent_tableDetailFooter">Member was not found with the information provided.</div>
+        <div id="MainContent_tableDetailFooter">Member was not found using information provided.</div>
       `;
     }
   </script>
