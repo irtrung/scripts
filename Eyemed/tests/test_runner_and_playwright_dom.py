@@ -160,8 +160,8 @@ class TestBatchRunnerEdgeCases(unittest.TestCase):
         self.assertNotIn("id_mismatch", res.flags)
         self.assertEqual(res.notes_column_note, "TT EM 10. CLE 0/0.")
 
-    def test_two_letter_empty_retries_full_name_and_flags_id_mismatch(self) -> None:
-        """Covers §3.8 (2-letter empty -> full name retry) & §3.9 (TAB vs portal ID mismatch)."""
+    def test_two_letter_empty_retries_full_name_and_no_id_mismatch_flag(self) -> None:
+        """Covers §3.8 (2-letter empty -> full name retry) & §3.9 (no id_mismatch flag)."""
         backend = FakePortalBackend()
         dob = date(1980, 10, 5)
         patient = PatientInput(
@@ -189,14 +189,8 @@ class TestBatchRunnerEdgeCases(unittest.TestCase):
         runner = VerificationBatchRunner(backend, verification_date=VERIF_DATE)
         res = runner.run_batch([patient])[0]
         self.assertEqual(res.status, "eligible")
-        self.assertIn("id_mismatch", res.flags)
-        self.assertEqual(
-            res.id_mismatch_detail,
-            {
-                "tab_member_id": "OLD_TAB_ID_999",
-                "portal_member_ids": ["PORTAL_NEW_ID_111"],
-            },
-        )
+        self.assertNotIn("id_mismatch", res.flags)
+        self.assertIsNone(res.id_mismatch_detail)
         self.assertIn("ID PORTAL_NEW_ID_111.", res.appointment_note or "")
         self.assertEqual(
             [c[0] for c in backend.search_calls],
@@ -737,8 +731,9 @@ class TestPlaywrightDomBackendOffline(unittest.TestCase):
             self.assertEqual(len(res.plans), 2)
             self.assertEqual(
                 res.appointment_note,
-                "12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. Medical (diabetic) exam covered. ID 12345678903. -D\n"
-                "Harbor Access Plan exam eligible 11/28/27. CLE 0/0. F/CLS130. SV10. ID 12345678904. -D",
+                "12/01/26 2 EM plans.\n"
+                "EM Northgate E20. CLE 55/90%. F35% off retail. SV50. Medical (diabetic) exam covered. ID 12345678903.\n"
+                "EM Harbor Access Plan exam eligible 11/28/27. CLE 0/0. F/CLS130. SV10. ID 12345678904. -D",
             )
             self.assertEqual(res.notes_column_note, "ML EM 20. CLE 55/90%.")
 

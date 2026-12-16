@@ -4,7 +4,7 @@
 
 - **Scope: EyeMed plans only.** This spec covers verification of EyeMed vision plans on the EyeMed provider portal. It does NOT cover Aetna (separate portal page), assignment plans (VSP, Spectera, Superior, Davis, MetLife — filed/verified through the Luxottica Vision Care Portal), or the VSP Eyefinity fallback.
 - **Read-only verification.** The script verifies benefits and outputs note text. It does NOT file claims, place orders, send texts, or write anything into Total Recall (TAB) — TAB note entry stays a human step.
-- **Routing note (input filtering):** a patient whose TAB record says Aetna is still checked on the EyeMed portal first — if EyeMed pulls them up by name/DOB, it is EyeMed. Only if EyeMed finds nothing is it Aetna, and that patient is OUT of scope for this script (route to the Aetna flow, do not label the result EM). Humana Vision, Anthem Blue View, and Microsoft General ARE EyeMed plans — label EM.
+- **Routing note (input filtering):** a patient whose TAB record says Aetna or Cigna is still checked on the EyeMed portal first (by name/DOB) — if EyeMed pulls them up, it is EyeMed (label `EM`). Only if EyeMed finds nothing is it out of scope (`route_to_aetna` or `route_to_cigna` with `carrier_label: "Cigna"` — label just `"Cigna"`, never the full plan name, and do not label `EM`). Humana Vision, Anthem Blue View, and Microsoft General ARE EyeMed plans — label `EM`.
 - **Credentials:** never hardcode usernames, passwords, or 2FA secrets in code, config, logs, or screenshots. Credentials come from the secure vault / operator handoff at runtime. The script must pause for manual sign-in when the portal presents a login or 2FA challenge (see §1.2).
 - **Test data only until the first supervised live run.** All development and testing uses the fake/dummy patients in §4.4. No real patient names, DOBs, member IDs, or phone numbers in code, tests, fixtures, or the repo.
 - **One patient at a time, human pace.** Sequential processing only, one signed-in session, no parallel sessions or concurrent logins. Do not hammer sign-in: at most one fresh re-sign-in after a failure (see §3.1), then stop and report.
@@ -31,7 +31,7 @@
    - **Name/DOB search (default tab):** `#lastName`, `#firstName`, `#dob`, `#dateOfService`, submit `input[name='_eventId_search']`.
    - **Member ID Search tab:** `a[href*='searchType=MEMBERID']` (`"Member ID Search"`, `execution=e1s2`), inputs `#memberId`, `#dateOfService`, submit `input[name='_eventId_search']`.
    - **Post-search Spring Web Flow states:** A single-match search may land directly on `<h1>Member Details</h1>` (`table.info-table` for member/plan metadata + `table#related-members.rows-table` for related members/plans), while multi-row searches show `table.rows-table`.
-   - **Provider / Location & Eligibility Detail:** On `Member Details`, `#selectedPal` (Provider) and `#selectedLocIdx` (Location) select dropdowns may need selection to render `table#facetsElig.rows-table` (`.svc-type`, `.svc-eligible`, `.svc-next-date`, `.svc-frequency`) and `table.member-benefits-table` (Declining Balance Package + Vision Care Services / In-Network Member Cost). Benefit tabs use `li[role='tab']` (`Routine`, `Additional Purchase`, and `Medical` when present).
+   - **Provider / Location & Eligibility Detail:** On `Member Details`, `#selectedPal` / `#providerSelect` (Provider) and `#selectedLocIdx` (Location) select dropdowns may need selection to render `table#facetsElig.rows-table` (`.svc-type`, `.svc-eligible`, `.svc-next-date`, `.svc-frequency`), and `"Show Member Benefits"` may need to be clicked to reveal `table.member-benefits-table` (Declining Balance Package + Vision Care Services / In-Network Member Cost). Benefit tabs use `li[role='tab']` (`Routine`, `Additional Purchase`, and `Medical` when present); wait for tables and tabs to settle before checking `medical_tab_present`.
 3. The eligibility search form takes a **date of service (DOS)** and patient identifiers (see §2.1). DOS is always **today** — the portal cannot take a future date, even when the appointment is days ahead.
 
 ## 2. Search inputs & data to extract
@@ -78,12 +78,17 @@ Open the patient's eligibility detail. The page has three tabs: **Routine, Medic
 ### 2.4 Interpretation rules (apply exactly)
 
 - **"10% off retail" on a premium fit means the patient pays 90%.** Write `/90%`, never `/10%`.
-- **CLE:** both numbers are what the patient pays — standard $ copay first, premium % of retail second. Keep a trailing allowance after the percent when the portal shows one (e.g. `0/90%-55` = $0 standard, 90% of retail premium less a $55 allowance; `40/90%` = $40 standard, 90% premium).
+- **CLE:** both numbers are what the patient pays — standard $ copay (or `%` if not covered / percentage) first, premium % of retail (or `$` copay) second. `"Not covered"` / `"100% of retail"` on standard fit → `100%` (`CLE 100%/90%.`). Keep a trailing allowance after the percent when the portal shows one (e.g. `0/90%-55`, `0/90%-40`, `40/90%`).
+- **Exam copay:** supports dollar copays (`E10`) and percentage copays (`E10%` in Appointment note, `10%` in Notes column).
+- **Materials-only plans (exam not covered):** write `EM materials only.` followed by materials segments + Medical + ID + `-D` (Notes column: `<INITIALS> EM materials only.`, flag `needs_exam_oop_confirmation`).
 - **Frame / CLS:** when there is an allowance and no copay, write the **allowance amount** (`F200`, `CLS150`). Never write the percent off balance over the allowance as the benefit. When a plan has no dollar allowance and only a retail discount, write the discount segment (e.g. `F35% off retail.`, `CLS15% off retail.`).
 - **Same amount for frame and CLS → combine:** `F/CLS150.` instead of `F150. CLS150.`
-- **Declining balance:** if the CL allowance is a shared declining balance covering both fitting and materials, keep the CLE and CLS segments as written and append `CLE/materials combined <amount>.` **Exception — Microsoft General ($500):** not a shared declining balance ($500 for CLS or frame, not both); write `F/CLS500.` with no `CLE/materials combined` line.
+- **Declining balance:**
+  - **Shared CL fit + materials:** keep CLE and materials segments as written and append `CLE/materials combined <amount>.`
+  - **Combined materials without CLE:** write `F/SV/CLS<amount> combined.` (or `F/CLS<amount> combined.` if SV has its own copay).
+  - **Exception — Microsoft General ($500):** not a shared declining balance ($500 for CLS or frame, not both); write `F/CLS500.` with no `combined` line.
 - **J&J covered:** if the portal says an annual supply of J&J lenses is covered, write CLS as `J&J covered`, not a dollar amount.
-- **Optos:** spelled `Optos` (never `Opto`). Include `Optos <amount>.` right after the exam copay in **both** the appointment text-box note and the Notes-column note when the Optos copay is under $39 (e.g. `Optos 0.`); omit it at $39 or more.
+- **Optos:** spelled `Optos` (never `Opto`). `"Covered in full"` / `"Paid in full"` counts as `$0` (`Optos 0.`). Include `Optos <amount>.` right after the exam copay in **both** the appointment text-box note and the Notes-column note when the **exam is eligible** and the Optos copay is under $39 (e.g. `Optos 0.`); omit at $39 or more, and omit when exam is not eligible or materials-only.
 - **Ignore occupational / computer-vision plans** (e.g. a VDT computer-glasses plan) entirely — never include them in any note.
 - **Per-benefit eligibility is independent.** Exam, frame, SV, and CLS each have their own eligible flag and next eligible date. Capture each separately.
 - **Multiple plans:** if Search B returns two plans for the same patient, extract both. The appointment note lists both (primary first, each plan on its own line — see §4.2). The Notes-column note uses only the **lower exam copay**.
@@ -103,7 +108,7 @@ Open the patient's eligibility detail. The page has three tabs: **Routine, Medic
 | 3.6 | Member-ID search misses a second plan | Search A found a plan; Search B finds another | This is expected behavior, not an error — it is why Search B is mandatory. Merge both plans into one output record. |
 | 3.7 | Result list includes family members | Rows with the same last name but different first names / DOBs | Filter by DOB + last name. Never copy benefits from a family member's row. |
 | 3.8 | Two-letter name search returns nothing | Empty result list | Retry with the full first and last name + DOB before concluding not found. |
-| 3.9 | TAB vs portal member-ID mismatch | Search A by TAB ID fails, or Search B returns a different member ID than TAB | Use whichever ID pulls up the patient in the portal. Set `flag: id_mismatch` with both IDs in the output so the operator can flag it in TAB and at check-in. Do not stop the patient for this. |
+| 3.9 | TAB vs portal member-ID mismatch | Search A by TAB ID fails, or Search B returns a different member ID than TAB | Use whichever ID pulls up the patient in the portal. Do NOT flag or write any note for ID mismatches. |
 | 3.10 | DOB mismatch | Portal DOB differs from TAB DOB | Mark `status: needs_review`, `flag: dob_mismatch`. Do not guess which is right and do not write a benefits note from the mismatched record. |
 | 3.11 | Portal name has two first names | Portal shows e.g. first name "TIFFANY UYEN" | Do not infer a last name from a portal name. Match on the TAB last name only. |
 | 3.12 | Slow-loading results table | Results area still loading / spinner | Wait for the results container to settle (explicit wait, then a bounded retry) before reading. Never conclude "not found" from a loading state. |
@@ -142,11 +147,12 @@ Open the patient's eligibility detail. The page has three tabs: **Routine, Medic
       "medical_tab_present": true
     }
   ],
-  "status": "eligible | not_eligible | not_found | needs_review | skip_already_verified",
-  "tab_status": "Approved | Declined",
+  "status": "eligible | not_eligible | materials_only | not_found | needs_review | out_of_scope | skip_already_verified",
+  "tab_status": "Approved | Declined | null",
   "appointment_note": "string — exact text for the TAB text boxes (§4.2)",
   "notes_column_note": "string — exact text for the TAB Notes column (§4.2)",
-  "flags": ["id_mismatch | dob_mismatch | needs_lee_check | ..."]
+  "flags": ["dob_mismatch | needs_lee_check | needs_exam_oop_confirmation | route_to_aetna | route_to_cigna | ..."],
+  "carrier_label": "string or null (e.g. 'Cigna')"
 }
 ```
 
@@ -158,11 +164,11 @@ General rules, all notes:
 - `E` = exam copay, `CLE` = contact lens eval (patient pays), `F` = frame allowance, `SV` = single-vision lens copay, `CLS` = contact lens allowance.
 - The date on the note is the **verification date** (today), format `M/D/YY`.
 - **Appointment text boxes** (Symptoms AND Patient Notes, new note on the top line): every note ends with ` -D`. No patient initials. Order: E, Optos (if `< $39`), CLE, F, SV, CLS, then Medical line, then `ID ...` at the very end.
-- **Notes column** (third column, at the appointment time): exam copay, Optos (if `< $39`), and CLE only — no frame/CLS figures, no materials eligibility dates, no ID, no `-D`. Start with patient initials. Eligible: date is MM/DD only, no year. Future eligibility date: include the year. (e.g. `AB EM 10. Optos 0. CLE 40/90%.`)
+- **Notes column** (third column, at the appointment time): exam copay, Optos (if exam eligible and `< $39`), and CLE only — no frame/CLS figures, no materials eligibility dates, no ID, no `-D`. Start with patient initials (multi-word/hyphenated last names include each last-name token initial, e.g. `AMG`, `MMP`). Eligible: date is MM/DD only, no year. Future eligibility date: include the year. (e.g. `AB EM 10. Optos 0. CLE 40/90%.`) Orchestrator-side additions outside this read-only script: `[DIF]` prefix, `With` fragment, `LEE <Month YYYY>` for returning not-eligible patients, EM-upfront gate, and rewriting Approved legacy staff notes once before skipping.
 - **TAB status:** exam eligible → Approved. Found but exam not eligible → Declined/Rejected.
 - **Eligible-date wording:** when a benefit has a future eligibility date, write `eligible M/D/YY`, never "not eligible until...". If several benefits share the same eligibility date, combine them into one segment (e.g. `SV0, CLS150 eligible 7/28/27.`).
 - **Medical:** if `medical_tab_present` is true, add the segment `Medical (diabetic) exam covered.` after CLS and before the ID.
-- **Two plans:** the appointment note still starts with `EM` after the date, then lists both plan names with their benefits, primary first, **each plan on its own line** (TAB caps a note line at 100 characters). Drop parenthetical group numbers from plan names and keep uppercase acronyms as-is (e.g. `BVV CA FS EP CUST`, never `BVV CA Fs Ep Cust`). The member ID goes AFTER the other benefits on that plan's line, labelled `ID ...`, not right after the plan name. The Notes-column note uses only the lower exam copay.
+- **Two plans:** start with a header line `MM/DD/YY <N> EM plans.`, then **one plan per line** starting with `EM <plan name> ...` (lower exam copay first; TAB caps a note line at 100 characters, so trim plan names to just enough to distinguish when needed). Drop parenthetical group numbers from plan names and keep uppercase acronyms as-is (e.g. `BVV CA FS EP CUST`, never `BVV CA Fs Ep Cust`). The member ID goes AFTER the other benefits on each plan's line, labelled `ID ...`, with ` -D` on the final line only. The Notes-column note uses the lower-exam-copay eligible plan (including its Optos if `< $39` and its CLE).
 - **Not eligible:** keep the appointment note concise — exam portion first, materials benefits after it. If both exam and materials are not eligible, write `EM exam, materials eligible <date>.`
 - **Not found:** dated issue message, no benefit figures.
 - **Never** put a Primary clause on an EyeMed note, even for dependents.
@@ -185,10 +191,15 @@ Not found:
   Appointment: MM/DD/YY EM not found. -D
   Notes col:   <INITIALS> EM not found.
 
+Materials only (exam not covered):
+  Appointment: MM/DD/YY EM materials only. F<allowance>. SV<copay>. CLS<allowance>. ID <member ID>. -D
+  Notes col:   <INITIALS> EM materials only.
+
 Two plans:
-  Appointment: MM/DD/YY EM <Plan 1 name> E<copay>. CLE ... F... SV... CLS... ID <id 1>. -D
-               <Plan 2 name> E<copay>. CLE ... F... SV... CLS... ID <id 2>. -D
-  Notes col:   <INITIALS> EM <lower exam copay>. CLE <std>/<prem>%.
+  Appointment: MM/DD/YY 2 EM plans.
+               EM <Lower-copay plan name> E<copay>. CLE ... F... SV... CLS... ID <id 1>.
+               EM <Second plan name> E<copay>. CLE ... F... SV... CLS... ID <id 2>. -D
+  Notes col:   <INITIALS> EM <lower exam copay>. [Optos <amt>.] CLE <std>/<prem>%.
 ```
 
 ### 4.3 Status mapping
@@ -198,7 +209,9 @@ Two plans:
 | Exam eligible | eligible | Approved | Full benefits note |
 | Plan found, exam not eligible (dated) | not_eligible | Declined | `EM exam eligible <date>.` + materials |
 | Plan found, exam not eligible (no date) | not_eligible | Declined | `EM not eligible.` (+ LEE after operator check) |
+| Plan found, materials only (exam not covered) | materials_only | (leave as-is) | `EM materials only.` + materials (flag `needs_exam_oop_confirmation`) |
 | No plan record at all | not_found | (leave as-is) | `EM not found.` |
+| Aetna/Cigna on TAB, not found on EyeMed | out_of_scope | (leave as-is) | None (`route_to_aetna` / `route_to_cigna`) |
 | DOB mismatch / unclassifiable | needs_review | (leave as-is) | None — flag only |
 | Already Approved with dated note in format | skip_already_verified | (leave as-is) | None |
 
@@ -229,10 +242,11 @@ Tab status:  Declined
 Portal (fake): Search A by member ID 12345678903 finds Plan 1 ("Northgate PPO", exam $20, CL fit standard up to $55 / premium 10% off retail, frame 35% off retail, SV $50, contacts conventional 15% off retail). Search B by name/DOB additionally finds Plan 2 ("Harbor Access Plan", member 12345678904, exam $10 not eligible until 11/28/27, CL fit $0/$0, frame $130 allowance, SV $10, contacts $130 allowance, materials covered). No Medical tab on either.
 
 ```
-Appointment: 12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903. -D
-             Harbor Access Plan E10. CLE 0/0. F130. SV10. CLS130. ID 12345678904. -D
+Appointment: 12/01/26 2 EM plans.
+             EM Harbor Access Plan E10. CLE 0/0. F130. SV10. CLS130. ID 12345678904.
+             EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903. -D
 Notes col:   ML EM 10. CLE 0/0.
-Tab status:  Approved (exam is eligible under Plan 1 today; Plan 2 exam eligible 11/28/27)
+Tab status:  Approved (exam is eligible under both plans in Case A; lower exam copay E10 listed first)
 ```
 
 Note on Example 3: the frame segment `F35% off retail` appears only because that plan has a percentage discount and NO allowance — the allowance-amount rule (§2.4) applies when an allowance exists. When a plan genuinely has no allowance and only a percentage discount, record the discount as the portal shows it.

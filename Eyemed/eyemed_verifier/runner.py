@@ -1019,26 +1019,7 @@ class PlaywrightEyeMedBackend:
                 state="visible", timeout=self.settle_timeout_ms
             )
 
-        # Ensure Routine tab is active if needed; NEVER click Medical or Additional Purchase (§2.3)
-        if self.selectors.routine_tab_selector:
-            rt = self.page.locator(self.selectors.routine_tab_selector)
-            if rt.count() > 0:
-                cls = (rt.first.get_attribute("class") or "").lower()
-                aria_sel = (rt.first.get_attribute("aria-selected") or "").lower()
-                if "ui-tabs-active" not in cls and aria_sel != "true":
-                    rt.first.click()
-                    self._wait_for_settle()
-
-        medical_present = bool(
-            self.selectors.medical_tab_selector
-            and self.page.locator(self.selectors.medical_tab_selector).count() > 0
-        )
-        addl_purchase_present = bool(
-            self.selectors.additional_purchase_tab_selector
-            and self.page.locator(self.selectors.additional_purchase_tab_selector).count() > 0
-        )
-
-        # Live EyeMed table-based extraction path
+        # Live EyeMed table-based extraction path: hard-gate tables + tabs BEFORE checking Medical tab (#10)
         live_table_mode = bool(self.selectors.info_table_selector) and not bool(
             self.selectors.detail_exam_copay_selector
         )
@@ -1078,6 +1059,34 @@ class PlaywrightEyeMedBackend:
                     )
                 except Exception:
                     pass
+            if self.selectors.routine_tab_selector and self._any_visible(
+                self.selectors.service_elig_table_selector
+            ):
+                try:
+                    self.page.locator(self.selectors.routine_tab_selector).first.wait_for(
+                        state="visible", timeout=self.settle_timeout_ms
+                    )
+                except Exception:
+                    pass
+
+        # Ensure Routine tab is active if needed; NEVER click Medical or Additional Purchase (§2.3)
+        if self.selectors.routine_tab_selector:
+            rt = self.page.locator(self.selectors.routine_tab_selector)
+            if rt.count() > 0:
+                cls = (rt.first.get_attribute("class") or "").lower()
+                aria_sel = (rt.first.get_attribute("aria-selected") or "").lower()
+                if "ui-tabs-active" not in cls and aria_sel != "true":
+                    rt.first.click()
+                    self._wait_for_settle()
+
+        medical_present = bool(
+            self.selectors.medical_tab_selector
+            and self.page.locator(self.selectors.medical_tab_selector).count() > 0
+        )
+        addl_purchase_present = bool(
+            self.selectors.additional_purchase_tab_selector
+            and self.page.locator(self.selectors.additional_purchase_tab_selector).count() > 0
+        )
 
         if self.selectors.info_table_selector and (
             self._any_visible(self.selectors.service_elig_table_selector)

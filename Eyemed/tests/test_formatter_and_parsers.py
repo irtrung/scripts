@@ -25,6 +25,7 @@ from eyemed_verifier.parsers import (
     normalize_plan_name_case,
     parse_cle_text,
     parse_contacts_text,
+    parse_exam_text,
     parse_eyemed_detail_tables,
     parse_frame_text,
     parse_portal_member_name,
@@ -138,8 +139,9 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertEqual(res_literal.tab_status, "Approved")
         self.assertEqual(
             res_literal.appointment_note,
-            "12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903. -D\n"
-            "Harbor Access Plan E10. CLE 0/0. F130. SV10. CLS130. ID 12345678904. -D",
+            "12/01/26 2 EM plans.\n"
+            "EM Harbor Access Plan E10. CLE 0/0. F130. SV10. CLS130. ID 12345678904.\n"
+            "EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903. -D",
         )
         self.assertEqual(res_literal.notes_column_note, "ML EM 10. CLE 0/0.")
 
@@ -162,8 +164,9 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertEqual(res_strict.tab_status, "Approved")
         self.assertEqual(
             res_strict.appointment_note,
-            "12/01/26 EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903. -D\n"
-            "Harbor Access Plan exam eligible 11/28/27. CLE 0/0. F/CLS130. SV10. ID 12345678904. -D",
+            "12/01/26 2 EM plans.\n"
+            "EM Northgate PPO E20. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 12345678903.\n"
+            "EM Harbor Access Plan exam eligible 11/28/27. CLE 0/0. F/CLS130. SV10. ID 12345678904. -D",
         )
         # Only Plan 1's exam is eligible today, so Notes col uses Plan 1 ($20)
         self.assertEqual(res_strict.notes_column_note, "ML EM 20. CLE 55/90%.")
@@ -572,6 +575,164 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
             "12/01/26 EM E0. CLE 0/0. F/CLS500. ID 999888777. -D",
         )
         self.assertEqual(res.notes_column_note, "AK EM 0. CLE 0/0.")
+
+    def test_dec15_crosscheck_rules(self) -> None:
+        # #1 & #4: Two plans -> lower exam copay wins for Notes col (including Optos < $39) + trimmed lines <= 100
+        p_two = PatientInput(first_name="Alex", last_name="Kim", dob=date(1990, 2, 2))
+        plan_hi = PlanBenefit(
+            plan_name="BVV CA FS EP CUST (1029197)",
+            member_id="10000000001",
+            exam=ExamBenefit(eligible=True, copay=25),
+            cl_fit=ClFitBenefit(standard_copay=55, premium_pct=90),
+            frame=FrameBenefit(allowance=130),
+            sv=SvBenefit(copay=25),
+            contacts=ContactsBenefit(allowance=130),
+            retinal_imaging=39,
+        )
+        plan_lo = PlanBenefit(
+            plan_name="BVV EMB EX FI EP CA CDI (1040482)",
+            member_id="10000000002",
+            exam=ExamBenefit(eligible=True, copay=0),
+            cl_fit=ClFitBenefit(standard_copay=55, premium_pct=90),
+            frame=FrameBenefit(allowance=None, discount_only_text="35% off retail"),
+            sv=SvBenefit(copay=50),
+            contacts=ContactsBenefit(allowance=None, conventional="15% off retail price"),
+            retinal_imaging=0,
+        )
+        res_two = evaluate_verification(p_two, [plan_hi, plan_lo], verification_date=VERIF_DATE)
+        lines = (res_two.appointment_note or "").splitlines()
+        self.assertEqual(lines[0], "12/01/26 2 EM plans.")
+        self.assertEqual(
+            lines[1],
+            "EM EMB EX FI EP E0. Optos 0. CLE 55/90%. F35% off retail. SV50. CLS15% off retail. ID 10000000002.",
+        )
+        self.assertTrue(lines[2].startswith("EM CA FS EP CUST E25."))
+        self.assertTrue(lines[2].endswith("-D"))
+        self.assertFalse(lines[1].endswith("-D"))
+        for ln in lines:
+            self.assertLessEqual(len(ln), 100)
+        self.assertEqual(res_two.notes_column_note, "AK EM 0. Optos 0. CLE 55/90%.")
+
+        # #2: Optos omitted when exam is not eligible
+        plan_ne = PlanBenefit(
+            plan_name="Standard",
+            member_id="10000000003",
+            exam=ExamBenefit(eligible=False, copay=0, next_eligible=date(2027, 1, 1)),
+            retinal_imaging=0,
+        )
+        res_ne = evaluate_verification(p_two, [plan_ne], verification_date=VERIF_DATE)
+        self.assertEqual(
+            res_ne.appointment_note,
+            "12/01/26 EM exam eligible 1/1/27. ID 10000000003. -D",
+        )
+        self.assertEqual(res_ne.notes_column_note, "AK EM not eligible.")
+
+        # #3 & #11: Standard CLE Not covered / 100% of retail -> 100%/90%, and keep -40/-55
+        cle_nc = parse_cle_text("Not covered", "10% off retail")
+        self.assertEqual(cle_nc.standard_copay, 100)
+        self.assertTrue(cle_nc.standard_is_pct)
+        cle_100 = parse_cle_text("100% of retail", "10% off retail")
+        self.assertTrue(cle_100.standard_is_pct)
+        cle_allow = parse_cle_text("$0 copay", "10% off retail less $40 allowance")
+        plan_cle = PlanBenefit(
+            plan_name="Std",
+            member_id="10000000004",
+            exam=ExamBenefit(eligible=True, copay=10),
+            cl_fit=cle_nc,
+        )
+        self.assertIn("CLE 100%/90%.", evaluate_verification(p_two, [plan_cle], verification_date=VERIF_DATE).appointment_note or "")
+        plan_cle.cl_fit = cle_allow
+        self.assertIn("CLE 0/90%-40.", evaluate_verification(p_two, [plan_cle], verification_date=VERIF_DATE).appointment_note or "")
+
+        # #5: ID mismatch removed completely
+        p_id = PatientInput(first_name="Alex", last_name="Kim", dob=date(1990, 2, 2), member_id="OLD_999")
+        res_id = evaluate_verification(p_id, [plan_cle], verification_date=VERIF_DATE)
+        self.assertNotIn("id_mismatch", res_id.flags)
+        self.assertIsNone(res_id.id_mismatch_detail)
+
+        # #6: Cigna routing (found -> EM; not found -> out_of_scope + carrier_label='Cigna')
+        p_cig = PatientInput(first_name="Alex", last_name="Kim", dob=date(1990, 2, 2), tab_insurer="Cigna")
+        res_cig_nf = evaluate_verification(p_cig, [], verification_date=VERIF_DATE)
+        self.assertEqual(res_cig_nf.status, "out_of_scope")
+        self.assertIn("route_to_cigna", res_cig_nf.flags)
+        self.assertEqual(res_cig_nf.carrier_label, "Cigna")
+        self.assertIsNone(res_cig_nf.appointment_note)
+        res_cig_ok = evaluate_verification(p_cig, [plan_cle], verification_date=VERIF_DATE)
+        self.assertEqual(res_cig_ok.status, "eligible")
+
+        # #7: Materials-only plan
+        plan_mat = parse_eyemed_detail_tables(
+            info_map={"Member ID:": "10000000005", "Group:": "Materials Only Plan"},
+            elig_rows=[
+                {"service": "Frame", "eligible": "Yes", "next_date": "", "frequency": "every 12 months"},
+                {"service": "Lenses", "eligible": "Yes", "next_date": "", "frequency": "every 12 months"},
+                {"service": "Contact Lenses", "eligible": "Yes", "next_date": "", "frequency": "every 12 months"},
+            ],
+            benefits_rows=[
+                ("Frame", "$150 allowance"),
+                ("Single Vision", "$10 copay"),
+                ("Disposable Contact Lenses", "$150 allowance"),
+            ],
+            declining_rows=[],
+            medical_tab_present=False,
+            additional_purchase_tab_present=False,
+        )
+        res_mat = evaluate_verification(p_two, [plan_mat], verification_date=VERIF_DATE)
+        self.assertEqual(res_mat.status, "materials_only")
+        self.assertIsNone(res_mat.tab_status)
+        self.assertIn("needs_exam_oop_confirmation", res_mat.flags)
+        self.assertEqual(
+            res_mat.appointment_note,
+            "12/01/26 EM materials only. F/CLS150. SV10. ID 10000000005. -D",
+        )
+        self.assertEqual(res_mat.notes_column_note, "AK EM materials only.")
+
+        # #8: Combined materials declining balance without CLE
+        plan_comb = PlanBenefit(
+            plan_name="Employer Vision",
+            member_id="10000000006",
+            exam=ExamBenefit(eligible=True, copay=0),
+            declining_balance=DecliningBalance(starting=425, remaining=425, shared_with_cle=False),
+        )
+        res_comb = evaluate_verification(p_two, [plan_comb], verification_date=VERIF_DATE)
+        self.assertEqual(
+            res_comb.appointment_note,
+            "12/01/26 EM E0. F/SV/CLS425 combined. ID 10000000006. -D",
+        )
+
+        # #9 & #10: Exam % copay + Optos 'Covered in full' -> Optos 0.
+        plan_pct = parse_eyemed_detail_tables(
+            info_map={"Member ID:": "10000000007", "Group:": "Pct Exam Plan"},
+            elig_rows=[{"service": "Exam", "eligible": "Yes", "next_date": "", "frequency": "every 12 months"}],
+            benefits_rows=[
+                ("Comprehensive Eye Exam", "10% of retail"),
+                ("Retinal Imaging", "Covered in full"),
+            ],
+            declining_rows=[],
+            medical_tab_present=False,
+            additional_purchase_tab_present=False,
+        )
+        res_pct = evaluate_verification(p_two, [plan_pct], verification_date=VERIF_DATE)
+        self.assertEqual(
+            res_pct.appointment_note,
+            "12/01/26 EM E10%. Optos 0. ID 10000000007. -D",
+        )
+        self.assertEqual(res_pct.notes_column_note, "AK EM 10%. Optos 0.")
+        self.assertTrue(parse_exam_text("Not covered").not_covered)
+
+        # #13: Multi-word and hyphenated last-name initials
+        self.assertEqual(
+            PatientInput(first_name="Ana", last_name="Morales Garcia", dob=date(1990, 1, 1)).initials,
+            "AMG",
+        )
+        self.assertEqual(
+            PatientInput(first_name="Maya", last_name="Morales-Perez", dob=date(1990, 1, 1)).initials,
+            "MMP",
+        )
+        self.assertEqual(
+            PatientInput(first_name="John", last_name="Smith Jr", dob=date(1990, 1, 1)).initials,
+            "JS",
+        )
 
 
 if __name__ == "__main__":

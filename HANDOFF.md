@@ -1,7 +1,20 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-12
+- **Date:** 2026-12-16
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-16 / 2026-12-15)
+- **EyeMed cross-check & rule updates (`Eyemed/`):**
+  - Updated `eyemed_verifier/formatter.py` and `Eyemed/SPEC.md`:
+    - Multi-plan format: `MM/DD/YY <N> EM plans.` header line, one plan per line starting `EM <trimmed name> ... ID <id>.` (lower exam copay first, labels trimmed only when needed to stay `<= 100` chars, single trailing `-D` on the last line); Notes column uses the lower-copay eligible plan's Optos (`< $39`) + CLE.
+    - Removed `id_mismatch` flag and `id_mismatch_detail` output completely.
+    - Added Cigna routing (`cigna_check_eyemed_first`): check EyeMed by name/DOB first; if not found, `status="out_of_scope"`, `flags=["route_to_cigna"]`, `carrier_label="Cigna"`.
+    - Added materials-only support (`EM materials only.` + `status="materials_only"`, `tab_status=None`, `flags=["needs_exam_oop_confirmation"]`).
+    - 3-way declining-balance formatting: Microsoft General `F/CLS500.` (no `combined` line), shared CLE+materials `CLE/materials combined <amt>.`, and non-CLE combined materials `F/SV/CLS<amt> combined.` (or `F/CLS<amt> combined.` when SV has its own copay).
+    - Omit `Optos` in both notes when exam is not eligible or materials-only; keep trailing CLE premium allowances (`0/90%-40`, `0/90%-55`).
+  - Updated `eyemed_verifier/parsers.py` and `eyemed_verifier/models.py`: percentage exam copays (`E10%` / `10%`), standard CLE `"Not covered"` / `"100% of retail"` (`CLE 100%/90%.`), Optos `"Covered in full"` / `"Paid in full"` → `Optos 0.`, materials-only table/text parsing, and multi-word/hyphenated last-name initials in `PatientInput.initials`.
+  - Updated `eyemed_verifier/runner.py`: hard-gated waiting for `#facetsElig` / `.member-benefits-table` / Routine tab before checking `medical_tab_present`.
+  - Updated `Eyemed/tests/test_formatter_and_parsers.py` and `Eyemed/tests/test_runner_and_playwright_dom.py` (`27/27` offline unit + Playwright DOM tests passing, strictly synthetic data).
 
 ## Completed (Office PC, 2026-12-12 / 2026-12-11)
 - **TAB Notes live verification & dry-run tooling (`TabNotes/`):**

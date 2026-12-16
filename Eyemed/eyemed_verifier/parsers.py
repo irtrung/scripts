@@ -160,6 +160,7 @@ def classify_tab_insurer(tab_insurer: str | None) -> str:
     Returns:
       - 'eyemed': EyeMed, Humana Vision, Anthem Blue View, Microsoft General, or blank
       - 'aetna_check_eyemed_first': TAB says Aetna (check EyeMed first; if not found -> out of scope)
+      - 'cigna_check_eyemed_first': TAB says Cigna (check EyeMed first; if not found -> out of scope)
       - 'out_of_scope': VSP, Spectera, Superior, Davis, MetLife, Eyefinity
     """
     if not tab_insurer or not tab_insurer.strip():
@@ -167,6 +168,8 @@ def classify_tab_insurer(tab_insurer: str | None) -> str:
     lowered = tab_insurer.strip().lower()
     if "aetna" in lowered:
         return "aetna_check_eyemed_first"
+    if "cigna" in lowered:
+        return "cigna_check_eyemed_first"
     for keyword in OUT_OF_SCOPE_ASSIGNMENT_INSURERS:
         if keyword in lowered:
             return "out_of_scope"
@@ -232,7 +235,10 @@ def parse_exam_text(
     lower = text.lower()
     if eligible is None:
         eligible = not bool(
-            re.search(r"\bnot\s+eligible\b|\bineligible\b|\binactive\b", lower)
+            re.search(
+                r"\bnot\s+eligible\b|\bineligible\b|\binactive\b|\bnot\s+covered\b|\bnot\s+offered\b|\bno\s+coverage\b|\bmaterials\s+only\b|\bno\s+exam\b",
+                lower,
+            )
         )
     next_dt = parse_date(next_eligible)
     if next_dt is None and not eligible:
@@ -240,11 +246,31 @@ def parse_exam_text(
         if m_dt:
             next_dt = parse_date(m_dt.group(1))
     copay = _extract_first_dollar(text)
+    copay_is_pct = False
+    not_covered = False
+    if copay is None:
+        m_off = re.search(r"(\d+(?:\.\d+)?)\s*%\s*off\b", text, re.IGNORECASE)
+        m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
+        if m_off:
+            pct_val = 100.0 - float(m_off.group(1))
+            copay = int(pct_val) if pct_val.is_integer() else pct_val
+            copay_is_pct = True
+        elif m_pct:
+            pct_val = float(m_pct.group(1))
+            copay = int(pct_val) if pct_val.is_integer() else pct_val
+            copay_is_pct = True
+        elif not eligible and next_dt is None and re.search(
+            r"\b(?:not\s+covered|not\s+offered|no\s+coverage|materials\s+only|no\s+exam)\b",
+            lower,
+        ):
+            not_covered = True
     return ExamBenefit(
         eligible=eligible,
         copay=copay,
         frequency=frequency,
         next_eligible=next_dt,
+        copay_is_pct=copay_is_pct,
+        not_covered=not_covered,
     )
 
 
@@ -255,13 +281,30 @@ def parse_cle_text(standard_text: str, premium_text: str) -> ClFitBenefit:
       - '10% off retail' means the patient pays 90% -> premium_pct = 90 (NEVER 10).
       - '10% off retail less $55 allowance' -> premium_pct = 90, premium_allowance = 55.
       - '$0' / 'Covered in full' on premium -> premium_copay = 0, premium_pct = None ('0/0').
+      - 'Not covered' / '100% of retail' on standard -> standard_copay = 100, standard_is_pct = True ('100%/...').
     """
     std_copay = _extract_first_dollar(standard_text)
+    std_is_pct = False
     if std_copay is None:
-        m_num = re.search(r"\b(\d+(?:\.\d+)?)\b", standard_text)
-        if m_num:
-            v = float(m_num.group(1))
-            std_copay = int(v) if v.is_integer() else v
+        std_low = standard_text.lower()
+        m_std_off = re.search(r"(\d+(?:\.\d+)?)\s*%\s*off\b", standard_text, re.IGNORECASE)
+        m_std_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", standard_text)
+        if re.search(r"\b(?:not\s+covered|no\s+coverage)\b|\bn/a\b", std_low):
+            std_copay = 100
+            std_is_pct = True
+        elif m_std_off:
+            pct_v = 100.0 - float(m_std_off.group(1))
+            std_copay = int(pct_v) if pct_v.is_integer() else pct_v
+            std_is_pct = True
+        elif m_std_pct:
+            pct_v = float(m_std_pct.group(1))
+            std_copay = int(pct_v) if pct_v.is_integer() else pct_v
+            std_is_pct = True
+        else:
+            m_num = re.search(r"\b(\d+(?:\.\d+)?)\b", standard_text)
+            if m_num:
+                v = float(m_num.group(1))
+                std_copay = int(v) if v.is_integer() else v
 
     prem_pct: int | float | None = None
     prem_allowance: int | float | None = None
@@ -304,6 +347,7 @@ def parse_cle_text(standard_text: str, premium_text: str) -> ClFitBenefit:
         premium_pct=prem_pct,
         premium_allowance=prem_allowance,
         premium_copay=prem_copay,
+        standard_is_pct=std_is_pct,
     )
 
 
@@ -672,6 +716,12 @@ def parse_eyemed_detail_tables(
             optos_val = _extract_first_dollar(cost)
             if optos_val is not None:
                 retinal_imaging = optos_val
+            elif re.search(
+                r"\b(?:covered\s+in\s+full|paid\s+in\s+full|no\s+charge|free)\b",
+                cost,
+                re.IGNORECASE,
+            ):
+                retinal_imaging = 0
             continue
 
         if "fit" in lbl or "follow" in lbl:
@@ -749,24 +799,40 @@ def parse_eyemed_detail_tables(
         )
     else:
         if exam_elig_entry is None and exam_cost_text is None:
-            raise ValueError(
-                "Routine tab missing both Exam eligibility row and Exam benefit cost row."
+            has_materials = any(
+                [
+                    frame_cost_text is not None,
+                    sv_cost_text is not None,
+                    bool(cls_texts),
+                    bool(cls_conventional),
+                    bool(cls_disposable),
+                    bool(cls_med_necessary),
+                    bool(declining_rows),
+                    any(k in elig_map for k in ("frame", "sv", "contacts", "cle")),
+                ]
             )
-        exam_elig_bool = (
-            exam_elig_entry["eligible"] if exam_elig_entry is not None else None
-        )
-        exam_freq = exam_elig_entry["frequency"] if exam_elig_entry else None
-        exam_next = exam_elig_entry["next_date"] if exam_elig_entry else None
-        exam = parse_exam_text(
-            exam_cost_text or (exam_elig_entry["raw"] if exam_elig_entry else ""),
-            eligible=exam_elig_bool,
-            frequency=exam_freq,
-            next_eligible=exam_next,
-        )
-        if exam.eligible and exam.copay is None:
-            raise ValueError(
-                "Exam is marked eligible but copay could not be parsed from benefits table."
+            if has_materials:
+                exam = ExamBenefit(eligible=False, copay=None, not_covered=True)
+            else:
+                raise ValueError(
+                    "Routine tab missing both Exam eligibility row and Exam benefit cost row."
+                )
+        else:
+            exam_elig_bool = (
+                exam_elig_entry["eligible"] if exam_elig_entry is not None else None
             )
+            exam_freq = exam_elig_entry["frequency"] if exam_elig_entry else None
+            exam_next = exam_elig_entry["next_date"] if exam_elig_entry else None
+            exam = parse_exam_text(
+                exam_cost_text or (exam_elig_entry["raw"] if exam_elig_entry else ""),
+                eligible=exam_elig_bool,
+                frequency=exam_freq,
+                next_eligible=exam_next,
+            )
+            if exam.eligible and exam.copay is None:
+                raise ValueError(
+                    "Exam is marked eligible but copay could not be parsed from benefits table."
+                )
 
     # 5. Assemble CLE, Frame, SV, Contacts
     cl_fit: ClFitBenefit | None = None

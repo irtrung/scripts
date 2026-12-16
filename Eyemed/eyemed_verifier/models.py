@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -38,8 +39,17 @@ class PatientInput:
         if self.initials_override and self.initials_override.strip():
             return self.initials_override.strip().upper()
         f = self.first_name.strip()
-        l = self.last_name.strip()
-        return f"{f[0].upper() if f else ''}{l[0].upper() if l else ''}"
+        f_init = f[0].upper() if f else ""
+        raw_tokens = [
+            re.sub(r"[^a-zA-Z0-9]", "", tok)
+            for tok in re.split(r"[\s-]+", self.last_name.strip())
+        ]
+        suffixes = {"jr", "sr", "ii", "iii", "iv", "v"}
+        last_tokens = [t for t in raw_tokens if t and t.lower() not in suffixes]
+        if not last_tokens and raw_tokens:
+            last_tokens = [t for t in raw_tokens if t]
+        l_inits = "".join(t[0].upper() for t in last_tokens)
+        return f"{f_init}{l_inits}"
 
     @property
     def dob_mmddyyyy(self) -> str:
@@ -64,14 +74,21 @@ class ExamBenefit:
     copay: int | float | None = None
     frequency: str | None = None
     next_eligible: date | None = None
+    copay_is_pct: bool = False
+    not_covered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "eligible": self.eligible,
             "copay": _fmt_num(self.copay),
             "frequency": self.frequency,
             "next_eligible": self.next_eligible.isoformat() if self.next_eligible else None,
         }
+        if self.copay_is_pct:
+            data["copay_is_pct"] = True
+        if self.not_covered:
+            data["not_covered"] = True
+        return data
 
 
 @dataclass(slots=True)
@@ -87,6 +104,7 @@ class ClFitBenefit:
     premium_pct: int | float | None = None
     premium_allowance: int | float | None = None
     premium_copay: int | float | None = None
+    standard_is_pct: bool = False
     eligible: bool = True
     next_eligible: date | None = None
 
@@ -96,6 +114,8 @@ class ClFitBenefit:
             "premium_pct": _fmt_num(self.premium_pct),
             "premium_allowance": _fmt_num(self.premium_allowance),
         }
+        if self.standard_is_pct:
+            data["standard_is_pct"] = True
         if self.premium_copay is not None and self.premium_pct is None:
             data["premium_copay"] = _fmt_num(self.premium_copay)
         if not self.eligible or self.next_eligible is not None:
@@ -281,6 +301,7 @@ class VerificationResult:
     appointment_note: str | None
     notes_column_note: str | None
     flags: list[str] = field(default_factory=list)
+    carrier_label: str | None = None
     id_mismatch_detail: dict[str, Any] | None = None
     raw_portal_text: str | None = None
 
@@ -297,6 +318,8 @@ class VerificationResult:
             "notes_column_note": self.notes_column_note,
             "flags": list(self.flags),
         }
+        if self.carrier_label is not None:
+            record["carrier_label"] = self.carrier_label
         if self.id_mismatch_detail is not None:
             record["id_mismatch_detail"] = self.id_mismatch_detail
         if self.raw_portal_text is not None:

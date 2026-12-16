@@ -9,6 +9,7 @@ from typing import Any
 
 from .models import (
     ClFitBenefit,
+    ExamBenefit,
     PatientInput,
     PlanBenefit,
     VerificationResult,
@@ -38,6 +39,12 @@ def _is_microsoft_general(plan: PlanBenefit) -> bool:
     return "microsoft general" in name or "microsoft general" in grp
 
 
+def _format_exam_copay_value(exam: ExamBenefit) -> str:
+    """Format exam copay as dollar number or percentage (e.g. '10' or '10%')."""
+    s = _num_str(exam.copay, default=0)
+    return f"{s}%" if exam.copay_is_pct else s
+
+
 def _format_optos_token(retinal_imaging: int | float | None) -> str | None:
     """Format Optos segment when copay is under $39; omit at $39 or more."""
     if retinal_imaging is None or float(retinal_imaging) >= 39.0:
@@ -55,8 +62,10 @@ class _MaterialItem:
 
 
 def format_cle_token(cl_fit: ClFitBenefit) -> str:
-    """Format CLE segment token, e.g. 'CLE 0/90%-55', 'CLE 40/90%', or 'CLE 0/0' (§2.4)."""
+    """Format CLE segment token, e.g. 'CLE 0/90%-55', 'CLE 40/90%', 'CLE 100%/90%', or 'CLE 0/0'."""
     std = _num_str(cl_fit.standard_copay, default=0)
+    if cl_fit.standard_is_pct:
+        std = f"{std}%"
     if cl_fit.premium_pct is not None:
         prem = f"{_num_str(cl_fit.premium_pct)}%"
         if cl_fit.premium_allowance is not None and cl_fit.premium_allowance > 0:
@@ -179,7 +188,7 @@ def _build_material_items(
         elif (
             plan.contacts.conventional
             and not _is_microsoft_general(plan)
-            and not (plan.declining_balance and plan.declining_balance.shared_with_cle)
+            and plan.declining_balance is None
         ):
             m_disc = re.search(
                 r"(\d+\s*%\s*off\s*retail)",
@@ -298,8 +307,10 @@ def format_plan_segments(
     segs: list[str] = []
 
     # 1. Exam
-    if effective_plan.exam.eligible:
-        segs.append(f"E{_num_str(effective_plan.exam.copay, default=0)}")
+    if effective_plan.exam.not_covered:
+        segs.append("materials only")
+    elif effective_plan.exam.eligible:
+        segs.append(f"E{_format_exam_copay_value(effective_plan.exam)}")
     elif effective_plan.exam.next_eligible is not None:
         segs.append(
             f"exam eligible {format_future_eligible_date(effective_plan.exam.next_eligible)}"
@@ -309,28 +320,38 @@ def format_plan_segments(
 
     has_benefit_or_date = (
         effective_plan.exam.eligible
+        or effective_plan.exam.not_covered
         or effective_plan.exam.next_eligible is not None
         or any(m.eligible or m.next_eligible is not None for m in mat_items)
     )
 
-    # 2. Optos / Retinal imaging (include ONLY when under $39, right after exam)
-    optos_tok = _format_optos_token(effective_plan.retinal_imaging)
-    if optos_tok is not None and has_benefit_or_date:
+    # 2. Optos / Retinal imaging (include ONLY when exam is eligible and copay is under $39)
+    optos_tok = (
+        _format_optos_token(effective_plan.retinal_imaging)
+        if effective_plan.exam.eligible and not effective_plan.exam.not_covered
+        else None
+    )
+    if optos_tok is not None:
         segs.append(optos_tok)
 
     # 3. CLE (only if present; note that if exam + all materials have no dates & not eligible, omit unless dated/eligible)
     if effective_plan.cl_fit is not None and has_benefit_or_date:
         segs.append(format_cle_token(effective_plan.cl_fit))
 
-    # 4. Materials (F, SV, CLS) + Microsoft General / Shared declining balance
+    # 4. Materials (F, SV, CLS) + Microsoft General / declining balance
     db = effective_plan.declining_balance
     is_msft = _is_microsoft_general(effective_plan)
     db_amt = (db.remaining if db.remaining is not None else db.starting) if db is not None else None
+    has_fc_item = any(m.kind in {"F", "CLS", "F/CLS"} for m in mat_items)
     if has_benefit_or_date:
         segs.extend(_render_material_segments(mat_items))
-        if is_msft and db_amt is not None and db_amt > 0:
-            if not any(m.kind in {"F", "CLS", "F/CLS"} for m in mat_items):
-                segs.append(f"F/CLS{_num_str(db_amt)}")
+        if is_msft and db_amt is not None and db_amt > 0 and not has_fc_item:
+            segs.append(f"F/CLS{_num_str(db_amt)}")
+        elif not is_msft and db is not None and not db.shared_with_cle and db_amt is not None and db_amt > 0 and not has_fc_item:
+            if any(m.kind == "SV" for m in mat_items):
+                segs.append(f"F/CLS{_num_str(db_amt)} combined")
+            else:
+                segs.append(f"F/SV/CLS{_num_str(db_amt)} combined")
 
     if not is_msft and db is not None and db.shared_with_cle:
         if db_amt is not None and db_amt > 0:
@@ -345,6 +366,61 @@ def format_plan_segments(
         segs.append(f"ID {effective_plan.member_id.strip()}")
 
     return segs
+
+
+def _plan_sort_key(plan: PlanBenefit) -> tuple[int, float]:
+    """Sort eligible plans first, then ascending exam copay (lower exam copay first)."""
+    elig_rank = 0 if (plan.exam.eligible and not plan.plan_inactive) else 1
+    copay_val = float(plan.exam.copay) if plan.exam.copay is not None else float("inf")
+    return (elig_rank, copay_val)
+
+
+def _trim_plan_labels(labels: list[str], bodies: list[str], max_len: int = 100) -> list[str]:
+    """Trim plan labels only when a multi-plan line exceeds max_len while staying distinguishable."""
+    def _line_len(idx: int, lbl: str) -> int:
+        suffix = " -D" if idx == len(labels) - 1 else ""
+        return len(f"EM {lbl} {bodies[idx]}.{suffix}")
+
+    if all(_line_len(i, lbl) <= max_len for i, lbl in enumerate(labels)):
+        return labels
+
+    tok_lists = [lbl.split() for lbl in labels]
+    # 1. Drop shared leading tokens if every label keeps at least 1 token
+    while len(tok_lists) > 1 and all(len(tl) > 1 for tl in tok_lists):
+        first = tok_lists[0][0].lower()
+        if all(tl[0].lower() == first for tl in tok_lists[1:]):
+            tok_lists = [tl[1:] for tl in tok_lists]
+        else:
+            break
+
+    trimmed = [" ".join(tl) for tl in tok_lists]
+    if all(_line_len(i, lbl) <= max_len for i, lbl in enumerate(trimmed)):
+        return trimmed
+
+    # 2. Drop generic filler words if still over 100 chars and labels stay distinct & non-empty
+    fillers = {"plan", "vision", "insurance", "eyemed", "benefit", "benefits"}
+    for i, tl in enumerate(tok_lists):
+        if _line_len(i, " ".join(tl)) <= max_len:
+            continue
+        no_fill = [t for t in tl if t.lower() not in fillers]
+        if no_fill:
+            cand = " ".join(no_fill)
+            others = {" ".join(tok_lists[j]).lower() for j in range(len(tok_lists)) if j != i}
+            if cand.lower() not in others:
+                tok_lists[i] = no_fill
+
+    # 3. Trim trailing tokens on any line still > 100 chars while remaining distinct from other labels
+    for i, tl in enumerate(tok_lists):
+        while len(tl) > 1 and _line_len(i, " ".join(tl)) > max_len:
+            cand_tokens = tl[:-1]
+            cand = " ".join(cand_tokens)
+            others = {" ".join(tok_lists[j]).lower() for j in range(len(tok_lists)) if j != i}
+            if cand.lower() in others:
+                break
+            tl = cand_tokens
+        tok_lists[i] = tl
+
+    return [" ".join(tl) for tl in tok_lists]
 
 
 def format_appointment_note(
@@ -366,18 +442,20 @@ def format_appointment_note(
         body = ". ".join(segs)
         return f"{verif_str} EM {body}. -D"
 
-    # Multiple plans (§4.2): primary first, each plan on its own line, plan names included.
-    lines: list[str] = []
-    for idx, plan in enumerate(plans):
-        segs = format_plan_segments(
-            plan, combine_equal_frame_cls=combine_equal_frame_cls
-        )
-        plan_label = normalize_plan_name_case(plan.plan_name)
-        body = ". ".join(segs)
-        if idx == 0:
-            lines.append(f"{verif_str} EM {plan_label} {body}. -D")
-        else:
-            lines.append(f"{plan_label} {body}. -D")
+    # Multiple plans (§4.2): header line + one plan per line starting 'EM <name> ...',
+    # lower exam copay first, trimmed to fit <= 100 chars per line, single -D on final line.
+    ordered_plans = sorted(plans, key=_plan_sort_key)
+    raw_labels = [normalize_plan_name_case(p.plan_name) for p in ordered_plans]
+    bodies = [
+        ". ".join(format_plan_segments(p, combine_equal_frame_cls=combine_equal_frame_cls))
+        for p in ordered_plans
+    ]
+    labels = _trim_plan_labels(raw_labels, bodies, max_len=100)
+
+    lines: list[str] = [f"{verif_str} {len(ordered_plans)} EM plans."]
+    for idx, (plan_label, body) in enumerate(zip(labels, bodies)):
+        suffix = " -D" if idx == len(ordered_plans) - 1 else ""
+        lines.append(f"EM {plan_label} {body}.{suffix}")
     return "\n".join(lines)
 
 
@@ -391,6 +469,8 @@ def format_notes_column(patient: PatientInput, plans: list[PlanBenefit]) -> str:
         p for p in plans if p.exam.eligible and not p.plan_inactive
     ]
     if not eligible_plans:
+        if any(p.exam.not_covered and not p.plan_inactive for p in plans):
+            return f"{initials} EM materials only."
         return f"{initials} EM not eligible."
 
     # §2.4 & §4.2: For multiple plans, use the lower exam copay among eligible plans
@@ -398,7 +478,7 @@ def format_notes_column(patient: PatientInput, plans: list[PlanBenefit]) -> str:
         eligible_plans,
         key=lambda p: float(p.exam.copay if p.exam.copay is not None else 0),
     )
-    copay_str = _num_str(chosen.exam.copay, default=0)
+    copay_str = _format_exam_copay_value(chosen.exam)
     parts = [f"{initials} EM {copay_str}"]
     optos_tok = _format_optos_token(chosen.retinal_imaging)
     if optos_tok is not None:
@@ -482,7 +562,7 @@ def evaluate_verification(
         if not is_occupational_plan(p.plan_name, p.benefit_level)
     ]
 
-    # 5. Not found (§3.2) + Aetna routing (§0)
+    # 5. Not found (§3.2) + Aetna/Cigna routing (§0)
     if not vision_plans:
         if insurer_route == "aetna_check_eyemed_first":
             # §0: Only if EyeMed finds nothing is it Aetna -> OUT of scope, do NOT label EM
@@ -499,6 +579,23 @@ def evaluate_verification(
                 appointment_note=None,
                 notes_column_note=None,
                 flags=flags,
+            )
+
+        if insurer_route == "cigna_check_eyemed_first":
+            if "route_to_cigna" not in flags:
+                flags.append("route_to_cigna")
+            return VerificationResult(
+                patient=patient.tab_display_name,
+                dob=patient.dob_iso,
+                date_of_service=dos_iso,
+                search=search_meta,
+                plans=[],
+                status="out_of_scope",
+                tab_status=None,
+                appointment_note=None,
+                notes_column_note=None,
+                flags=flags,
+                carrier_label="Cigna",
             )
 
         return VerificationResult(
@@ -532,31 +629,23 @@ def evaluate_verification(
             raw_portal_text=raw_portal_text,
         )
 
-    # 6. Check §3.9 TAB vs portal member-ID mismatch
-    id_mismatch_detail: dict[str, Any] | None = None
-    if patient.member_id and patient.member_id.strip():
-        tab_id_norm = patient.member_id.strip().lower()
-        portal_ids = [p.member_id.strip() for p in vision_plans if p.member_id]
-        if not any(pid.lower() == tab_id_norm for pid in portal_ids):
-            if "id_mismatch" not in flags:
-                flags.append("id_mismatch")
-            id_mismatch_detail = {
-                "tab_member_id": patient.member_id.strip(),
-                "portal_member_ids": portal_ids,
-            }
-
-    # 7. Check §3.4 inactive plan
+    # 6. Check §3.4 inactive plan
     if all(p.plan_inactive for p in vision_plans):
         if "plan_inactive" not in flags:
             flags.append("plan_inactive")
 
-    # 9. Determine eligibility status & §3.3 returning-patient LEE flag
+    # 7. Determine eligibility status & §3.3 returning-patient LEE flag
     any_exam_eligible = any(
         p.exam.eligible and not p.plan_inactive for p in vision_plans
     )
     if any_exam_eligible:
         status = "eligible"
         tab_status = "Approved"
+    elif any(p.exam.not_covered and not p.plan_inactive for p in vision_plans):
+        status = "materials_only"
+        tab_status = None
+        if "needs_exam_oop_confirmation" not in flags:
+            flags.append("needs_exam_oop_confirmation")
     else:
         status = "not_eligible"
         tab_status = "Declined"
@@ -581,6 +670,5 @@ def evaluate_verification(
         appointment_note=appt_note,
         notes_column_note=notes_col,
         flags=flags,
-        id_mismatch_detail=id_mismatch_detail,
         raw_portal_text=raw_portal_text if status == "needs_review" else None,
     )
