@@ -33,13 +33,13 @@ ALERT_PHRASES: tuple[str, ...] = (
     "no optomap",
 )
 
-# Regexes for existing practice-format lines
+# Regexes for existing practice-format lines (matches both Muse -D and Antigravity -A)
 DATED_BENEFITS_LINE_RE = re.compile(
-    r"^\d{1,2}/\d{1,2}/\d{2}\s+(?:EM|VSP|OOP|SPECTERA|SUPERIOR|DAVIS|METLIFE|VBA|AVESIS|HUMANA|AETNA|CIGNA|UHC|ANTHEM|BCBS|[A-Za-z0-9/& ]+?)\s+.*-D\s*$",
+    r"^\d{1,2}/\d{1,2}/\d{2}\s+(?:EM|VSP|OOP|SPECTERA|SUPERIOR|DAVIS|METLIFE|VBA|AVESIS|HUMANA|AETNA|CIGNA|UHC|ANTHEM|BCBS|[A-Za-z0-9/& ]+?)\s+.*-[AD]\s*$",
     re.IGNORECASE,
 )
-NEED_ID_LINE_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2}\s+\S+\s+need ID\.?\s*-D\s*$", re.IGNORECASE)
-TOGETHER_LINE_RE = re.compile(r"^Together:\s+.*-D\s*$", re.IGNORECASE)
+NEED_ID_LINE_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2}\s+\S+\s+need ID\.?\s*-[AD]\s*$", re.IGNORECASE)
+TOGETHER_LINE_RE = re.compile(r"^Together:\s+.*-[AD]\s*$", re.IGNORECASE)
 TEXT_SENT_SYMPTOMS_LINE_RE = re.compile(
     r"^(?:(?:2D|1/2D|SD|Ins)\s+text\s+[^.]+\.\s*)+$", re.IGNORECASE
 )
@@ -63,6 +63,7 @@ ALLOWED_UPPER_TOKENS = {
     "FN", "LN", "DOB", "NS", "RS", "AM", "PM", "SDT", "2DT", "1/2DT", "E", "D",
     "IM", "PPO", "HMO", "OON", "NP", "EP", "NA", "N/A", "SPECTERA", "SUPERIOR",
     "DAVIS", "METLIFE", "VBA", "AVESIS", "UHC", "BCBS", "AETNA", "CIGNA", "HUMANA",
+    "A",
 }
 
 SINGLE_PLAN_EM_VALID_NEXT_RE = re.compile(
@@ -130,6 +131,11 @@ def has_disallowed_all_caps(text: str) -> bool:
     return len(disallowed_caps) >= 3
 
 
+def _normalize_signoff_to_a(line: str) -> str:
+    """Rewrite trailing Muse sign-off '-D' to Antigravity sign-off '-A'."""
+    return re.sub(r"-D\s*$", "-A", line.rstrip())
+
+
 def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], list[str]]:
     """Validate pre-composed verification notes against §2.1.
 
@@ -161,8 +167,8 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
             stripped = line.strip()
             if not stripped:
                 continue
-            if not stripped.endswith("-D"):
-                errors.append(f"appointment_note line {idx} missing trailing ' -D' (§2.1)")
+            if not (stripped.endswith("-A") or stripped.endswith("-D")):
+                errors.append(f"appointment_note line {idx} missing trailing ' -A'/' -D' (§2.1)")
             is_vsp_line = bool(re.match(r"^\d{1,2}/\d{1,2}/\d{2}\s+VSP\b", stripped, re.IGNORECASE))
             if (is_vsp_carrier or is_vsp_line) and re.search(r"\bAuth\b", stripped, re.IGNORECASE):
                 errors.append(f"VSP appointment_note line {idx} must not contain 'Auth' (§2.1)")
@@ -174,8 +180,8 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
     if col_note:
         if not is_ascii(col_note):
             errors.append("notes_column_note contains non-ASCII characters (§2.1)")
-        if "-D" in col_note:
-            errors.append("notes_column_note must never contain '-D' (§2.1)")
+        if "-A" in col_note or "-D" in col_note:
+            errors.append("notes_column_note must never contain '-A' or '-D' (§2.1)")
         if has_disallowed_all_caps(col_note):
             errors.append("notes_column_note contains all-caps prose (§2.1)")
         if len(col_note) > NOTES_COLUMN_CAP:
@@ -286,9 +292,9 @@ def detect_alert_phrases(tab: TabState, patient_name: str, appt_time: str) -> li
 
 
 def format_together_line(names: list[str]) -> str:
-    """§2.2.17: Together: <names>. -D"""
+    """§2.2.17: Together: <names>. -A"""
     cleaned = [n.strip() for n in names if n and n.strip()]
-    return f"Together: {', '.join(cleaned)}. -D"
+    return f"Together: {', '.join(cleaned)}. -A"
 
 
 def format_with_fragment(initials: str, time_str: str, unsure: bool = False) -> str:
@@ -446,6 +452,24 @@ def _has_eyemed_gate_passed(verif: VerificationRecord | None, flags: PatientFlag
     return False
 
 
+def _has_muse_signoff(text: str) -> bool:
+    """Return True if any non-empty line ends with Muse's '-D' sign-off."""
+    return any(ln.strip().endswith("-D") for ln in text.splitlines() if ln.strip())
+
+
+def _canonical_note_for_muse_eq(text: str) -> str:
+    """Normalize a note block by stripping leading M/D/YY date prefixes and trailing -A/-D."""
+    norm_lines: list[str] = []
+    for raw in text.splitlines():
+        ln = " ".join(raw.strip().split())
+        if not ln:
+            continue
+        ln = re.sub(r"^\d{1,2}/\d{1,2}/\d{2}\s+", "", ln)
+        ln = re.sub(r"\s*-[AD]\s*$", "", ln)
+        norm_lines.append(ln.strip())
+    return "\n".join(norm_lines)
+
+
 def _already_has_practice_note(text: str) -> bool:
     for line in text.splitlines():
         if DATED_BENEFITS_LINE_RE.match(line.strip()):
@@ -553,13 +577,13 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         and "medi-cal" in tab.primary_insurance_name.lower()
         and (verif is None or verif.status == "none")
     ):
-        base_appt_lines = ["Medi-Cal -D"]
+        base_appt_lines = ["Medi-Cal -A"]
         base_col_note = None
         is_benefits_update = True
 
     # 7b. OOP Confirmed (§2.2.10)
     elif _is_oop_confirmed(tab, flags) and (verif is None or verif.status in {"none", "not_found"}):
-        base_appt_lines = [f"{verif_date_str} OOP. -D"]
+        base_appt_lines = [f"{verif_date_str} OOP. -A"]
         base_col_note = f"{inp.initials} OOP"
         plan.target_will_use_insurance = "No"
         is_benefits_update = True
@@ -596,7 +620,11 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
             plan.should_edit_tab = False
             return plan
 
-        base_appt_lines = [ln.strip() for ln in verif.appointment_note.strip().splitlines() if ln.strip()]
+        base_appt_lines = [
+            _normalize_signoff_to_a(ln.strip())
+            for ln in verif.appointment_note.strip().splitlines()
+            if ln.strip()
+        ]
         base_col_note = (verif.notes_column_note or "").strip() or None
         is_benefits_update = True
         is_materials_only = (
@@ -635,7 +663,7 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
                     plan.should_edit_tab = False
                     return plan
                 # §2.2.9 & §3.8: VSP with no ID anywhere -> VSP need ID
-                base_appt_lines = [f"{verif_date_str} VSP need ID. -D"]
+                base_appt_lines = [f"{verif_date_str} VSP need ID. -A"]
                 base_col_note = f"{inp.initials} VSP need ID."
                 is_need_id_case = True
                 is_benefits_update = True
@@ -668,11 +696,11 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
     # 8. Extra appointment-box notes (§2.2.14, §2.2.15, §2.2.17, §2.2.18, §2.2.19, §2.2.23)
     extra_both_lines: list[str] = []
     if flags.subscriber_dob_default_1900:
-        extra_both_lines.append("Confirm primary DOB, VCP shows 1/1/00 likely a default. -D")
+        extra_both_lines.append("Confirm primary DOB, VCP shows 1/1/00 likely a default. -A")
     if flags.portal_first_name_note:
-        fn_note = flags.portal_first_name_note.strip()
-        if not fn_note.endswith("-D"):
-            fn_note = f"{fn_note.rstrip('.')}. -D"
+        fn_note = _normalize_signoff_to_a(flags.portal_first_name_note.strip())
+        if not fn_note.endswith("-A"):
+            fn_note = f"{fn_note.rstrip('.')}. -A"
         extra_both_lines.append(fn_note)
 
     together_line = format_together_line(flags.together_group) if flags.together_group else None
@@ -766,16 +794,36 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         rev_duplicate=flags.rev_duplicate,
     )
 
+    sym_matches_muse = (
+        _has_muse_signoff(tab.symptoms_text)
+        and _canonical_note_for_muse_eq(sym_text) == _canonical_note_for_muse_eq(tab.symptoms_text)
+    )
+    pat_matches_muse = (
+        _has_muse_signoff(tab.patient_notes_text)
+        and _canonical_note_for_muse_eq(pat_text) == _canonical_note_for_muse_eq(tab.patient_notes_text)
+    )
+
     # §3.3 Symptoms case-only change workaround
-    if sym_text != tab.symptoms_text and sym_text.lower() == tab.symptoms_text.lower():
-        if ". -D" in sym_text:
+    if (
+        not sym_matches_muse
+        and sym_text != tab.symptoms_text
+        and sym_text.lower() == tab.symptoms_text.lower()
+    ):
+        if ". -A" in sym_text:
+            sym_text = sym_text.replace(". -A", " -A", 1)
+            plan.symptoms_case_only_workaround = True
+        elif ". -D" in sym_text:
             sym_text = sym_text.replace(". -D", " -D", 1)
             plan.symptoms_case_only_workaround = True
 
-    plan.target_symptoms = sym_text
-    plan.target_patient_notes = pat_text
-    plan.old_note_replaced = sym_replaced or pat_replaced
-    plan.old_note_removed = sym_removed or pat_removed
+    plan.target_symptoms = None if sym_matches_muse else sym_text
+    plan.target_patient_notes = None if pat_matches_muse else pat_text
+    plan.old_note_replaced = (False if sym_matches_muse else sym_replaced) or (
+        False if pat_matches_muse else pat_replaced
+    )
+    plan.old_note_removed = (False if sym_matches_muse else sym_removed) or (
+        False if pat_matches_muse else pat_removed
+    )
 
     # 12. Completed / checked-out appointment check (§3.1) — MUST NOT edit TAB
     if _is_completed_status(tab):
@@ -805,5 +853,31 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
             plan.send_dif_email = True
         if tab.dif_text_available and not _audit_shows_dif_sent(tab.audit_history, "text"):
             plan.send_dif_text = True
+
+    # 15. Skip completely when TAB already has an identical Muse (-D) note and nothing else needs updating
+    if sym_matches_muse and pat_matches_muse:
+        notes_col_matches = (plan.target_notes_column is None) or (
+            (tab.notes_column_text or "").strip() == plan.target_notes_column.strip()
+        )
+        ins_status_matches = (not plan.target_insurance_status) or (
+            (tab.insurance_status or "").strip().lower()
+            == plan.target_insurance_status.strip().lower()
+        )
+        will_use_matches = (not plan.target_will_use_insurance) or (
+            (tab.will_use_insurance or "").strip().lower()
+            == plan.target_will_use_insurance.strip().lower()
+        )
+        if (
+            notes_col_matches
+            and ins_status_matches
+            and will_use_matches
+            and not plan.move_to_check_column
+            and not plan.set_text_pref
+            and not plan.set_mail_pref
+            and not plan.send_dif_email
+            and not plan.send_dif_text
+        ):
+            plan.should_edit_tab = False
+            plan.skip_reason = "identical_muse_note"
 
     return plan

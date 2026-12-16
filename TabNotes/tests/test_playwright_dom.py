@@ -458,7 +458,7 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 )
                 self.assertEqual(
                     page.locator("#notes-col .notes-slot[data-notes-time='10:40 AM']").get_attribute("data-notes-body"),
-                    "12/01/26 EM E20. CLE 40/90%. F150. SV20. CLS150. ID 55500999991. -D\nold note",
+                    "12/01/26 EM E20. CLE 40/90%. F150. SV20. CLS150. ID 55500999991. -A\nold note",
                 )
             finally:
                 browser.close()

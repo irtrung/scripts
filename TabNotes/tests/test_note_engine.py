@@ -31,7 +31,7 @@ class TestSpecExamples(unittest.TestCase):
         plan = build_note_plan(p)
         expected_box = (
             "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. "
-            "Medical (diabetic) exam covered. ID 55500112233. -D"
+            "Medical (diabetic) exam covered. ID 55500112233. -A"
         )
         self.assertTrue(plan.should_edit_tab)
         self.assertEqual(plan.target_symptoms, expected_box)
@@ -47,7 +47,7 @@ class TestSpecExamples(unittest.TestCase):
     def test_example_2_recheck_replaces_old_dated_note(self) -> None:
         p = self.patients["Nair, Priya"]
         plan = build_note_plan(p)
-        expected_box = "12/01/26 EM E0. CLE 40/90%. F200. SV0. CLS150. ID 55500112244. -D"
+        expected_box = "12/01/26 EM E0. CLE 40/90%. F200. SV0. CLS150. ID 55500112244. -A"
         self.assertTrue(plan.should_edit_tab)
         self.assertTrue(plan.old_note_replaced)
         self.assertEqual(plan.target_symptoms, expected_box)
@@ -60,8 +60,8 @@ class TestSpecExamples(unittest.TestCase):
         p = self.patients["Webb, Marcus"]
         plan = build_note_plan(p)
         self.assertTrue(plan.should_edit_tab)
-        self.assertEqual(plan.target_symptoms, "12/01/26 VSP need ID. -D")
-        self.assertEqual(plan.target_patient_notes, "12/01/26 VSP need ID. -D")
+        self.assertEqual(plan.target_symptoms, "12/01/26 VSP need ID. -A")
+        self.assertEqual(plan.target_patient_notes, "12/01/26 VSP need ID. -A")
         self.assertEqual(plan.target_notes_column, "MW VSP need ID.")
         self.assertIsNone(plan.target_insurance_status)
 
@@ -148,7 +148,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         plan = build_note_plan(inp)
         self.assertTrue(plan.should_edit_tab)
         self.assertEqual(plan.target_will_use_insurance, "No")
-        self.assertTrue((plan.target_symptoms or "").startswith("12/01/26 OOP. -D"))
+        self.assertTrue((plan.target_symptoms or "").startswith("12/01/26 OOP. -A"))
         self.assertEqual(plan.target_notes_column, "SC OOP")
 
     def test_medi_cal_writes_only_medi_cal_and_no_notes_col(self) -> None:
@@ -161,8 +161,8 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             tab_state=TabState(primary_insurance_name="Medi-Cal"),
         )
         plan = build_note_plan(inp)
-        self.assertEqual(plan.target_symptoms, "Medi-Cal -D")
-        self.assertEqual(plan.target_patient_notes, "Medi-Cal -D")
+        self.assertEqual(plan.target_symptoms, "Medi-Cal -A")
+        self.assertEqual(plan.target_patient_notes, "Medi-Cal -A")
         self.assertIsNone(plan.target_notes_column)
 
     def test_together_with_texts_sent_and_card_preservation(self) -> None:
@@ -196,8 +196,8 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         )
         plan = build_note_plan(inp)
         # Together directly under benefits note in BOTH boxes
-        self.assertIn("Together: Alex, Jordan, Sam Chen, Riley Park. -D", plan.target_symptoms or "")
-        self.assertIn("Together: Alex, Jordan, Sam Chen, Riley Park. -D", plan.target_patient_notes or "")
+        self.assertIn("Together: Alex, Jordan, Sam Chen, Riley Park. -A", plan.target_symptoms or "")
+        self.assertIn("Together: Alex, Jordan, Sam Chen, Riley Park. -A", plan.target_patient_notes or "")
         # With in Symptoms + Notes col, NEVER in Patient Notes (§2.2.18)
         self.assertIn("With RP 220 PM", plan.target_symptoms or "")
         self.assertIn("With RP 220 PM", plan.target_notes_column or "")
@@ -213,7 +213,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertIn("Rev duplicate?", plan.target_notes_column or "")
 
     def test_symptoms_case_only_change_workaround(self) -> None:
-        old_sym = "12/01/26 em e10. cle 40/90%. f150. sv10. cls150. id 55500112233. -d"
+        old_sym = "12/01/26 em e10. cle 40/90%. f150. sv10. cls150. id 55500112233. -a"
         inp = TabNoteInput(
             patient="Reyes, Jordan",
             dob="1988-04-12",
@@ -370,7 +370,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertFalse(out.read_back_verified)
         self.assertEqual(
             out.symptoms_after,
-            "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+            "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -A",
         )
         self.assertEqual(out.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
         self.assertEqual(out.actions.status_set, "Approved")
@@ -576,7 +576,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         base.flags = PatientFlags(eyemed_checked=True)
         allowed = build_note_plan(base)
         self.assertTrue(allowed.should_edit_tab)
-        self.assertEqual(allowed.target_symptoms, "12/01/26 VSP need ID. -D")
+        self.assertEqual(allowed.target_symptoms, "12/01/26 VSP need ID. -A")
 
     def test_together_and_texts_sent_order_with_inst_fragment(self) -> None:
         inp = TabNoteInput(
@@ -604,11 +604,98 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         plan = build_note_plan(inp)
         self.assertEqual(
             plan.target_symptoms,
-            "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D\n"
-            "Together: Jordan Reyes, Alex Reyes. -D\n"
+            "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -A\n"
+            "Together: Jordan Reyes, Alex Reyes. -A\n"
             "Ins text 12/1 9:30 AM.",
         )
         self.assertEqual(plan.target_notes_column, "JR EM 10. CLE 40/90%. | InsT 12/1 9:30 AM")
+
+    def test_validator_rejects_dash_a_in_notes_column(self) -> None:
+        bad = VerificationRecord(
+            status="eligible",
+            appointment_note="12/01/26 EM E10. -A",
+            notes_column_note="JR EM 10. -A",
+        )
+        errors, _ = validate_verification_notes(bad)
+        self.assertTrue(any("-A" in e for e in errors))
+
+    def test_identical_muse_dash_d_note_skips_overwrite(self) -> None:
+        muse_line = "12/14/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D"
+        verif = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/16/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+            notes_column_note="JR EM 10. CLE 40/90%.",
+            tab_status="Approved",
+        )
+        # Case A: Muse -D note + matching status & N. Notes (even with is_recheck=True) -> identical_muse_note skip
+        full_skip = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-17",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=verif,
+            flags=PatientFlags(is_recheck=True),
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                insurance_status="Approved",
+                will_use_insurance="Yes",
+                symptoms_text=f"{muse_line}\nno optos",
+                patient_notes_text=muse_line,
+                notes_column_text="JR EM 10. CLE 40/90%.",
+            ),
+        )
+        plan_skip = build_note_plan(full_skip)
+        self.assertFalse(plan_skip.should_edit_tab)
+        self.assertEqual(plan_skip.skip_reason, "identical_muse_note")
+        self.assertIsNone(plan_skip.target_symptoms)
+        self.assertIsNone(plan_skip.target_patient_notes)
+        self.assertEqual(len(plan_skip.alerts), 1)
+
+        # Case B: Muse -D note identical, but insStatus/N. Notes not yet set -> keep -D untouched, update status/N. Notes
+        partial = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-17",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=verif,
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                insurance_status=None,
+                symptoms_text=muse_line,
+                patient_notes_text=muse_line,
+                notes_column_text=None,
+                text_pref="Yes",
+                mail="Yes",
+            ),
+        )
+        plan_partial = build_note_plan(partial)
+        self.assertTrue(plan_partial.should_edit_tab)
+        self.assertIsNone(plan_partial.target_symptoms)
+        self.assertIsNone(plan_partial.target_patient_notes)
+        self.assertEqual(plan_partial.target_insurance_status, "Approved")
+        self.assertEqual(plan_partial.target_notes_column, "JR EM 10. CLE 40/90%.")
+
+        # Case C: Different Muse -D note (copay changed) -> replaces with -A
+        diff_muse = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-17",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=verif,
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                symptoms_text="12/14/26 EM E20. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+                patient_notes_text="12/14/26 EM E20. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D",
+            ),
+        )
+        plan_diff = build_note_plan(diff_muse)
+        self.assertTrue(plan_diff.should_edit_tab)
+        self.assertTrue((plan_diff.target_symptoms or "").endswith("-A"))
+        self.assertTrue((plan_diff.target_patient_notes or "").endswith("-A"))
 
     def test_parse_flat_portal_json_record(self) -> None:
         raw = {
