@@ -189,6 +189,16 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
                 f"notes_column_note is {len(col_note)} chars (TAB event-name cap {NOTES_COLUMN_CAP})"
             )
 
+    if verif.status in {"not_eligible", "materials_only"} or verif.materials_only:
+        if appt_note and re.search(r"\bOptos\b", appt_note, re.IGNORECASE):
+            errors.append(
+                "appointment_note must omit Optos when exam is not eligible or materials-only (Dec 17 rule)"
+            )
+        if col_note and re.search(r"\bOptos\b", col_note, re.IGNORECASE):
+            errors.append(
+                "notes_column_note must omit Optos when exam is not eligible or materials-only (Dec 17 rule)"
+            )
+
     return errors, warnings
 
 
@@ -200,9 +210,9 @@ def hunt_vsp_member_id(tab: TabState) -> str | None:
             if cleaned and set(cleaned) != {"0"}:
                 return cleaned
 
-    # Primary Insurance Name often has last 4 appended, e.g. "vsp 2278"
+    # Primary Insurance Name often has last 4 appended (with or without space), e.g. "vsp 2278" or "VSP1302"
     if tab.primary_insurance_name:
-        m = re.search(r"\b(\d{4,})\b", tab.primary_insurance_name)
+        m = re.search(r"(?<!\d)(\d{4,})(?!\d)", tab.primary_insurance_name)
         if m and set(m.group(1)) != {"0"}:
             return m.group(1)
 
@@ -514,6 +524,8 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         plan.flags.append("rev_duplicate")
     if flags.needs_lee_check:
         plan.flags.append("needs_lee_check")
+    if flags.needs_exam_oop_confirmation:
+        plan.flags.append("needs_exam_oop_confirmation")
 
     # 5. Same-day patient-initiated cancel / reschedule (§2.2.20 & §3.11)
     if flags.same_day_cancel is not None:
@@ -633,12 +645,13 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         if verif.status == "need_id":
             is_need_id_case = True
 
-        # Status & "Will patient be using insurance?" (§2.4, §3.23, Dec 11 materials-only)
+        # Status & "Will patient be using insurance?" (§2.4, §3.23, Dec 17 materials-only)
         if is_materials_only:
-            # Exam isn't covered on materials-only plans -> never force cashPatient='Yes'
-            plan.target_insurance_status = verif.tab_status
-            if _is_oop_confirmed(tab, flags):
-                plan.target_will_use_insurance = "No"
+            # Exam isn't covered on materials-only plans -> Approved status, leave cashPatient untouched, emit OOP flag
+            plan.target_insurance_status = verif.tab_status or "Approved"
+            plan.target_will_use_insurance = None
+            if "needs_exam_oop_confirmation" not in plan.flags:
+                plan.flags.append("needs_exam_oop_confirmation")
         elif verif.status == "eligible":
             plan.target_insurance_status = verif.tab_status or "Approved"
             plan.target_will_use_insurance = "Yes"

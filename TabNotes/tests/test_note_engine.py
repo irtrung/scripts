@@ -103,8 +103,10 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertIn("EM E10.", plan.note_for_clinical_record or "")
 
     def test_vsp_id_hunt_finds_last4_in_primary_insurance_name(self) -> None:
-        tab = TabState(primary_insurance_name="vsp 2278")
-        self.assertEqual(hunt_vsp_member_id(tab), "2278")
+        self.assertEqual(hunt_vsp_member_id(TabState(primary_insurance_name="vsp 2278")), "2278")
+        self.assertEqual(hunt_vsp_member_id(TabState(primary_insurance_name="VSP1302")), "1302")
+        self.assertIsNone(hunt_vsp_member_id(TabState(primary_insurance_name="VSP0000")))
+        self.assertIsNone(hunt_vsp_member_id(TabState(primary_insurance_name="VSP 0000")))
 
     def test_never_write_need_id_for_eyemed(self) -> None:
         inp = TabNoteInput(
@@ -555,8 +557,40 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         )
         plan = build_note_plan(inp)
         self.assertTrue(plan.should_edit_tab)
+        self.assertEqual(plan.target_insurance_status, "Approved")
         self.assertIsNone(plan.target_will_use_insurance)
-        self.assertIsNone(plan.target_insurance_status)
+        self.assertIn("needs_exam_oop_confirmation", plan.flags)
+
+    def test_validator_rejects_optos_when_exam_not_eligible_or_materials_only(self) -> None:
+        not_elig = VerificationRecord(
+            status="not_eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM exam eligible 1/1/27. Optos 25. ID 1234. -D",
+            notes_column_note="JR EM not eligible. Optos 25.",
+        )
+        errs_ne, _ = validate_verification_notes(not_elig)
+        self.assertTrue(any("appointment_note must omit Optos" in e for e in errs_ne))
+        self.assertTrue(any("notes_column_note must omit Optos" in e for e in errs_ne))
+
+        mat_only = VerificationRecord(
+            status="materials_only",
+            carrier="EM",
+            appointment_note="12/01/26 EM materials only. Optos 25. F150. ID 1234. -D",
+            notes_column_note="JR EM materials only. Optos 25.",
+            materials_only=True,
+        )
+        errs_mo, _ = validate_verification_notes(mat_only)
+        self.assertTrue(any("appointment_note must omit Optos" in e for e in errs_mo))
+        self.assertTrue(any("notes_column_note must omit Optos" in e for e in errs_mo))
+
+        elig = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. Optos 25. F150. ID 1234. -D",
+            notes_column_note="JR EM 10. Optos 25.",
+        )
+        errs_ok, _ = validate_verification_notes(elig)
+        self.assertEqual(errs_ok, [])
 
     def test_dec14_eyemed_gate_blocks_and_allows_vsp_need_id(self) -> None:
         base = TabNoteInput(

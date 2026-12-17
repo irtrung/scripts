@@ -1,7 +1,14 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-16
+- **Date:** 2026-12-17
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-17)
+- **TAB Notes Dec 17 rule deltas (`TabNotes/`):**
+  - EM materials-only (`note_engine.py`, `models.py`, `io_loader.py`, `SPEC.md`): sets `insStatus = Approved`, leaves `cashPatient` untouched, and emits `needs_exam_oop_confirmation`.
+  - Concatenated VSP last-4 ID hunt (`hunt_vsp_member_id` in `note_engine.py`): matches `(?<!\d)(\d{4,})(?!\d)` on `primary_insurance_name` (e.g. `VSP1302`), rejecting all-zeros (`0000`).
+  - Optos validator (`validate_verification_notes` in `note_engine.py`): rejects `Optos` in both `appointment_note` and `notes_column_note` when exam is `not_eligible` or `materials_only`.
+  - Verified `39/39` offline unit + Playwright DOM tests passing (`TabNotes/tests/`).
 
 ## Completed (Office PC, 2026-12-16 / 2026-12-15)
 - **Assignment / VSP verifier Dec 14 rule alignment & live hardening (`Assignment/`):**

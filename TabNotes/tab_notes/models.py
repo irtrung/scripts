@@ -101,6 +101,7 @@ class PatientFlags:
     out_of_state_address: bool = False  # Deprecated no-op (Dec 10: flag dropped completely)
     eyemed_checked: bool = False  # Dec 14 gate: EyeMed name/DOB check ran before VSP need_id/not_found
     materials_only: bool = False  # Dec 11: EM materials-only exam not covered
+    needs_exam_oop_confirmation: bool = False  # Dec 17: exam-OOP confirmation flag for materials-only
     lee: str | None = None
     needs_lee_check: bool = False
     together_group: list[str] | None = None

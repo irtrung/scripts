@@ -96,7 +96,7 @@ The TAB script runs Pass 1. Pass 2 (portal verification) is the EyeMed / assignm
 The script receives, per patient, a verification output record (EyeMed spec §4.1 / assignment-VSP spec §4.1, either nested or flat JSON joined to the live TAB schedule by name + DOB). The script validates those strings against §2.1 (length, `-D`, case, no `Auth` on VSP, no single-plan EM plan name, no portal explanatory sentences) and places them. It never composes benefit values itself — if the verification record is missing or unclassifiable, or if a flat schedule join is missing/ambiguous, the patient is `needs_review`.
 
 - **Dropped/deprecated flags (Dec 4–10):** `out_of_state_address` produces no note or flag anywhere; `id_mismatch` produces no note or flag anywhere (`Check DOB, copay.` in `N. Notes` is emitted only for `check_dob_copay`).
-- **EM materials-only (Dec 11):** Places notes as given; never forces `cashPatient = Yes` when the exam isn't covered.
+- **EM materials-only (Dec 17):** Places notes as given, sets `insStatus = Approved`, leaves `cashPatient` untouched (staff set it after exam-OOP confirmation), and emits `needs_exam_oop_confirmation`. Optos is rejected on `not_eligible` and `materials_only` notes.
 - **Dec 14 EyeMed gate:** Non-EyeMed `need_id` / `not_found` (including `VSP need ID`) requires `eyemed_checked=True` (or `EM not found` in the note) unless OOP is confirmed; otherwise `needs_review`.
 
 (See full decision table rules 2.2.1–2.2.25 in original prompt; implemented in `tab_notes/note_engine.py`.)

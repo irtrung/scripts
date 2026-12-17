@@ -127,6 +127,7 @@ def _parse_flags(raw: dict[str, Any] | list[str] | None) -> PatientFlags:
         out_of_state_address=bool(raw.get("out_of_state_address", False)),
         eyemed_checked=bool(raw.get("eyemed_checked", False)),
         materials_only=bool(raw.get("materials_only", False)),
+        needs_exam_oop_confirmation=bool(raw.get("needs_exam_oop_confirmation", False)),
         lee=raw.get("lee"),
         needs_lee_check=bool(raw.get("needs_lee_check", False)),
         together_group=list(raw["together_group"]) if raw.get("together_group") else None,
