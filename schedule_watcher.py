@@ -16,8 +16,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import smtplib
 import ssl
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -25,11 +27,14 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 WORK_SCHEDULE_ROOT = SCRIPT_DIR / "WorkSchedule"
+ASSIGNMENT_ROOT = SCRIPT_DIR / "Assignment"
 if str(WORK_SCHEDULE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORK_SCHEDULE_ROOT))
+if str(ASSIGNMENT_ROOT) not in sys.path:
+    sys.path.insert(0, str(ASSIGNMENT_ROOT))
 
 from work_schedule.classifier import is_work_day  # noqa: E402
-from work_schedule.models import GridCell  # noqa: E402
+from work_schedule.models import AppointmentDetail, GridCell  # noqa: E402
 from work_schedule.runner import (  # noqa: E402
     PlaywrightTabBackend,
     TabSessionExpiredError,
@@ -37,10 +42,33 @@ from work_schedule.runner import (  # noqa: E402
 )
 from work_schedule.selectors import DEFAULT_LIVE_SELECTORS, TabSelectors  # noqa: E402
 
+from assignment_verifier.models import PatientInput  # noqa: E402
+from assignment_verifier.parsers import (  # noqa: E402
+    check_already_verified_state,
+    classify_carrier,
+    parse_date,
+)
+
+CARRIER_KEYWORD_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\banthem\b|\bblue\s+view\b", "Anthem Blue View Vision"),
+    (r"\bfep\b", "FEP Blue"),
+    (r"\beyemed\b|\beye\s+med\b|\bem\b", "EyeMed"),
+    (r"\bcigna\b", "Cigna"),
+    (r"\baetna\b", "Aetna"),
+    (r"\bhumana\b", "Humana Vision"),
+    (r"\bbcbs\b|\bblue\s*cross\b|\bblue\s*shield\b", "BCBS"),
+    (r"\bspectera\b|\buhc\b|\bunited\s*health", "SPECTERA"),
+    (r"\bsuperior\b", "Superior Vision"),
+    (r"\bdavis\b", "Davis Vision"),
+    (r"\bmetlife\b|\bmet\s*life\b", "MetLife"),
+    (r"\bvsp\b", "VSP"),
+)
+
 
 DEFAULT_STATE_FILE = SCRIPT_DIR / "seen_appointments.json"
 DEFAULT_SAMPLE_HTML = SCRIPT_DIR / "sample_schedule.html"
 DEFAULT_PROFILE_DIR = SCRIPT_DIR / "browser_profile"
+DEFAULT_STORAGE_STATE_FILE = SCRIPT_DIR / "playwright_state.json"
 DEFAULT_GMAIL_ADDRESS = "davidqnguyenod@gmail.com"
 DEFAULT_MUSE_MAIL_ADDRESS = "to9669@muse.ai"
 BOOKED_CLASS_TOKENS = frozenset({"a0", "a1", "a5"})
@@ -245,15 +273,281 @@ def _interactive_pause_handler(message: str) -> None:
     input("Press ENTER after Total Recall finishes loading the schedule grid...")
 
 
+def _restore_session_cookies(context: Any, storage_state_file: Path) -> int:
+    """Restore saved Playwright session cookies into ``context`` if present."""
+    if not storage_state_file.exists():
+        return 0
+    try:
+        data = json.loads(storage_state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"WARNING: Could not read storage state {storage_state_file}: {exc}",
+            file=sys.stderr,
+        )
+        return 0
+
+    cookies = data.get("cookies") if isinstance(data, dict) else None
+    if not isinstance(cookies, list) or not cookies:
+        return 0
+
+    context.add_cookies(cookies)
+    return len(cookies)
+
+
+def _save_storage_state(context: Any, storage_state_file: Path) -> None:
+    """Atomically persist Playwright cookies/storage state to ``storage_state_file``."""
+    storage_state_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{storage_state_file.name}.",
+        suffix=".tmp",
+        dir=str(storage_state_file.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        context.storage_state(path=str(tmp_path))
+        os.replace(tmp_path, storage_state_file)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _split_person_name(raw_name: str | None) -> tuple[str, str]:
+    """Split 'Last, First' or 'First Last' into (first_name, last_name)."""
+    cleaned = " ".join((raw_name or "").strip().split())
+    if not cleaned:
+        return "", ""
+    if "," in cleaned:
+        last_part, first_part = cleaned.split(",", 1)
+        return first_part.strip(), last_part.strip()
+    tokens = cleaned.split(" ")
+    if len(tokens) == 1:
+        return tokens[0], ""
+    return " ".join(tokens[:-1]), tokens[-1]
+
+
+def _infer_carrier_from_text(*texts: str | None) -> str:
+    """Infer carrier name from TAB insurance/notes text when insurance_plan is empty."""
+    for raw in texts:
+        text = (raw or "").strip()
+        if not text:
+            continue
+        for pat, label in CARRIER_KEYWORD_PATTERNS:
+            if re.search(pat, text, re.IGNORECASE):
+                return label
+    return ""
+
+
+def build_assignment_patient_from_detail(
+    workday: date,
+    cell: GridCell,
+    detail: AppointmentDetail,
+    *,
+    ins_status: str | None = None,
+) -> dict[str, Any]:
+    """Convert a TAB Update Appointment detail into an Assignment verifier JSON dict."""
+    raw_patient = (detail.patient_name or cell.patient_name or "").strip()
+    first_name, last_name = _split_person_name(raw_patient)
+
+    primary_ins = (detail.insurance_plan or "").strip() or None
+    carrier = primary_ins or _infer_carrier_from_text(detail.symptoms, detail.patient_notes)
+
+    sub_first: str | None = None
+    sub_last: str | None = None
+    if detail.insurance_subscriber and detail.insurance_subscriber.strip():
+        sf, sl = _split_person_name(detail.insurance_subscriber)
+        if sf and sl and (
+            sf.strip().lower() != first_name.lower() or sl.strip().lower() != last_name.lower()
+        ):
+            sub_first, sub_last = sf, sl
+
+    return {
+        "first_name": first_name,
+        "last_name": last_name,
+        "dob": detail.dob.isoformat() if detail.dob else "",
+        "carrier": carrier,
+        "primary_insurance_name": primary_ins,
+        "appointment_date": workday.isoformat(),
+        "member_id": (detail.insurance_member_id or "").strip() or None,
+        "subscriber_first_name": sub_first,
+        "subscriber_last_name": sub_last,
+        "symptoms": detail.symptoms or "",
+        "patient_notes": detail.patient_notes or "",
+        "existing_tab_status": (ins_status or "").strip() or None,
+        "existing_note": (detail.patient_notes or "").strip() or None,
+    }
+
+
+def filter_vcp_eligible_patients(raw_patients: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only unverified patients routed to VCP with valid name + DOB."""
+    eligible: list[dict[str, Any]] = []
+    for rec in raw_patients:
+        fn = str(rec.get("first_name") or "").strip()
+        ln = str(rec.get("last_name") or "").strip()
+        dob_raw = str(rec.get("dob") or "").strip()
+        dob_parsed = parse_date(dob_raw) if dob_raw else None
+        if not fn or not ln or dob_parsed is None:
+            continue
+
+        carrier = str(rec.get("carrier") or "").strip()
+        primary_ins = rec.get("primary_insurance_name")
+        if not carrier and not primary_ins:
+            continue
+
+        routing = classify_carrier(carrier, str(primary_ins) if primary_ins else None)
+        if routing.route != "vcp":
+            continue
+
+        pat_obj = PatientInput(
+            first_name=fn,
+            last_name=ln,
+            dob=dob_parsed,
+            carrier=carrier or str(primary_ins or ""),
+            primary_insurance_name=str(primary_ins) if primary_ins else None,
+            existing_tab_status=rec.get("existing_tab_status"),
+            existing_note=rec.get("existing_note"),
+        )
+        skip_verified, _reason = check_already_verified_state(pat_obj)
+        if skip_verified:
+            continue
+
+        eligible.append(rec)
+    return eligible
+
+
+def launch_background_vcp_verifier(
+    vcp_patients: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+    assignment_root: Path | None = None,
+) -> Path | None:
+    """Write a git-ignored Assignment batch JSON and launch headless verify_assignment.py detached."""
+    if not vcp_patients:
+        return None
+    if dry_run:
+        print(
+            f"DRY RUN: Would trigger VCP for {len(vcp_patients)} new VCP-eligible patient(s)."
+        )
+        return None
+
+    root = assignment_root or ASSIGNMENT_ROOT
+    inputs_dir = root / "inputs"
+    runs_dir = root / "runs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    batch_path = inputs_dir / f"watcher_{ts}.json"
+    log_path = runs_dir / f"watcher_vcp_{ts}.log"
+    state_path = runs_dir / "state.json"
+
+    batch_path.write_text(json.dumps(vcp_patients, indent=2), encoding="utf-8")
+
+    cmd = [
+        sys.executable,
+        str(root / "verify_assignment.py"),
+        "--input",
+        str(batch_path),
+        "--headless",
+        "--ephemeral",
+        "--state-file",
+        str(state_path),
+        "--poll-interval",
+        "120",
+        "--poll-timeout",
+        "1800",
+        "--notify-muse-on-complete",
+    ]
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(root),
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with open(log_path, "ab") as log_handle:
+        popen_kwargs["stdout"] = log_handle
+        popen_kwargs["stderr"] = subprocess.STDOUT
+        subprocess.Popen(cmd, **popen_kwargs)
+
+    print(
+        f"Triggered background VCP verification for {len(vcp_patients)} patient(s) "
+        f"-> {batch_path.name} (log: {log_path.name})."
+    )
+    return batch_path
+
+
+def _read_new_appointment_detail(
+    backend: PlaywrightTabBackend,
+    workday: date,
+    cell: GridCell,
+) -> tuple[AppointmentDetail | None, str | None]:
+    """Open one newly booked appointment detail page and return (detail, ins_status)."""
+    detail_url = cell.detail_url
+    patient_name = cell.patient_name or ""
+    if not detail_url:
+        return None, None
+    page = backend.page
+    prev_url = page.url
+    try:
+        if detail_url.startswith("javascript:"):
+            backend._navigate_to_date(workday)
+            link = page.locator(f'a[href="{detail_url}"]').first
+            if link.count() == 0:
+                return None, None
+            link.click()
+        else:
+            page.goto(detail_url, wait_until="domcontentloaded", timeout=backend.grid_timeout_ms)
+
+        page.locator(backend.selectors.detail_container_selector).first.wait_for(
+            state="visible", timeout=backend.grid_timeout_ms
+        )
+        detail = backend._extract_detail_fields_from_current_page(patient_name)
+        ins_status = None
+        ins_loc = page.locator("select[name='insStatus']").first
+        if ins_loc.count() > 0:
+            try:
+                ins_status = (ins_loc.input_value() or "").strip() or None
+            except Exception:
+                ins_status = None
+        return detail, ins_status
+    finally:
+        try:
+            navigated_back = False
+            if backend.selectors.detail_back_to_grid_selector:
+                back = page.locator(backend.selectors.detail_back_to_grid_selector).first
+                if back.count() > 0 and back.is_visible():
+                    back.click()
+                    backend._wait_for_grid_ready(retries=1)
+                    navigated_back = True
+            if not navigated_back and not detail_url.startswith("javascript:"):
+                page.goto(prev_url, wait_until="domcontentloaded", timeout=backend.grid_timeout_ms)
+                backend._wait_for_grid_ready(retries=1)
+            elif not navigated_back:
+                backend.escape_to_home()
+        except Exception:
+            backend.escape_to_home()
+
+
 def _scan_dates_with_playwright(
     workdays: list[date],
     *,
     profile_dir: Path,
+    storage_state_file: Path | None = None,
     sample_html: Path | None,
     headless: bool,
     login_only: bool,
-) -> dict[date, list[BookedSlot]]:
-    """Open Total Recall (or a sample HTML file) and extract zero-PHI booked slots."""
+    known_ids_by_date: dict[str, set[str]] | None = None,
+    fetch_new_details: bool = False,
+) -> tuple[dict[date, list[BookedSlot]], list[dict[str, Any]]]:
+    """Open Total Recall (or a sample HTML file) and extract zero-PHI booked slots + optional new-patient details."""
     from playwright.sync_api import sync_playwright
 
     if sample_html is not None:
@@ -268,6 +562,7 @@ def _scan_dates_with_playwright(
     )
 
     scanned: dict[date, list[BookedSlot]] = {}
+    new_patient_records: list[dict[str, Any]] = []
     with sync_playwright() as pw:
         browser = None
         context = None
@@ -281,6 +576,12 @@ def _scan_dates_with_playwright(
                     user_data_dir=str(profile_dir),
                     headless=headless,
                 )
+                if (
+                    not login_only
+                    and storage_state_file is not None
+                    and storage_state_file.exists()
+                ):
+                    _restore_session_cookies(context, storage_state_file)
 
             page = context.pages[0] if context.pages else context.new_page()
             backend = PlaywrightTabBackend(
@@ -291,17 +592,67 @@ def _scan_dates_with_playwright(
 
             outcome = backend.open_and_sign_in()
             if login_only:
-                print(
-                    f"Login verified ({outcome}). Saved session profile to {profile_dir}."
-                )
-                return scanned
+                if storage_state_file is not None:
+                    _save_storage_state(context, storage_state_file)
+                    print(
+                        f"Login verified ({outcome}). Saved session profile to {profile_dir} "
+                        f"and session state to {storage_state_file}."
+                    )
+                else:
+                    print(
+                        f"Login verified ({outcome}). Saved session profile to {profile_dir}."
+                    )
+                return scanned, new_patient_records
 
             for workday in workdays:
                 cells, _details, _raw_text, _load_ms = backend.read_day_grid(
                     workday,
                     include_details=False,
                 )
-                scanned[workday] = extract_booked_slots(workday, cells)
+                day_slots = extract_booked_slots(workday, cells)
+                scanned[workday] = day_slots
+
+                if fetch_new_details and known_ids_by_date is not None and sample_html is None:
+                    d_iso = workday.isoformat()
+                    known_ids = known_ids_by_date.get(d_iso, set())
+                    new_ids = {slot.id for slot in day_slots if slot.id not in known_ids}
+                    if new_ids:
+                        cell_by_id: dict[str, GridCell] = {}
+                        for cell in cells:
+                            if cell.column not in {"exam", "check"} or not cell.detail_url:
+                                continue
+                            if cell.appointment_id and cell.appointment_id.startswith("a:"):
+                                cid = str(cell.appointment_id)
+                            else:
+                                raw_sig = f"{d_iso}|{cell.time_label}|{cell.column}|{cell.raw_text}"
+                                cid = f"slot:{hashlib.sha256(raw_sig.encode('utf-8')).hexdigest()[:16]}"
+                            cell_by_id.setdefault(cid, cell)
+                        for slot_id in sorted(new_ids):
+                            target_cell = cell_by_id.get(slot_id)
+                            if target_cell is None or not target_cell.detail_url:
+                                continue
+                            try:
+                                detail, ins_status = _read_new_appointment_detail(
+                                    backend, workday, target_cell
+                                )
+                                if detail is not None:
+                                    new_patient_records.append(
+                                        build_assignment_patient_from_detail(
+                                            workday,
+                                            target_cell,
+                                            detail,
+                                            ins_status=ins_status,
+                                        )
+                                    )
+                            except Exception as exc:
+                                print(
+                                    f"WARNING: Detail read failed for new slot on {d_iso}: {exc}",
+                                    file=sys.stderr,
+                                )
+                                backend.escape_to_home()
+
+            if sample_html is None and storage_state_file is not None:
+                _save_storage_state(context, storage_state_file)
         finally:
             if context is not None:
                 try:
@@ -314,7 +665,7 @@ def _scan_dates_with_playwright(
                 except Exception:
                     pass
 
-    return scanned
+    return scanned, new_patient_records
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -367,6 +718,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Override persistent Chromium profile directory for Total Recall cookies.",
     )
+    parser.add_argument(
+        "--storage-state-file",
+        type=Path,
+        help=(
+            "Override Playwright storage state JSON file for Total Recall session cookies "
+            f"(default: {DEFAULT_STORAGE_STATE_FILE.name})."
+        ),
+    )
+    parser.add_argument(
+        "--no-pull-vcp",
+        action="store_true",
+        help="Disable automatic background VCP verification when new VCP-eligible appointments are detected.",
+    )
     return parser
 
 
@@ -385,6 +749,13 @@ def main(argv: list[str] | None = None) -> int:
     if not profile_dir.is_absolute():
         profile_dir = SCRIPT_DIR / profile_dir
 
+    env_storage_state = os.environ.get("TOTAL_RECALL_STORAGE_STATE_FILE", "").strip()
+    storage_state_file = args.storage_state_file or (
+        Path(env_storage_state) if env_storage_state else DEFAULT_STORAGE_STATE_FILE
+    )
+    if not storage_state_file.is_absolute():
+        storage_state_file = SCRIPT_DIR / storage_state_file
+
     state_file = args.state_file
     if not state_file.is_absolute():
         state_file = SCRIPT_DIR / state_file
@@ -400,7 +771,13 @@ def main(argv: list[str] | None = None) -> int:
         if not sample_html.exists():
             print(f"ERROR: Sample HTML file not found: {sample_html}", file=sys.stderr)
             return 1
-    elif args.dry_run and not args.live and not profile_dir.exists() and DEFAULT_SAMPLE_HTML.exists():
+    elif (
+        args.dry_run
+        and not args.live
+        and not profile_dir.exists()
+        and not storage_state_file.exists()
+        and DEFAULT_SAMPLE_HTML.exists()
+    ):
         sample_html = DEFAULT_SAMPLE_HTML
         print(
             f"[dry-run] Using {DEFAULT_SAMPLE_HTML.name} (no saved browser profile at {profile_dir})."
@@ -411,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
             _scan_dates_with_playwright(
                 workdays,
                 profile_dir=profile_dir,
+                storage_state_file=storage_state_file,
                 sample_html=None,
                 headless=False,
                 login_only=True,
@@ -424,19 +802,30 @@ def main(argv: list[str] | None = None) -> int:
         print("No clinic workdays found in target 7-day window.")
         return 0
 
+    env_pull_vcp = os.environ.get("SCHEDULE_WATCHER_PULL_VCP", "1").strip().lower()
+    pull_vcp = (not args.no_pull_vcp) and env_pull_vcp not in {"0", "false", "no", "off"}
+
+    seen_by_date, is_first_run = load_seen_state(state_file)
+    known_ids_by_date = {
+        d_iso: set(slot_map.keys()) for d_iso, slot_map in seen_by_date.items()
+    }
+
     try:
-        scanned = _scan_dates_with_playwright(
+        scanned, new_patient_records = _scan_dates_with_playwright(
             workdays,
             profile_dir=profile_dir,
+            storage_state_file=storage_state_file,
             sample_html=sample_html,
             headless=not args.headed,
             login_only=False,
+            known_ids_by_date=known_ids_by_date,
+            fetch_new_details=pull_vcp and not is_first_run,
         )
     except (TabSessionExpiredError, TabSessionStalledError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    seen_by_date, is_first_run = load_seen_state(state_file)
+    vcp_candidates = filter_vcp_eligible_patients(new_patient_records) if pull_vcp else []
 
     if args.dry_run:
         if is_first_run:
@@ -458,6 +847,10 @@ def main(argv: list[str] | None = None) -> int:
             if new_slots:
                 any_new = True
                 print(f"DRY RUN: Would send NEW {workday.strftime('%m/%d')}")
+        if pull_vcp and vcp_candidates:
+            launch_background_vcp_verifier(vcp_candidates, dry_run=True)
+        elif pull_vcp and any_new and not is_first_run and sample_html is None:
+            print("DRY RUN: No new VCP-eligible patients found.")
         if not any_new:
             print("DRY RUN: No new appointments found.")
         return 0
@@ -508,6 +901,14 @@ def main(argv: list[str] | None = None) -> int:
         seen_by_date[d_iso] = existing_for_date
 
     save_seen_state(state_file, seen_by_date, today)
+    if pull_vcp and vcp_candidates:
+        try:
+            launch_background_vcp_verifier(vcp_candidates, dry_run=False)
+        except Exception as exc:
+            print(
+                f"ERROR launching background VCP verification: {exc}",
+                file=sys.stderr,
+            )
     if emails_sent == 0 and not had_send_error:
         print(f"No new appointments across {len(workdays)} workday(s).")
     return 1 if had_send_error else 0

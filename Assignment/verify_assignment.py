@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import smtplib
+import ssl
 import sys
 from datetime import date, datetime
+from email.message import EmailMessage
 from pathlib import Path
 
 from assignment_verifier.formatter import evaluate_verification
@@ -33,6 +36,7 @@ from assignment_verifier.runner import (
     AssignmentBatchRunner,
     PlaywrightEyefinityBackend,
     PlaywrightVcpBackend,
+    SignInFailedError,
     run_supervised_detail_discovery,
     run_supervised_discovery,
 )
@@ -40,6 +44,88 @@ from assignment_verifier.selectors import DEFAULT_EYEFINITY_SELECTORS, DEFAULT_V
 from assignment_verifier.vault import default_credential_vault, prompt_and_save_credentials
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_GMAIL_ADDRESS = "davidqnguyenod@gmail.com"
+DEFAULT_MUSE_MAIL_ADDRESS = "to9669@muse.ai"
+COMPLETED_NOTIFY_STATUSES = frozenset(
+    {"eligible", "not_eligible", "not_found", "incomplete_missing_employer"}
+)
+
+
+def _load_env_file(env_path: Path) -> None:
+    """Load key=value pairs from `.env` if present without overriding existing env vars."""
+    if not env_path.exists():
+        return
+    try:
+        from dotenv import load_dotenv  # type: ignore
+
+        load_dotenv(dotenv_path=env_path, override=False)
+        return
+    except ImportError:
+        pass
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+def notify_muse_completed_dates(
+    results: list[VerificationResult],
+    *,
+    prefix: str = "NEW",
+    gmail_address: str | None = None,
+    gmail_app_password: str | None = None,
+    muse_mail_address: str | None = None,
+) -> list[str]:
+    """Send one zero-PHI trigger email per completed appointment date (MM/DD) to Muse Mail."""
+    completed_dates: list[date] = sorted(
+        {
+            dt
+            for res in results
+            if res.status in COMPLETED_NOTIFY_STATUSES
+            and (dt := parse_date(res.date_of_service)) is not None
+        }
+    )
+    if not completed_dates:
+        return []
+
+    if gmail_app_password is None:
+        _load_env_file(SCRIPT_DIR.parent / ".env")
+    from_addr = (gmail_address or os.environ.get("GMAIL_ADDRESS", DEFAULT_GMAIL_ADDRESS)).strip()
+    app_pw = (
+        gmail_app_password
+        if gmail_app_password is not None
+        else os.environ.get("GMAIL_APP_PASSWORD", "")
+    ).strip()
+    to_addr = (
+        muse_mail_address or os.environ.get("MUSE_MAIL_ADDRESS", DEFAULT_MUSE_MAIL_ADDRESS)
+    ).strip()
+    if not app_pw:
+        raise RuntimeError(
+            "GMAIL_APP_PASSWORD is missing. Set it in .env before sending completion triggers."
+        )
+
+    clean_prefix = prefix.strip() or "NEW"
+    sent: list[str] = []
+    ssl_context = ssl.create_default_context()
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl_context, timeout=30) as server:
+        server.login(from_addr, app_pw)
+        for dt in completed_dates:
+            trigger = f"{clean_prefix} {dt.strftime('%m/%d')}"
+            msg = EmailMessage()
+            msg["From"] = from_addr
+            msg["To"] = to_addr
+            msg["Subject"] = trigger
+            msg.set_content(trigger)
+            server.send_message(msg)
+            sent.append(trigger)
+    return sent
 
 
 def _print_human_summary(results: list[VerificationResult]) -> None:
@@ -273,6 +359,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Read existing VCP Submitted Requests rows only without submitting new searches (§2.4 ownership guard).",
     )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run Chromium headless and fail fast instead of pausing interactively if vault auto-login cannot complete.",
+    )
+    parser.add_argument(
+        "--notify-muse-on-complete",
+        action="store_true",
+        help="Send one zero-PHI Gmail SMTP trigger per distinct completed appointment date (MM/DD) to Muse Mail.",
+    )
+    parser.add_argument(
+        "--notify-muse-prefix",
+        default="NEW",
+        help="Trigger prefix for --notify-muse-on-complete (default: 'NEW' -> 'NEW MM/DD').",
+    )
     return parser
 
 
@@ -341,17 +442,22 @@ def main(argv: list[str] | None = None) -> int:
 
     vault = None if args.no_keychain else default_credential_vault()
 
+    def _headless_pause_handler(msg: str) -> None:
+        raise SignInFailedError(f"Headless sign-in required operator action: {msg}")
+
+    pause_fn = _headless_pause_handler if args.headless else None
+
     with sync_playwright() as pw:
-        # Headed browser so operator can sign in manually or reuse persistent session / Keychain (§0 & §1.2)
+        # Headed browser so operator can sign in manually, or headless for unattended Task Scheduler runs
         if args.ephemeral:
-            browser = pw.chromium.launch(headless=False)
+            browser = pw.chromium.launch(headless=args.headless)
             context = browser.new_context()
             closer = browser.close
             vcp_page = context.new_page()
         else:
             profile_path = Path(args.profile_dir)
             profile_path.mkdir(parents=True, exist_ok=True)
-            context = pw.chromium.launch_persistent_context(str(profile_path), headless=False)
+            context = pw.chromium.launch_persistent_context(str(profile_path), headless=args.headless)
             closer = context.close
             vcp_page = context.pages[0] if context.pages else context.new_page()
         eyefinity_page = context.new_page()
@@ -360,11 +466,13 @@ def main(argv: list[str] | None = None) -> int:
                 vcp_page,
                 selectors=DEFAULT_VCP_SELECTORS,
                 expected_store_header=args.store_header,
+                pause_prompt_fn=pause_fn,
                 vault=vault,
             )
             eyefinity_backend = PlaywrightEyefinityBackend(
                 eyefinity_page,
                 selectors=DEFAULT_EYEFINITY_SELECTORS,
+                pause_prompt_fn=pause_fn,
                 vault=vault,
             )
             runner = AssignmentBatchRunner(
@@ -387,6 +495,20 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Saved JSON results:   {out_path}")
     print(f"Saved filing extract: {filing_path}")
     print(f"Saved run log:        {log_path}")
+    if args.notify_muse_on_complete:
+        try:
+            sent_triggers = notify_muse_completed_dates(
+                results, prefix=args.notify_muse_prefix
+            )
+            if sent_triggers:
+                print(f"Sent Muse completion trigger(s): {', '.join(sent_triggers)}")
+            else:
+                print("No completed VCP results to notify Muse about.")
+        except Exception as exc:
+            print(
+                f"WARNING: Failed to send Muse completion trigger: {exc}",
+                file=sys.stderr,
+            )
     return 0
 
 

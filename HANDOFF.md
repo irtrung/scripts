@@ -1,7 +1,14 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-17
+- **Date:** 2026-12-18
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-18)
+- **Schedule Watcher -> Headless VCP trigger & Muse completion loop (`schedule_watcher.py`, `Assignment/`):**
+  - Wired `schedule_watcher.py` to detect newly booked TAB appointments, extract details for new VCP-eligible slots only (keeping `seen_appointments.json` strictly zero-PHI and keeping immediate `NEW MM/DD` Muse Mail triggers), and launch detached headless `Assignment/verify_assignment.py --headless --ephemeral --state-file Assignment/runs/state.json --poll-interval 120 --poll-timeout 1800 --notify-muse-on-complete` (opt-out via `--no-pull-vcp` or `SCHEDULE_WATCHER_PULL_VCP=0`).
+  - Added `--headless`, `--notify-muse-on-complete`, and `--notify-muse-prefix` (default `NEW`) to `Assignment/verify_assignment.py` so Muse Mail receives one zero-PHI `NEW MM/DD` trigger per distinct appointment date when VCP finishes (`eligible`, `not_eligible`, `not_found`, or `incomplete_missing_employer`); skips SMTP when only `pending`/`skip_already_verified`/`out_of_scope`/`no_portal`.
+  - Added unit tests in `Assignment/tests/test_schedule_watcher_vcp.py`. Verified `44/44` offline unit + Playwright mock-DOM tests passing (`Assignment/tests/`) and live `schedule_watcher.py --dry-run` passing cleanly (`0` errors, `0` new).
+  - Coordination agreed with user: this script owns VCP submission; Muse stays read-only on VCP `Submitted Request` and keeps owning the EyeMed-before-texting gate (`eyemed_check_before_text`).
 
 ## Completed (Office PC, 2026-12-17)
 - **TAB Notes Dec 17 rule deltas (`TabNotes/`):**
