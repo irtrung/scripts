@@ -456,7 +456,7 @@ def launch_background_vcp_verifier(
         "--poll-interval",
         "120",
         "--poll-timeout",
-        "1800",
+        "14400",
         "--notify-muse-on-complete",
     ]
 
