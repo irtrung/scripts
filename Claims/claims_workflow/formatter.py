@@ -85,7 +85,9 @@ def render_claims_report(report: ClaimsRunReport) -> str:
     pass1 = [c for c in report.filed_claims if c.pass_number == 1]
     pass2 = [c for c in report.filed_claims if c.pass_number != 1]
     total_filed = len(report.filed_claims)
-    auth_verified_count = sum(1 for c in report.filed_claims if c.authorized_verified)
+    auth_verified_count = sum(
+        1 for c in report.filed_claims if c.authorized_verified
+    ) + sum(1 for a in report.already_filed if a.authorized_verified)
     total_paid_amount = sum(
         (p.rev_payment_entered for p in report.payments_recorded),
         start=Decimal("0.00"),
@@ -161,12 +163,27 @@ def render_claims_report(report: ClaimsRunReport) -> str:
     # 4.4 Payments recorded in RevolutionEHR
     lines.append("## Payments recorded in RevolutionEHR")
     if report.payments_recorded:
-        pay_date = _fmt_short_date(report.payments_recorded[0].payment_date)
-        lines.append(
-            f"One Eyemed insurance payment, {_fmt_money_2dp(total_paid_amount)} total, "
-            f"payment date {pay_date}, method Check, no check number. "
-            "Each invoice verified PAID with $0.00 balance after posting."
-        )
+        distinct_dates = sorted({p.payment_date for p in report.payments_recorded})
+        if len(distinct_dates) == 1:
+            pay_date = _fmt_short_date(distinct_dates[0])
+            lines.append(
+                f"One Eyemed insurance payment, {_fmt_money_2dp(total_paid_amount)} total, "
+                f"payment date {pay_date}, method Check, no check number. "
+                "Each invoice verified PAID with $0.00 balance after posting."
+            )
+        else:
+            batch_parts = []
+            for dt in distinct_dates:
+                dt_items = [p for p in report.payments_recorded if p.payment_date == dt]
+                dt_total = sum((p.rev_payment_entered for p in dt_items), start=Decimal("0.00"))
+                batch_parts.append(
+                    f"{_fmt_short_date(dt)} ({len(dt_items)} invoices, {_fmt_money_2dp(dt_total)})"
+                )
+            lines.append(
+                f"{len(distinct_dates)} combined Eyemed insurance payments ({', '.join(batch_parts)}), "
+                f"{_fmt_money_2dp(total_paid_amount)} total, method Check, no check number. "
+                "Each invoice verified PAID with $0.00 balance after posting."
+            )
         lines.append("")
         lines.append(
             "| EyeMed claim | Patient | DOS | EyeMed paid | Member resp | Rev invoice | Rev payment entered | Balance after |"
@@ -270,6 +287,19 @@ def render_claims_report(report: ClaimsRunReport) -> str:
     else:
         lines.append("- None.")
     lines.append("")
+
+    # Planned actions for --dry-run-live
+    if report.is_dry_run or report.dry_run_actions:
+        lines.append("## Planned actions (dry-run-live — no writes performed)")
+        if report.dry_run_actions:
+            for act in report.dry_run_actions:
+                dos_part = f" (DOS {_fmt_short_date(act.dos)})" if act.dos else ""
+                lines.append(
+                    f"- [{act.stage}] `{act.action}` — {act.patient_name}{dos_part}: {act.summary}"
+                )
+        else:
+            lines.append("- No write actions planned.")
+        lines.append("")
 
     # Skipped per ignore list (§3.1, kept separate from Flag and Deviations)
     if report.skipped_ignore:

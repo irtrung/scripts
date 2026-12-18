@@ -7,7 +7,7 @@ All patient names, dates, IDs, and claim numbers in this document are fake/dummy
 ## 0. Definitions & Operator Decisions
 
 - Assignment claim = any plan besides EyeMed/Aetna, filed on the EyeMed site as an assignment plan. Includes VSP, Spectera, Davis, MetLife, Superior, FEP Blue Cross Blue Shield (Davis), and similar.
-- EyeMed-plan claim = a claim under an EyeMed plan (including Aetna plans checked first on the EyeMed portal). These are NOT assignment claims.
+- EyeMed-plan claim = a claim under an EyeMed plan (including Humana, Anthem Blue View, Microsoft General, and Aetna plans checked first on the EyeMed portal). These are NOT assignment claims.
 - Aetna rule: check the regular EyeMed portal first with name/DOB. Only call it Aetna if the Aetna ID is required to find benefits on the Aetna page.
 - Do Davis/MetLife too. If no MetLife plan is found, use the corresponding VSP plan.
 - Cadence: no weekly filing; one-off runs only.
@@ -39,12 +39,13 @@ All patient names, dates, IDs, and claim numbers in this document are fake/dummy
 - TAB sign-in quirks (for reference, if the script ever touches TAB): a fresh sign-in is slow — the first Sign In click looks unresponsive (~30 seconds to submit), the first redirect can fail with "Failed to validate data received – Jwt Token isn't valid", and clicking "< Back To Home" (or a tab reload) re-runs the flow and loads the schedule. Do not hammer a failed sign-in: repeated failed sign-ins locked the account Oct 30–31, 2026, and unlocking requires the location's Admin Account holder. TAB stall rule: if TAB stalls, the sign-in fails, or the site says it is in use, close the browser session immediately, wait 15 minutes idle with no browser open, then open a fresh session and try once more. If the second attempt also fails, stop the run and report it.
 - TO CONFIRM on first live run: whether EyeMed, VCP, or RevolutionEHR ever show a 2FA challenge, and the exact menu label / click path to the EyeMed eligibility / claim search if it differs from the paths below.
 
-### 1.3 RevolutionEHR — reach the pending list
+### 1.3 RevolutionEHR — reach the pending list & CSV export
 
 1. Sign in at https://revolutionehr.com/pms/index.html (saved login).
-2. Left menu: Accounting > Invoices > Pending > Insurance.
-3. Click Export. Save the CSV.
-4. Work from the CSV rows oldest first. Match every patient against both the pending list and the CSV before filing anything.
+2. Left menu: Accounting > Invoices > Pending > Insurance (plus Authorized for payment matching).
+3. Automate clicking the toolbar **Export** icon (`button.maj-toolbar-btn:has(.fa-download)`) after selecting `Pending`/`Authorized` and `Payer Type = Insurance` + `Search` to save the CSVs into `Claims/inputs/`, with manual drop into `Claims/inputs/` as fallback (`--no-auto-export` or explicit `--pending-csv` / `--authorized-csv`).
+4. **Strict CSV schema check (verified live Dec 16):** Live RevolutionEHR exports carry columns `Approval` (`false` = Pending, `true` = Authorized), `Status` (`Active`), `Age`, `#` (invoice number), `Payer`, `Patient`, `Invoice Date`, `Service Date`, `Statement Date`, `Amount`, and `Balance`. Inspect headers on load and fail loud (`CsvSchemaError`) if any required column (`#` / Invoice #, Patient, Service Date / DOS) is missing. CPT/exam code, gender, write-off, and secondary insurance are NOT in the Rev export — when omitted from the CSV, read them from the RevolutionEHR invoice detail page or filing extract (exam code MUST come from the Rev invoice, never defaulted).
+5. Work from the CSV rows oldest first. Match every patient against both the pending list and the CSV before filing anything.
 
 ### 1.4 RevolutionEHR — authorize an invoice
 
@@ -53,16 +54,17 @@ All patient names, dates, IDs, and claim numbers in this document are fake/dummy
 3. Change the invoice from Pending to Authorized.
 4. Reload / re-open the invoice and verify the status is Authorized before reporting it done.
 5. Never authorize an invoice only because a patient with the same name was filed on another date.
+6. **Dec 14 finding — internal Rev claim creation:** Authorizing a Rev invoice automatically creates an internal Rev claim (`Submit Status: "Ready to submit"`, `Electronic`, no `Submit Date`). This is expected Rev behavior so the invoice displays in the Claims screen. **Hard rule: the script must NEVER submit claims in RevolutionEHR** — claim filing happens on the EyeMed site only. Note that the ~9,570-item `Ready to submit` list in Rev is the old 2017 backlog, not new claims.
 
-### 1.5 RevolutionEHR — record a payment
+### 1.5 RevolutionEHR — record a payment (batched)
 
 1. Accounting > Invoices.
 2. Click Receive Payment for: Insurance.
-3. Click a plan, then check the box for the invoice — the box autofills the full payment for the balance.
-4. Enter the total payment amount in the header. It has to match the sum of the per-invoice payments before pressing Apply Payments.
-5. Payment Date = the payment / disbursement date. Method = Check. No check number is needed — just match patient name / DOS.
+3. Click a payer (e.g. `Eyemed`), then check the box for **all** matched invoices in that `(payer, payment_date)` batch — each box autofills the full payment for that invoice's balance.
+4. Enter **one combined payment** per `(payer, payment_date)` batch: header total payment amount = sum of the selected per-invoice payments before pressing Apply Payments (never post separate per-invoice payments when multiple invoices share a payer and payment date).
+5. Payment Date = disbursement date if reliably shown, else EyeMed Paid date shown, else run date. Method = Check. No check number is needed — just match patient name / DOS.
 6. Press Apply Payments. (Save as Pending only saves a draft — do not use it as a completed posting.)
-7. Verify after posting: the invoice balance goes to $0.00 and status is PAID. Check the Payment History tab.
+7. Verify after posting: each invoice balance goes to $0.00 and status is PAID. Check the Payment History tab.
 
 ### 1.6 EyeMed — reach Claim Search and check status / Paid
 
@@ -81,9 +83,10 @@ All patient names, dates, IDs, and claim numbers in this document are fake/dummy
 1. Sign in at https://claims.eyemedvisioncare.com/claims/loginForm.emvc (saved login).
 2. Open **Assignment Groups** (`a[href='assignmentplan.emvc']`) and enter Tax ID, Provider, Location, and Plan Name to pull up the plan and open the assignment claim filing form.
 3. Enter provider: David N. Nguyen, 533 Coleman Ave, San Jose, CA 95110.
-4. Enter the exam and claim fields in Section 2 below.
-5. Submit. Record the EyeMed claim number and the Ref number returned.
-6. Re-check Submitted Requests and Pending Payment before reporting a claim with a server error or a Not Submitted result as still outstanding — such a claim may already have filed.
+4. Enter the Step 1 claim fields in Section 2 below and click `Create Claim`.
+5. Step 2 (Exam / Diagnosis): select the exact Rev exam code (`92004` new or `92014` established — never default to `92004`), diagnosis `H52.13`, and Disease Reporting / CPT II = `No`. Leave all extra procedure code checkboxes unchecked and refraction blank (hold & flag invoices carrying `other_codes` such as CL fitting, `99xxx`, or `92250`). Click `Next Page`.
+6. Step 3 (Usual Charges / Review / Submit): enter `$100` exam usual charge only (no materials, refraction, or CL charges) and click `Next`; on Review verify `insurance + member + write-off = $100` total; click `Submit` **once only** (no double-click). Record EyeMed Claim # (`2001xxxxxxxx`) and Ref # (`9001xxxxxxxx`), confirm `Pending Payment`, then authorize the Rev invoice matched by name + DOS (`exam_code` tiebreaker).
+7. Re-check Submitted Requests and Pending Payment before reporting a claim with a server error or missing confirmation as unfiled — it may already have filed. Leave existing `Not Submitted` drafts alone (do not resume or delete them); submit a fresh claim on a subsequent run after confirming no active claim exists.
 
 ### 1.8 VCP — look up a patient / plan
 
@@ -108,23 +111,28 @@ All patient names, dates, IDs, and claim numbers in this document are fake/dummy
 - Source of truth for what is owed: the RevolutionEHR pending list (Accounting > Invoices > Pending > Insurance, Export). File only CSV rows, oldest first.
 - Before filing any patient/DOS, check for an existing RevolutionEHR invoice AND a prior filing for the same patient and date, so you do not file a duplicate. Check EyeMed Claim Search / Submitted Requests first for each patient/DOS.
 - Skip a claim if there is no Rev invoice for that patient/DOS. Report it as "no Rev invoice found, not filed".
-- Skip a claim if it was already filed (verified in a prior run or found in Submitted Requests). Report it as already filed with its claim number.
+- If an active EyeMed claim already exists for that patient/DOS, check it against VCP first:
+  - **Correct plan:** Skip filing, report it as already filed with its claim number, and authorize the Pending Rev invoice if uniquely matched.
+  - **Wrong plan:** Do NOT authorize the wrong-plan claim; automatically void and resubmit under the VCP plan first (§2.5), and authorize ONLY the resubmitted claim.
 
 ### 2.2 Filing fields — exact values
 
 | Field | Value / rule |
 |---|---|
 | Provider | David N. Nguyen, 533 Coleman Ave, San Jose, CA 95110 |
+| Patient / Insured Address | Clinic address (`533 Coleman Ave, San Jose, CA 95110`) |
 | Exam charge | $100 |
-| Exam code | Match the Rev invoice exam code: 92004 new, 92014 established. Do not default to 92004 if Rev shows 92014 |
+| Exam code | Match the Rev invoice exam code: 92004 new, 92014 established. Do not default to 92004 if Rev shows 92014 (read from Rev invoice detail page if omitted from CSV) |
 | Diagnosis | H52.13 |
-| Gender | Match the Rev gender if available; otherwise Female for all |
-| Relation | Self for all, even dependents — unless the actual subscriber is already available in inputs |
-| Auth | Auth 1 for VSP claims. Actual exam auth for Spectera claims (from VCP / the filing extract) |
+| Disease reporting (CPT II) | `No` (required; do not leave blank) |
+| Procedure codes / Refraction | Leave all extra procedure code checkboxes unchecked and refraction blank; hold & flag any Rev invoice carrying `other_codes` (CL fitting, `99xxx`, `92250`) |
+| Gender | Match the Rev gender whenever available; otherwise Female |
+| Relation | Match actual subscriber whenever available in inputs; otherwise Self |
+| Auth | Auth `1` for VSP claims only. For Spectera, Davis, MetLife, Superior, FEP, and all other non-VSP plans, use the exact exam auth from VCP / the filing extract — hold and flag if blank (never invent `1`) |
 | DOB | From the VCP detail page only |
 | Member ID | From VCP / the filing extract. If TAB and the portal disagree on a member ID, use whichever ID pulls up the patient in EyeMed/VCP — do not ask, just use the one that works; still flag the mismatch in TAB and at check-in |
-| Plan / group | Use the plan in VCP exactly. Group ID = the VCP Plan ID for that patient |
-| Usual charges | $100 exam. If EyeMed returns "Update UC Charges is failed." at the Usual Charges step, record the exact error and move on (see Section 3) |
+| Plan / group | Use the plan in VCP exactly (always the **Exam** section, never `VSP CONTACT` or Frame/Lens). Group ID = the VCP Plan ID for that patient. If a note says *"VCP ineligible, but VSP site eligible"* (copay only, no reimbursement shown), assume **$55 total payment** (`reimbursement = $55 − copay`, e.g. `$10` copay → `$45` allow; if `$0/$55` is unavailable on EyeMed, use **`$0/$50`** — `1840183`, `VSP EXAM $50 ALLOW $0 CPY TARGET`) |
+| Usual charges / Review | `$100` exam usual charge only; on Review verify `insurance + member + write-off = $100`, Insurance Payment `> $0`, Member Resp `< $100`, and no `"Service not covered by plan"` remark before single-clicking Submit. Record exact server errors (`Transformation service is failed.`, `Update UC Charges is failed.`, `An error occurred while processing your request.`), leave Rev Pending, and move on (see Section 3) |
 
 ### 2.3 Claim statuses — what to filter for
 
@@ -133,7 +141,7 @@ EyeMed Claim Search:
 - Paid — paid by EyeMed. This is the trigger for payment recording in Rev.
 - Not Submitted — claim was created but not submitted (e.g. after a server error). Re-check Submitted Requests and Pending Payment before reporting it as still outstanding.
 - Pending (Rev invoice) — Rev invoice not yet Authorized.
-- Authorized (Rev invoice) — Rev invoice authorized after filing. Authorized in Rev is how the office tells a claim was submitted.
+- Authorized (Rev invoice) — Rev invoice authorized after filing. Authorizing creates an internal Rev claim (`Ready to submit`, `Electronic`, no Submit Date) so the invoice appears in Claims — **never** submit claims inside Rev.
 
 RevolutionEHR invoices:
 - Pending — not yet authorized.
@@ -145,18 +153,22 @@ RevolutionEHR invoices:
 
 - Only worry about active Authorized invoices when it comes to payment.
 - Check Paid claims on the EyeMed Claim Search claims page only (Section 1.6). Do NOT use disbursement history.
-- No check number is needed — just match patient name / DOS.
-- For exam-only insurance invoices: check if it is Paid in EyeMed and enter payment for the Rev invoice balance (usually $30–60), mark paid.
-- If an insurance invoice has other codes like CL fitting, a 99xxx code, or 92250, open it to confirm the amount paid. If it is within $10, that is fine — just enter payment equal to the Rev invoice balance and mark paid.
-- If EyeMed's paid amount is more than $10 different from the Rev Balance Due, hold for review rather than posting. Flag it.
+- **Dec 16 finding (`Pending Payment` + Disbursement ID):** Some EyeMed claims still show `Pending Payment` on the search list even though they are Paid and display a **Disbursement ID** when opened on the detail page; treat `Pending Payment` with a non-empty Disbursement ID as Paid.
+- Batch matched invoices by `(payer, payment_date)` into **one combined payment** per batch (e.g., one Eyemed insurance Check payment, no check number, header total = sum of selected invoices, then `Apply Payments`).
+- **Payment date priority:** disbursement date if reliably shown, else EyeMed Paid date shown, else run date.
+- **`$10` tolerance rule (applies to ALL invoices — exam-only and multi-code):**
+  - If `|EyeMed paid − Rev balance due| <= $10.00`, post the full Rev invoice balance and note it in the report.
+  - If `|EyeMed paid − Rev balance due| > $10.00`, hold for manual review rather than posting, and flag it.
+- If an insurance invoice has other codes like CL fitting, a 99xxx code, or 92250, open it to confirm the amount paid, then apply the same `$10` rule above.
 - The Rev invoice balance already reflects the write-off already posted in Rev (e.g. a -$55.00 write-off "Third party discount – Fee reduced/Participating Provider"). Do not post the write-off again. Post only the payment equal to the balance.
 - VCP is authoritative for the plan amount. Example rule (fake numbers): if VCP says $50 correct and the claim was filed at $55, leave the claim as filed, do not refile over an amount difference; payment recording posts the Rev balance.
-- After posting, verify the invoice balance is $0.00 and status is PAID.
+- After posting, verify each invoice balance is $0.00 and status is PAID.
 
 ### 2.5 Void and resubmit — wrong plan
 
 - Use the plan in VCP. If a claim was filed under the wrong plan, automatically void the claim and resubmit under the correct VCP plan. Do not leave a claim filed under the wrong plan in place, and do not file a second claim without voiding the first.
-- Check claims filed in an earlier run against VCP before the next filing run and void and resubmit any claim whose filed plan differs from the VCP plan. Authorize in RevolutionEHR only the resubmitted claim, never the voided one.
+- **Prior claims source (live + prior reports):** Pull current `Pending Payment` assignment claims live from EyeMed Claim Search (authoritative for status and filed group) and intersect with prior run reports in `Claims/runs/` (`claims-filed-*.md` / `run-*.jsonl`) so `void-check` only inspects tracked claims against VCP without scanning hundreds of old claims.
+- Check tracked claims against VCP before filing new ones and void/resubmit any claim whose filed plan differs from the VCP plan. Authorize in RevolutionEHR only the resubmitted claim, never the voided one.
 - Example (fake numbers): a claim filed under group 1840207 ($50 allow / $25 copay) when VCP shows group 1840328 ($45 allow / $10 copay) must be voided and resubmitted under 1840328.
 
 ## 3. Edge cases & stop conditions
@@ -169,9 +181,9 @@ Skip the claim (do not file, do not authorize, do not post a payment) and flag i
 | Already filed for same patient/DOS | Skip, report existing EyeMed claim number, do NOT file a duplicate |
 | Patient on a printout but not in the CSV | Never bill — skip, schedule no-show rule |
 | Two identical Rev invoices and name + DOS + exam code together do not distinguish which one was filed | Leave the invoice Pending, flag it, do not guess |
-| EyeMed returns a server error on filing, e.g. "Update UC Charges is failed." | Record the exact error, move to the next claim, do NOT retry it in that run. Retry in a next run |
-| Claim created but Not Submitted | Re-check Submitted Requests and Pending Payment before reporting it as still outstanding — it may already have filed |
-| VCP says the patient is not eligible / not found, and no other source confirms the plan | Skip filing, flag it; do not file on a guessed plan |
+| EyeMed returns a server error on filing (`"Transformation service is failed."`, `"Update UC Charges is failed."`, or `"An error occurred while processing your request."`) | Record exact error text + Ref # if shown, leave Rev invoice Pending, move to the next claim, do NOT retry it in that run. Re-check Submitted Requests / Pending Payment before assuming it did not file |
+| Claim created but `Not Submitted` | Re-check Submitted Requests and Pending Payment first; leave existing `Not Submitted` drafts untouched (do NOT resume or delete) and submit a fresh claim in a later run (`Not Submitted` and `Voided` do not block duplicate check) |
+| VCP says the patient is not eligible / not found, and no other source confirms the plan | Skip filing, flag it; do not file on a guessed plan. *(Exception: if a note says "VCP ineligible, but VSP site eligible" with copay only and no reimbursement shown, assume **$55 total payment** — `reimbursement = $55 − copay`, e.g. `$10` copay → `$45` allow; if `$0/$55` is unavailable on EyeMed, use **`$0/$50`** — `1840183`.)* |
 | Assignment plan benefits unclear | Check the Assignment Group Search page with group name = the full plan name found in VCP (Section 1.8 step 6) before filing; if still unclear, flag it |
 | Filed under the wrong plan (VCP plan differs) | Void and resubmit under the correct VCP plan (Section 2.5). Do NOT file a duplicate without voiding |
 | Payment: EyeMed paid differs from Rev Balance Due by more than $10 | Hold for review, do not post, flag it |
@@ -318,7 +330,19 @@ EyeMed Assignment Claim search, DOS [date], all Pending Payment, entry date [dat
   - Accounting > Invoices dashboard (`#/accounting/invoices/dashboard`): `All` / `Authorized` / `Pending` status buttons, `Search` / `Clear`, `Actions` dropdown, `Insurance` / `Patient` / `Collections` receive-payment buttons, and AG-Grid row checkboxes.
   - Receive Payment (`#/accounting/invoices/payment/-1`): `Payment Amount` (`input[type='number']`), `Apply in Full`, `Payment Method` (`input[placeholder='Select Method']`, default `Check`), `Payment Date` (`input[placeholder='mm/dd/yyyy']`), `Location`, `Write-Off` (`Select Reason` + `Add`), per-invoice AG-Grid checkboxes + number inputs, and bottom buttons `Cancel`, `Save as Pending`, `Apply Payments`.
 
+### Confirmed in 2026-12-16 discovery (`discovery_20261216_123438.json`, `discovery_20261216_124705.json`)
+- **OS-vault autofill verified live:** EyeMed (`eyemed-verifier-portal`) and RevolutionEHR (`scripts.revolution`) both signed in automatically from Windows Credential Manager and landed on `membersearch.emvc?execution=e1s1` and `https://revolutionehr.com/static/#/`.
+- **EyeMed Claim Search (`claimstatus.emvc`) & Claim Detail / Void:**
+  - Confirmed DataTables `#facetsClaimSearchResults` headers: `Claim Num. | Member Name | Member ID | Date of Service | Claim Status | Entry Date | NPI | Location | Order Status`, plus `#facetsClaimSearchResults_info`, `#facetsClaimSearchResults_next`, and waiting/spinner IDs `#facetsClaimSearchWaiting`, `#updatingDialog`, `#framesDataWaiting`.
+  - Confirmed `Assignment Claim` `#claimStatus` exact option values: `ALL`, `OPEN`, `DENIED`, `IN_REVIEW`, `PENDING_PAYMENT`, `PAID`, `NOT_SUBMITTED`, `SUBMITTED`, `PAPER_REQUIRED`, `PAYMENT_IN_PROGRESS`, `AT_LAB`, `ACTION_REQUIRED`.
+  - Confirmed Claim Detail status element `#orderDetailClaimStatus`, detail table headers (`Claim Number:`, `Claim Status:`, `Member Name:`, `Date of Service:`, `Place of Service:`, `Vision Care Service`, `Total Charges`, `Contractual Write-Off`, `Covered Charges`, `EyeMed Payment` / `Insurance Payment`, `Member Resp`, `Total`), and **Void Claim** submit button `input[type='submit'][name='_eventId_voidClaim']` (`value='Void Claim'`, alongside `_eventId_return` and `_eventId_claimCorrection` in `#claimSearchForm`).
+- **RevolutionEHR Accounting > Invoices Dashboard (`#/accounting/invoices/dashboard`):**
+  - Confirmed `All` / `Authorized` / `Pending` filter buttons (`button.enum-select-option[aria-label='...']`), `Payer Type` EJ2 dropdown (`span[formcontrolname='payerType']` -> `Insurance`), `Search` button (`button[type='submit']:has-text('Search')`), and the always-visible toolbar **Export** icon button (`button.maj-toolbar-btn:has(.fa-download)` — `Actions` stays disabled until rows are selected).
+  - Confirmed live CSV export headers (`rev_pending_*.csv` / `rev_authorized_*.csv`): `['', 'Approval', 'Status', 'Age', '#', 'Payer', 'Patient', 'Invoice Date', 'Service Date', 'Statement Date', 'Amount', 'Balance', '']` where `Approval` is `false`/`true`, `Status` is `Active`, `#` is invoice number, and `Amount`/`Balance` are charges/balance due (CPT, gender, write-off, and secondary insurance are omitted).
+- **RevolutionEHR single invoice (`#/accounting/invoices/invoice/<id>`):**
+  - Confirmed Syncfusion tabs (`.e-tab-wrap`), AG-Grid checkboxes, `Preview Claim` / `Diagnoses` / `Transfer Items` / `Add` controls, `Service Date` / `Fee Schedule` / `Fee Date` labels, refresh icon (`button:has(.fa-refresh)`), and operator-confirmed direct `Authorize` / `Authorized` button click to transition `Pending` → `Authorized`.
+
 ### Remaining to observe on first supervised live filing/payment (`confirmed_on_live_run = False`)
-- EyeMed post-create **Usual Charges** step (`$100`), confirmation Claim#/Ref# screen, and **Void** button on an existing Pending claim detail.
-- EyeMed **Provider Location** `"Updating..."` timeout behavior under a live search.
-- RevolutionEHR single-invoice **Authorize** dropdown/Save controls (`#/accounting/invoices/invoice/<id>`) and whether Receive Payment (`#/accounting/invoices/payment/-1`) ever lists invoices for a payer other than Eyemed.
+- EyeMed post-create **Usual Charges** step (`$100`), confirmation Claim#/Ref# screen, and Void confirmation prompt after clicking `_eventId_voidClaim`.
+- EyeMed `Assignment Claim` tab `#claimStatus` exact option values.
+- Confirm exact `Authorize` / `Authorized` button behavior + reload read-back on first supervised live invoice authorization and whether Receive Payment (`#/accounting/invoices/payment/-1`) ever lists invoices for a payer other than Eyemed.

@@ -36,6 +36,7 @@ class RevInvoice:
     gender: str = ""
     subscriber_name: str = ""
     has_secondary_insurance: bool = False
+    missing_fields: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,6 +119,7 @@ class EyeMedClaimRecord:
     discount: Decimal = Decimal("0.00")
     eyemed_paid: Decimal = Decimal("0.00")
     member_resp: Decimal = Decimal("0.00")
+    disbursement_id: str = ""
     rev_invoice_number: str = ""
     raw_text: str = ""
 
@@ -219,6 +221,7 @@ class AlreadyFiledItem:
     rev_invoice_number: str
     status: str = "Pending Payment"
     entry_date: date | None = None
+    authorized_verified: bool = False
 
 
 @dataclass(slots=True)
@@ -258,6 +261,28 @@ class PaidCheckSummary:
 
 
 @dataclass(slots=True)
+class PaymentBatchPlan:
+    """One combined RevolutionEHR payment batch grouped by (payer, payment_date) (§1.5, §2.4)."""
+
+    payer: str
+    payment_date: date
+    items: list[dict[str, Any]] = field(default_factory=list)
+    total_amount: Decimal = Decimal("0.00")
+
+
+@dataclass(slots=True)
+class PlannedAction:
+    """One planned write action recorded during --dry-run-live without mutating portals."""
+
+    stage: str
+    action: str
+    patient_name: str
+    dos: date | None
+    summary: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class ClaimsRunReport:
     """Complete run output model rendered to claims-filed-YYYY-MM-DD.md (§4)."""
 
@@ -267,6 +292,7 @@ class ClaimsRunReport:
     provider: ProviderInfo = field(default_factory=ProviderInfo)
     pass1_dos_range: str = ""
     pass2_dos_range: str = ""
+    is_dry_run: bool = False
     filed_claims: list[FiledClaimOutcome] = field(default_factory=list)
     payments_recorded: list[PaymentPostingOutcome] = field(default_factory=list)
     paid_check: PaidCheckSummary = field(default_factory=PaidCheckSummary)
@@ -276,4 +302,5 @@ class ClaimsRunReport:
     already_filed: list[AlreadyFiledItem] = field(default_factory=list)
     still_open: list[StillOpenItem] = field(default_factory=list)
     skipped_ignore: list[SkippedIgnoreItem] = field(default_factory=list)
+    dry_run_actions: list[PlannedAction] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)

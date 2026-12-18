@@ -12,9 +12,11 @@ from typing import Any
 
 from claims_workflow.formatter import render_claims_report
 from claims_workflow.io_loader import (
+    CsvSchemaError,
     discover_input_files,
     load_filing_extract,
     load_ignore_list,
+    load_prior_run_claims,
     load_rev_csv,
 )
 from claims_workflow.models import (
@@ -28,6 +30,7 @@ from claims_workflow.run_logger import RunLogger
 from claims_workflow.runner import (
     ClaimsWorkflowRunner,
     PlaywrightClaimsBackend,
+    UnconfirmedSelectorsError,
     run_supervised_discovery,
 )
 
@@ -226,9 +229,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--discover-profile",
-        choices=("default", "rev-and-sub", "final-4", "final-3"),
+        choices=("default", "rev-and-sub", "final-4", "final-3", "final-gaps"),
         default="default",
-        help="Which checkpoint sequence --discover runs (default, rev-and-sub, final-4, or final-3).",
+        help="Which checkpoint sequence --discover runs (default, rev-and-sub, final-4, final-3, or final-gaps).",
     )
     parser.add_argument(
         "--profile-dir",
@@ -269,6 +272,45 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=f"Path to private ignore-list.json (default: {DEFAULT_IGNORE_LIST}).",
     )
     parser.add_argument(
+        "--dry-run-live",
+        action="store_true",
+        help="Read-only live shadow run: query portals and log planned actions with zero writes.",
+    )
+    parser.add_argument(
+        "--supervised",
+        action="store_true",
+        help="Prompt [y/N] before every live portal write (void, submit, authorize, payment).",
+    )
+    parser.add_argument(
+        "--no-auto-export",
+        action="store_true",
+        help="Skip automated RevolutionEHR CSV export and read CSVs from --inputs-dir / explicit flags.",
+    )
+    parser.add_argument(
+        "--prior-runs-dir",
+        type=Path,
+        default=None,
+        help="Directory of prior claims-filed-*.md / run-*.jsonl reports for §2.5 void-check (default: --output-dir).",
+    )
+    parser.add_argument(
+        "--max-provider-location",
+        type=int,
+        default=10,
+        help="Max EyeMed Provider Location fallback lookups per payment run (0 disables; default: 10).",
+    )
+    parser.add_argument(
+        "--max-detail-lookups",
+        type=int,
+        default=None,
+        help="Optional cap on EyeMed claim detail lookups during payments (default: unlimited).",
+    )
+    parser.add_argument(
+        "--max-filings",
+        type=int,
+        default=None,
+        help="Optional cap on live claims filed in this run (useful for supervised 1-claim spot-checks).",
+    )
+    parser.add_argument(
         "--as-of",
         type=str,
         default=None,
@@ -294,45 +336,99 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     run_dt = date.fromisoformat(args.as_of) if args.as_of else date.today()
-    discovered = discover_input_files(args.inputs_dir)
-    pending_path = args.pending_csv or discovered["pending_csv"]
-    authorized_path = args.authorized_csv or discovered["authorized_csv"]
-    extract_path = args.extract or discovered["extract"]
-
-    pending_invoices = (
-        load_rev_csv(pending_path, default_year=run_dt.year) if pending_path else []
-    )
-    authorized_invoices = (
-        load_rev_csv(authorized_path, default_year=run_dt.year) if authorized_path else []
-    )
-    extract_rows = (
-        load_filing_extract(extract_path, default_year=run_dt.year) if extract_path else []
-    )
-    ignore_entries = load_ignore_list(args.ignore_list)
-
     args.output_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     logger = RunLogger(args.output_dir / f"run-{ts}.jsonl")
     backend = PlaywrightClaimsBackend(
         headless=False,
         user_data_dir=None if args.ephemeral else args.profile_dir,
+        dry_run=args.dry_run_live,
     )
-    report = ClaimsRunReport(run_date=run_dt, run_type="One-off run", provider=ProviderInfo())
+    run_type = "Dry-run live (read-only shadow)" if args.dry_run_live else (
+        "Supervised live run" if args.supervised else "One-off run"
+    )
+    report = ClaimsRunReport(
+        run_date=run_dt,
+        run_type=run_type,
+        provider=ProviderInfo(),
+        is_dry_run=args.dry_run_live,
+    )
     runner = ClaimsWorkflowRunner(
         backend,
         logger=logger,
-        ignore_entries=ignore_entries,
+        ignore_entries=load_ignore_list(args.ignore_list),
         as_of_date=run_dt,
         is_live_mode=True,
+        dry_run=args.dry_run_live,
+        supervised=args.supervised,
     )
 
+    pending_path = args.pending_csv
+    authorized_path = args.authorized_csv
     try:
+        if not args.no_auto_export:
+            need_pending = pending_path is None and args.mode in ("all", "void-check", "file")
+            need_authorized = authorized_path is None and args.mode in ("all", "void-check", "payments")
+            if need_pending or need_authorized:
+                try:
+                    runner.ensure_rev_ready()
+                    if need_pending:
+                        pending_path = backend.export_rev_csv("pending", args.inputs_dir)
+                    if need_authorized:
+                        authorized_path = backend.export_rev_csv("authorized", args.inputs_dir)
+                except UnconfirmedSelectorsError:
+                    raise
+                except Exception as exc:
+                    print(
+                        f"[auto-export] Rev CSV export unavailable ({exc}); falling back to {args.inputs_dir}",
+                        file=sys.stderr,
+                    )
+
+        discovered = discover_input_files(args.inputs_dir)
+        pending_path = pending_path or discovered["pending_csv"]
+        authorized_path = authorized_path or discovered["authorized_csv"]
+        extract_path = args.extract or discovered["extract"]
+
+        try:
+            pending_invoices = (
+                load_rev_csv(pending_path, default_year=run_dt.year) if pending_path else []
+            )
+            authorized_invoices = (
+                load_rev_csv(authorized_path, default_year=run_dt.year) if authorized_path else []
+            )
+        except CsvSchemaError as exc:
+            print(f"[error] {exc}", file=sys.stderr)
+            return 2
+
+        extract_rows = (
+            load_filing_extract(extract_path, default_year=run_dt.year) if extract_path else []
+        )
+        prior_runs_dir = args.prior_runs_dir or args.output_dir
+        prior_run_claims = load_prior_run_claims(prior_runs_dir, default_year=run_dt.year)
+
         if args.mode in ("all", "void-check"):
-            runner.run_void_and_resubmit_check([], pending_invoices + authorized_invoices, extract_rows, report)
+            runner.run_void_and_resubmit_check(
+                prior_run_claims,
+                pending_invoices + authorized_invoices,
+                extract_rows,
+                report,
+            )
         if args.mode in ("all", "file"):
-            runner.run_filing(pending_invoices, pending_invoices + authorized_invoices, extract_rows, report)
+            runner.run_filing(
+                pending_invoices,
+                pending_invoices + authorized_invoices,
+                extract_rows,
+                report,
+                max_filings=args.max_filings,
+            )
         if args.mode in ("all", "payments"):
-            runner.run_payments(authorized_invoices, report)
+            runner.run_payments(
+                authorized_invoices,
+                report,
+                prior_assignment_claims=prior_run_claims,
+                max_provider_location_lookups=args.max_provider_location,
+                max_detail_lookups=args.max_detail_lookups,
+            )
     finally:
         backend.close()
 

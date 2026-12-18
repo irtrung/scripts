@@ -11,12 +11,16 @@ from pathlib import Path
 
 from claims_workflow.formatter import render_claims_report
 from claims_workflow.io_loader import (
+    CsvSchemaError,
     discover_input_files,
+    intersect_live_and_prior_claims,
     load_filing_extract,
     load_ignore_list,
+    load_prior_run_claims,
     load_rev_csv,
     names_match,
     parse_currency,
+    parse_flexible_date,
 )
 from claims_workflow.models import (
     ClaimsRunReport,
@@ -26,6 +30,7 @@ from claims_workflow.models import (
     IgnoreEntry,
     PaidCheckSummary,
     PaymentPostingOutcome,
+    PlannedAction,
     ProviderInfo,
     RevInvoice,
     SkippedIgnoreItem,
@@ -37,6 +42,7 @@ from claims_workflow.rules import (
     compute_assignment_detail_totals,
     evaluate_payment_match,
     find_extract_no_shows,
+    group_payments_into_batches,
     is_assignment_claim_overdue,
     match_ignore_list,
     resolve_metlife_fallback,
@@ -67,7 +73,16 @@ class TestIoLoaderAndIgnoreList(unittest.TestCase):
         self.assertEqual(parse_currency("($12.50)"), Decimal("-12.50"))
         self.assertTrue(names_match("Doe, Jane", "Jane Doe"))
         self.assertTrue(names_match("SMITH, JOHN", "john smith"))
+        self.assertTrue(names_match('Smith, Robert "Rob"', "ROBERT SMITH"))
+        self.assertTrue(names_match("Doe, Jane", "JANE MARIE DOE"))
+        self.assertTrue(names_match("Doe, Jane", "DOE JANE"))
+        self.assertTrue(names_match("Doe, Jane", "DOE JANE MARIE"))
+        self.assertTrue(names_match("De La Cruz, Jane", "DE LA CRUZ JANE"))
+        self.assertTrue(names_match('Smith, Robert "Rob"', "SMITH ROBERT"))
+        self.assertFalse(names_match("Doe, Jane", "Jane, Doe"))
+        self.assertFalse(names_match("Doe, Jane", "DOE JOHN"))
         self.assertFalse(names_match("Doe, Jane", "Doe, John"))
+        self.assertEqual(parse_flexible_date("04/12/1985 (41 yrs)"), date(1985, 4, 12))
 
     def test_load_filing_extract_markdown_and_discover(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +160,101 @@ class TestIoLoaderAndIgnoreList(unittest.TestCase):
             # Match by patient name across First Last / Last, First
             hit2 = match_ignore_list(entries, patient_name="Beta Alpha", dos=date(2026, 11, 21))
             self.assertIsNotNone(hit2)
+
+    def test_csv_schema_error_and_missing_optional_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_csv = Path(tmp) / "bad.csv"
+            bad_csv.write_text("Invoice #,Patient,Balance Due\n344000001,\"Doe, Jane\",$45.00\n", encoding="utf-8")
+            with self.assertRaises(CsvSchemaError):
+                load_rev_csv(bad_csv)
+
+            minimal_csv = Path(tmp) / "minimal.csv"
+            minimal_csv.write_text(
+                "Invoice #,Patient,DOS,Status,Payer,Balance Due\n"
+                '344000009,"Doe, Jane",2026-11-20,Pending,VSP,$45.00\n',
+                encoding="utf-8",
+            )
+            rows = load_rev_csv(minimal_csv)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].exam_code, "")
+            self.assertIn("exam_code", rows[0].missing_fields)
+            self.assertIn("gender", rows[0].missing_fields)
+            self.assertIn("write_off", rows[0].missing_fields)
+            self.assertIn("has_secondary_insurance", rows[0].missing_fields)
+
+            # Exact live RevolutionEHR export headers: Approval (true/false), Status (Active), #, Amount, Balance
+            real_rev_csv = Path(tmp) / "rev_real.csv"
+            real_rev_csv.write_text(
+                ",Approval,Status,Age,#,Payer,Patient,Invoice Date,Service Date,Statement Date,Amount,Balance,\n"
+                ',false,Active,12,344000010,VSP,"Doe, Jane",12/01/2026,11/20/2026,,100.00,45.00,\n'
+                ',true,Active,22,344000011,Eyemed,"Smith, John",12/01/2026,11/24/2026,,90.00,35.00,\n',
+                encoding="utf-8",
+            )
+            real_rows = load_rev_csv(real_rev_csv)
+            self.assertEqual(len(real_rows), 2)
+            self.assertEqual(real_rows[0].invoice_number, "344000010")
+            self.assertEqual(real_rows[0].status, "Pending")
+            self.assertTrue(real_rows[0].active)
+            self.assertEqual(real_rows[0].total_charge, Decimal("100.00"))
+            self.assertEqual(real_rows[0].balance_due, Decimal("45.00"))
+            self.assertEqual(real_rows[1].invoice_number, "344000011")
+            self.assertEqual(real_rows[1].status, "Authorized")
+            self.assertTrue(real_rows[1].active)
+            self.assertEqual(real_rows[1].total_charge, Decimal("90.00"))
+            self.assertEqual(real_rows[1].balance_due, Decimal("35.00"))
+            self.assertIn("exam_code", real_rows[0].missing_fields)
+
+    def test_load_prior_run_claims_and_live_intersection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = Path(tmp)
+            (runs_dir / "claims-filed-2026-11-25.md").write_text(
+                "# EyeMed Assignment Claims Filed + Payments Recorded — Wed Nov 25, 2026\n\n"
+                "## Claims filed — pass 1 (DOS Nov 20)\n\n"
+                "| # | Patient | DOS | Exam | EyeMed claim | Ref | Group | Auth | POS Ins / Member / Write-off |\n"
+                "|---|---|---|---|---|---|---|---|---|\n"
+                "| 1 | Doe, Jane | Nov 20 | 92014 | 200100000001 | 900100000001 | 1840207 FAKE VSP | 1 | $45 / $10 / $45 |\n"
+                "| 2 | Smith, John | Nov 20 | 92004 | 200100000002 | 900100000002 | 1840207 | 1 | $45 / $10 / $45 |\n",
+                encoding="utf-8",
+            )
+            (runs_dir / "run-20261125-180000.jsonl").write_text(
+                json.dumps(
+                    {
+                        "event_type": "claim_filed",
+                        "patient": "Doe, Jane",
+                        "dos": "2026-11-20",
+                        "claim_number": "200100000001",
+                        "group_id": "1840207",
+                        "rev_invoice": "344000001",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            prior = load_prior_run_claims(runs_dir, default_year=2026)
+            self.assertEqual(len(prior), 2)
+
+            live_pending = [
+                EyeMedClaimRecord(
+                    claim_number="200100000001",
+                    patient_name="Doe, Jane",
+                    dos=date(2026, 11, 20),
+                    plan_type="assignment",
+                    group_id="1840207",
+                    status="Pending Payment",
+                ),
+                EyeMedClaimRecord(
+                    claim_number="200100099999",
+                    patient_name="Untracked, Old",
+                    dos=date(2025, 1, 5),
+                    plan_type="assignment",
+                    group_id="1840001",
+                    status="Pending Payment",
+                ),
+            ]
+            intersected = intersect_live_and_prior_claims(live_pending, prior)
+            self.assertEqual(len(intersected), 1)
+            self.assertEqual(intersected[0].claim_number, "200100000001")
+            self.assertEqual(intersected[0].rev_invoice_number, "344000001")
 
 
 class TestBusinessRules(unittest.TestCase):
@@ -226,6 +336,159 @@ class TestBusinessRules(unittest.TestCase):
         )
         spec_payload, _ = build_filing_payload(spec_inv, spec_vcp, spec_vcp, provider=provider)
         self.assertEqual(spec_payload["auth"], "AUTH-SPEC-99")
+
+        # Non-VSP/Spectera carriers (Davis, MetLife, Superior, FEP) must hold if auth is blank and never invent "1"
+        for carrier_name in ("Davis", "MetLife", "Superior", "FEP Blue Cross Blue Shield"):
+            other_inv = RevInvoice("344000004", "Doe, Jane", date(2026, 11, 20), "Pending", payer=carrier_name, exam_code="92004")
+            blank_auth_vcp = FilingExtractRow(
+                patient_name="Doe, Jane",
+                dos=date(2026, 11, 20),
+                plan_name=f"{carrier_name} FAKE PLAN",
+                plan_id="1840777",
+                carrier=carrier_name,
+                member_id="MEM777",
+                auth="",
+                dob=date(1985, 4, 12),
+                dob_source="vcp",
+            )
+            blocked_payload, blocked_reasons = build_filing_payload(other_inv, blank_auth_vcp, blank_auth_vcp, provider=provider)
+            self.assertIsNone(blocked_payload)
+            self.assertEqual(blocked_reasons, ["missing_assignment_auth"])
+
+            blank_auth_vcp.auth = "EXACT-AUTH-42"
+            ok_payload, _ = build_filing_payload(other_inv, blank_auth_vcp, blank_auth_vcp, provider=provider)
+            self.assertIsNotNone(ok_payload)
+            self.assertEqual(ok_payload["auth"], "EXACT-AUTH-42")
+
+        # Invoices carrying extra procedure codes (e.g. 92250, CL fitting, 99xxx) must hold instead of filing exam-only
+        multi_inv = RevInvoice(
+            "344000005",
+            "Doe, Jane",
+            date(2026, 11, 20),
+            "Pending",
+            payer="VSP",
+            exam_code="92004",
+            other_codes=["92250"],
+        )
+        multi_payload, multi_reasons = build_filing_payload(multi_inv, vcp_ext, vcp_ext, provider=provider)
+        self.assertIsNone(multi_payload)
+        self.assertEqual(multi_reasons, ["other_cpt_codes_hold:92250"])
+
+        # Contacts-only plans must never be filed as exam claims
+        contacts_vcp = FilingExtractRow(
+            patient_name="Doe, Jane",
+            dos=date(2026, 11, 20),
+            plan_name="VSP CONTACT $105 ALLOW PLAN TARGET",
+            plan_id="1840297",
+            carrier="VSP",
+            member_id="111",
+            auth="1",
+            dob=date(1985, 4, 12),
+            dob_source="vcp",
+        )
+        c_payload, c_reasons = build_filing_payload(inv, contacts_vcp, contacts_vcp, provider=provider)
+        self.assertIsNone(c_payload)
+        self.assertEqual(c_reasons, ["non_exam_plan_hold"])
+
+        # Spectera plan names mentioning CONTACT ALLOWANCE must NOT be blocked
+        spec_cl_vcp = FilingExtractRow(
+            patient_name="Roe, Alice",
+            dos=date(2026, 11, 18),
+            plan_name="SPECTERA M02 W/$150 CONTACT ALLOWANCE",
+            plan_id="1806469",
+            carrier="Spectera",
+            member_id="SPEC2",
+            auth="AUTH-SPEC-100",
+            dob=date(1991, 2, 14),
+            dob_source="vcp",
+        )
+        spec_cl_payload, _ = build_filing_payload(spec_inv, spec_cl_vcp, spec_cl_vcp, provider=provider)
+        self.assertIsNotNone(spec_cl_payload)
+        self.assertEqual(spec_cl_payload["group_id"], "1806469")
+
+    def test_exam_only_ten_dollar_rule_and_payment_batching(self) -> None:
+        # Exam-only invoice (no other_codes): within $10 posts full Rev balance; >$10 holds
+        exam_only_inv_1 = RevInvoice(
+            "344000201",
+            "Doe, Jane",
+            date(2026, 11, 24),
+            "Authorized",
+            payer="Eyemed",
+            exam_code="92004",
+            balance_due=Decimal("45.00"),
+            write_off=Decimal("-55.00"),
+        )
+        exam_only_inv_2 = RevInvoice(
+            "344000202",
+            "Smith, John",
+            date(2026, 11, 24),
+            "Authorized",
+            payer="Eyemed",
+            exam_code="92014",
+            balance_due=Decimal("55.00"),
+            write_off=Decimal("-45.00"),
+        )
+        c1 = EyeMedClaimRecord(
+            "124600000201",
+            patient_name="Doe, Jane",
+            dos=date(2026, 11, 24),
+            status="Paid",
+            payment_date=date(2026, 11, 30),
+            eyemed_paid=Decimal("35.00"),
+        )
+        c2 = EyeMedClaimRecord(
+            "124600000202",
+            patient_name="Smith, John",
+            dos=date(2026, 11, 24),
+            status="Paid",
+            payment_date=date(2026, 11, 30),
+            eyemed_paid=Decimal("45.00"),
+        )
+        d1 = evaluate_payment_match(c1, [exam_only_inv_1, exam_only_inv_2])
+        d2 = evaluate_payment_match(c2, [exam_only_inv_1, exam_only_inv_2])
+        self.assertEqual(d1["action"], "post_rev_balance")
+        self.assertEqual(d1["amount_to_post"], Decimal("45.00"))
+        self.assertEqual(d2["action"], "post_rev_balance")
+        self.assertEqual(d2["amount_to_post"], Decimal("55.00"))
+
+        batches = group_payments_into_batches([d1, d2], as_of_date=date(2026, 12, 1))
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(batches[0].payer, "Eyemed")
+        self.assertEqual(batches[0].payment_date, date(2026, 11, 30))
+        self.assertEqual(batches[0].total_amount, Decimal("100.00"))
+        self.assertEqual(len(batches[0].items), 2)
+
+        c_over = EyeMedClaimRecord(
+            "124600000203",
+            patient_name="Doe, Jane",
+            dos=date(2026, 11, 24),
+            status="Paid",
+            eyemed_paid=Decimal("34.99"),
+        )
+        self.assertEqual(evaluate_payment_match(c_over, [exam_only_inv_1])["action"], "hold_variance_over_10")
+
+        # Pending Payment WITHOUT disbursement_id -> skip_not_paid; WITH disbursement_id -> treated as Paid
+        c_pending_no_disb = EyeMedClaimRecord(
+            "124600000204",
+            patient_name="Doe, Jane",
+            dos=date(2026, 11, 24),
+            status="Pending Payment",
+            eyemed_paid=Decimal("45.00"),
+            disbursement_id="",
+        )
+        self.assertEqual(evaluate_payment_match(c_pending_no_disb, [exam_only_inv_1])["action"], "skip_not_paid")
+
+        c_pending_with_disb = EyeMedClaimRecord(
+            "124600000205",
+            patient_name="Doe, Jane",
+            dos=date(2026, 11, 24),
+            status="Pending Payment",
+            eyemed_paid=Decimal("45.00"),
+            disbursement_id="DISB-9001",
+        )
+        res_disb = evaluate_payment_match(c_pending_with_disb, [exam_only_inv_1])
+        self.assertEqual(res_disb["action"], "post_rev_balance")
+        self.assertEqual(res_disb["amount_to_post"], Decimal("45.00"))
 
     def test_wrong_plan_payment_ten_dollar_rule_and_2week_threshold(self) -> None:
         filed = EyeMedClaimRecord("2001", patient_name="Doe, Jane", dos=date(2026, 11, 20), group_id="1840207")
@@ -359,6 +622,52 @@ class TestReportFormatter(unittest.TestCase):
         self.assertIn("## Payments recorded in RevolutionEHR", rendered)
         self.assertIn("## Paid check (EyeMed Claim Search, claims page only)", rendered)
         self.assertIn("## Skipped per ignore list", rendered)
+
+    def test_dry_run_report_and_multibatch_payment_rendering(self) -> None:
+        report = ClaimsRunReport(
+            run_date=date(2026, 12, 15),
+            run_type="Dry-run live (read-only shadow)",
+            is_dry_run=True,
+            payments_recorded=[
+                PaymentPostingOutcome(
+                    claim_number="124600000001",
+                    patient_name="Doe, Jane",
+                    dos=date(2026, 11, 24),
+                    eyemed_paid=Decimal("35.00"),
+                    member_resp=Decimal("10.00"),
+                    rev_invoice_number="344000101",
+                    invoice_summary="344000101 (92004 exam-only)",
+                    rev_payment_entered=Decimal("35.00"),
+                    balance_after=Decimal("0.00"),
+                    payment_date=date(2026, 11, 30),
+                ),
+                PaymentPostingOutcome(
+                    claim_number="124600000002",
+                    patient_name="Smith, John",
+                    dos=date(2026, 11, 25),
+                    eyemed_paid=Decimal("45.00"),
+                    member_resp=Decimal("0.00"),
+                    rev_invoice_number="344000102",
+                    invoice_summary="344000102 (92014 exam-only)",
+                    rev_payment_entered=Decimal("45.00"),
+                    balance_after=Decimal("0.00"),
+                    payment_date=date(2026, 12, 2),
+                ),
+            ],
+            dry_run_actions=[
+                PlannedAction(
+                    stage="filing",
+                    action="submit_and_authorize",
+                    patient_name="Doe, Jane",
+                    dos=date(2026, 11, 20),
+                    summary="Submit VSP claim (group 1840999)",
+                )
+            ],
+        )
+        rendered = render_claims_report(report)
+        self.assertIn("2 combined Eyemed insurance payments", rendered)
+        self.assertIn("## Planned actions (dry-run-live — no writes performed)", rendered)
+        self.assertIn("`submit_and_authorize`", rendered)
 
 
 if __name__ == "__main__":

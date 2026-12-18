@@ -4,6 +4,15 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-18)
+- **Claims live filing, void-and-resubmit, duplicate protection & Rev authorization (`Claims/`):**
+  - Wired full live EyeMed Assignment Claim 4-step wizard (`Create Claim` -> `Exam / Diagnosis` with `#selectedExamType`, `#selectedDiagnosisCode = H52.13`, `#diseaseReporting = "false"` -> `Usual Charges` `input[name='ucItems[0].charges'] = 100` -> `Review` POS guard verifying `$100.00` sum, Insurance Payment `> $0.00`, Member Resp `< $100.00`, and no `"Service not covered by plan"` remark -> single `#submitClaimButton` click -> `2001xxxxxxxx` Claim # capture).
+  - Wired EyeMed Void Confirmation controls (`#selectedVoidReasonCode = 'na5'` `'Claim Submitted In Error'`, `#ackId` checkbox, enabled `#voidClaim`) and optional `patient_name`/`dos` filtering in `void_eyemed_claim`.
+  - Fixed EyeMed duplicate check (`search_eyemed_submitted_and_pending`): switches to `Assignment Claim` tab, paginates `#facetsClaimSearchResults_next`, caches `Pending Payment` + `Paid`, retries once and aborts with `SignInFailedError` if `Pending Payment` returns `0 rows`, and falls back to filtered `(patient_name, dos)` search to defeat EyeMed's 100-row unfiltered cap.
+  - Fixed VCP detail extraction (`lookup_vcp_detail`): parses `#benefitDetailsModel` in DOM order to select the `Exam :` section (avoiding duplicate-ID `VSP CONTACT` and `Frame/Lens` blocks while allowing non-VSP `CONTACT ALLOWANCE` exam plans), skips `"Member was not found"` / `"dependent was not found"` rows when later valid `Completed` rows exist (reloading `submittedrequest.emvc` between rows), marks standalone not-found rows `vcp_eligible=False`, and widens `_compute_vcp_search_windows` to ~15 days before DOS + 3 days after.
+  - Added `non_exam_plan_hold` (VSP contacts-only) and `other_cpt_codes_hold` in `rules.py`, plus `SPEC.md` updates (including VSP *"VCP ineligible, but VSP site eligible"* `$55` total payment rule with `$0/$50` `1840183` fallback when `$0/$55` is unavailable).
+  - Fixed RevolutionEHR invoice authorization (`div.btn.active` toggle selectors; removed raw body-text `\bAuthorized\b` false positive), added `AlreadyFiledItem.authorized_verified` tracking in `models.py`/`formatter.py`, and added `--max-filings 0` authorize-only pass plus `--max-filings N` attempt cap.
+  - Launched headed Chromium with `--start-minimized` and removed unconditional `bring_to_front()` calls (retaining `bring_to_front()` + saved-password autofill retry only when a live login form isn't auto-populated).
+  - Verified `35/35` unit & Playwright mock-DOM tests passing (`Claims/tests/`, zero warnings) and completed full 47-row Dec 17 Pending live batch (`47/47` filed & verified `Authorized` in Rev; 3 wrong-plan `VSP CONTACT` claims voided & resubmitted under `VSP EXAM` groups; 3 duplicates voided leaving only original `Paid` claim).
 - **Schedule Watcher -> Headless VCP trigger & Muse completion loop (`schedule_watcher.py`, `Assignment/`):**
   - Wired `schedule_watcher.py` to detect newly booked TAB appointments, extract details for new VCP-eligible slots only (keeping `seen_appointments.json` strictly zero-PHI and keeping immediate `NEW MM/DD` Muse Mail triggers), and launch detached headless `Assignment/verify_assignment.py --headless --ephemeral --state-file Assignment/runs/state.json --poll-interval 120 --poll-timeout 14400 --notify-muse-on-complete` (opt-out via `--no-pull-vcp` or `SCHEDULE_WATCHER_PULL_VCP=0`).
   - Added `--headless`, `--notify-muse-on-complete`, and `--notify-muse-prefix` (default `NEW`) to `Assignment/verify_assignment.py` so Muse Mail receives one zero-PHI `NEW MM/DD` trigger per distinct appointment date when VCP finishes (`eligible`, `not_eligible`, `not_found`, or `incomplete_missing_employer`); skips SMTP when only `pending`/`skip_already_verified`/`out_of_scope`/`no_portal`.
@@ -100,9 +109,10 @@
 - Added `AGENTS.md` and `HANDOFF.md` for Git-based cross-machine handoff (`handoff` / `resume`).
 
 ## Open Items / Next Steps (Office PC)
-1. Confirm the Task Scheduler job runs cleanly (Last Run Result 0) and that a real new booking sends `NEW MM/DD`.
-2. `TabNotes` is ready for live use; optional spot-check: run `--supervised` once on an `Incomplete` NP appointment to observe the live `Send Email Reminder` click.
-3. Live-test vault autofill for CL_Trials (Luna) and Claims (VCP/Rev) on first real runs; 2FA still needs manual input. Claims does not autofill EyeMed yet.
+1. Run and spot-check `Claims` `--mode payments --dry-run-live` and live batched payment recording in RevolutionEHR.
+2. Confirm the Task Scheduler job runs cleanly (Last Run Result 0) and that a real new booking sends `NEW MM/DD`.
+3. `TabNotes` is ready for live use; optional spot-check: run `--supervised` once on an `Incomplete` NP appointment to observe the live `Send Email Reminder` click.
+4. Live-test vault autofill for CL_Trials (Luna) on next real run; 2FA still needs manual input.
 
 ## Open Items / Next Steps (Mac)
 - Pull the persistent login, vault, and `autofill_login`/`save_logins.py` updates (`resume`), then run `python3 save_logins.py` on Mac.

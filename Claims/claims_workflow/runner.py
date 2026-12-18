@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import json
+import re
+import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import urlparse
 
-from .io_loader import names_match
+from .io_loader import (
+    intersect_live_and_prior_claims,
+    names_match,
+    parse_currency,
+    parse_flexible_date,
+)
 from .models import (
     AlreadyFiledItem,
     ClaimsRunReport,
@@ -22,7 +29,9 @@ from .models import (
     FlagItem,
     IgnoreEntry,
     PaidCheckSummary,
+    PaymentBatchPlan,
     PaymentPostingOutcome,
+    PlannedAction,
     ProviderInfo,
     RevInvoice,
     SkippedIgnoreItem,
@@ -34,6 +43,7 @@ from .rules import (
     classify_plan_category,
     evaluate_payment_match,
     find_extract_no_shows,
+    group_payments_into_batches,
     is_assignment_claim_overdue,
     is_dummy_test_data,
     match_ignore_list,
@@ -69,6 +79,14 @@ class LiveDummyDataGuardError(RuntimeError):
 
 class OperatorStopError(RuntimeError):
     """Raised immediately when the operator issues Stop / Hold mid-run (§3.2)."""
+
+
+class DryRunWriteBlockedError(RuntimeError):
+    """Raised if any portal write is attempted while dry_run=True (--dry-run-live)."""
+
+
+class RevClaimSubmitForbiddenError(RuntimeError):
+    """Raised if any code attempts to submit claims inside RevolutionEHR (Dec 14 hard rule)."""
 
 
 class ClaimSubmissionError(RuntimeError):
@@ -154,6 +172,11 @@ def _is_local_url(url: str) -> bool:
     return parsed.hostname in ("127.0.0.1", "localhost")
 
 
+def _default_supervised_confirm(prompt_text: str) -> bool:
+    ans = input(f"[supervised] {prompt_text} — Proceed? [y/N]: ").strip().lower()
+    return ans in ("y", "yes")
+
+
 class ClaimsWorkflowRunner:
     """Orchestrates wrong-plan void/resubmit, filing + Rev auth, and Paid payment recording."""
 
@@ -166,6 +189,9 @@ class ClaimsWorkflowRunner:
         provider: ProviderInfo | None = None,
         as_of_date: date | None = None,
         is_live_mode: bool = True,
+        dry_run: bool = False,
+        supervised: bool = False,
+        confirm_fn: Callable[[str], bool] | None = None,
         stop_check: Callable[[], bool] | None = None,
         tab_cooldown_seconds: float = 900.0,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -176,12 +202,100 @@ class ClaimsWorkflowRunner:
         self.provider = provider or ProviderInfo()
         self.as_of_date = as_of_date or date.today()
         self.is_live_mode = is_live_mode
+        self.dry_run = dry_run
+        self.supervised = supervised
+        self.confirm_fn = confirm_fn or _default_supervised_confirm
         self.stop_check = stop_check
         self.tab_cooldown_seconds = tab_cooldown_seconds
         self.sleep_fn = sleep_fn
         self._eyemed_signed_in = False
         self._vcp_signed_in = False
         self._rev_signed_in = False
+
+    def _approve_write(
+        self,
+        *,
+        stage: str,
+        action: str,
+        patient_name: str,
+        dos: date | None,
+        summary: str,
+        details: dict[str, Any],
+        report: ClaimsRunReport,
+    ) -> bool:
+        """Gate every portal write through --dry-run-live and --supervised checks."""
+        if self.dry_run:
+            report.is_dry_run = True
+            report.dry_run_actions.append(
+                PlannedAction(
+                    stage=stage,
+                    action=action,
+                    patient_name=patient_name,
+                    dos=dos,
+                    summary=summary,
+                    details=details,
+                )
+            )
+            self.logger.log_event(
+                "dry_run_planned_action",
+                stage=stage,
+                action=action,
+                patient=patient_name,
+                dos=dos.isoformat() if dos else None,
+                summary=summary,
+            )
+            return False
+        if self.supervised:
+            approved = bool(self.confirm_fn(f"{stage}/{action}: {patient_name} — {summary}"))
+            if not approved:
+                self.logger.log_event(
+                    "supervised_write_declined",
+                    stage=stage,
+                    action=action,
+                    patient=patient_name,
+                    summary=summary,
+                )
+                report.still_open.append(
+                    StillOpenItem(
+                        message=f"Declined in supervised mode ({stage}/{action}): {patient_name} — {summary}"
+                    )
+                )
+                return False
+        return True
+
+    def _enrich_rev_invoice(
+        self,
+        inv: RevInvoice,
+        extract_row: FilingExtractRow | None = None,
+    ) -> None:
+        """Populate omitted CSV fields from Rev invoice page or extract (never default exam_code)."""
+        if inv.missing_fields and hasattr(self.backend, "fetch_rev_invoice_details"):
+            self.ensure_rev_ready()
+            fetched = self.backend.fetch_rev_invoice_details(inv)
+            if isinstance(fetched, dict):
+                if not inv.exam_code and fetched.get("exam_code") in ("92004", "92014"):
+                    inv.exam_code = str(fetched["exam_code"])
+                if not inv.other_codes and fetched.get("other_codes"):
+                    inv.other_codes = list(fetched["other_codes"])
+                if not inv.gender and fetched.get("gender"):
+                    inv.gender = str(fetched["gender"]).strip()
+                if "write_off" in inv.missing_fields and fetched.get("write_off") is not None:
+                    inv.write_off = Decimal(str(fetched["write_off"])).quantize(Decimal("0.01"))
+                if (
+                    "has_secondary_insurance" in inv.missing_fields
+                    and fetched.get("has_secondary_insurance") is not None
+                ):
+                    inv.has_secondary_insurance = bool(fetched["has_secondary_insurance"])
+                if not inv.subscriber_name and fetched.get("subscriber_name"):
+                    inv.subscriber_name = str(fetched["subscriber_name"]).strip()
+                inv.missing_fields = [
+                    f
+                    for f in inv.missing_fields
+                    if (f == "exam_code" and not inv.exam_code)
+                    or (f == "gender" and not inv.gender)
+                ]
+        if not inv.subscriber_name and extract_row and extract_row.subscriber_name:
+            inv.subscriber_name = extract_row.subscriber_name
 
     def _check_stop(self) -> None:
         if self.stop_check and self.stop_check():
@@ -327,15 +441,150 @@ class ClaimsWorkflowRunner:
             )
         )
 
+    def _void_and_resubmit_one(
+        self,
+        claim: EyeMedClaimRecord,
+        inv: RevInvoice,
+        vcp_detail: FilingExtractRow,
+        report: ClaimsRunReport,
+        *,
+        pass_number: int = 1,
+        stage: str = "void_check",
+    ) -> None:
+        self._enrich_rev_invoice(inv, vcp_detail)
+        approved = self._approve_write(
+            stage=stage,
+            action="void_and_resubmit",
+            patient_name=claim.patient_name,
+            dos=claim.dos,
+            summary=(
+                f"Void wrong-plan claim {claim.claim_number} (group {claim.group_id}), "
+                f"resubmit under VCP {vcp_detail.plan_id}, and authorize Rev {inv.invoice_number}"
+            ),
+            details={
+                "voided_claim": claim.claim_number,
+                "old_group_id": claim.group_id,
+                "new_group_id": vcp_detail.plan_id,
+                "rev_invoice": inv.invoice_number,
+            },
+            report=report,
+        )
+        if not approved:
+            return
+
+        self.ensure_eyemed_ready()
+        voided_ok = self.backend.void_eyemed_claim(claim.claim_number)
+        if not voided_ok:
+            self.logger.log_event(
+                "void_failed_abort_resubmit",
+                claim_number=claim.claim_number,
+                patient=claim.patient_name,
+            )
+            report.flags.append(
+                FlagItem(
+                    title=f"Wrong plan on {claim.patient_name} ({claim.claim_number}) — void failed",
+                    summary=(
+                        f"Filed under group {claim.group_id}, VCP shows {vcp_detail.plan_id}. "
+                        "Void attempt failed; did NOT file a duplicate claim."
+                    ),
+                )
+            )
+            return
+
+        payload, payload_flags = build_filing_payload(
+            inv,
+            vcp_detail,
+            vcp_detail,
+            provider=self.provider,
+        )
+        if payload is None:
+            report.flags.append(
+                FlagItem(
+                    title=f"Voided wrong-plan claim {claim.claim_number} — resubmit blocked",
+                    summary=f"Cannot resubmit {claim.patient_name}: {', '.join(payload_flags)}.",
+                )
+            )
+            return
+
+        try:
+            new_claim = self.backend.submit_assignment_claim(payload)
+        except ClaimSubmissionError as exc:
+            report.errors.append(
+                ErrorItem(
+                    patient_name=claim.patient_name,
+                    plan=payload["carrier"],
+                    dos=claim.dos,
+                    rev_invoice_number=inv.invoice_number,
+                    amount=inv.balance_due,
+                    group_id=payload["group_id"],
+                    ref_number=exc.ref_number,
+                    error_text=exc.error_text,
+                    step_name=exc.step_name,
+                )
+            )
+            return
+
+        self.ensure_rev_ready()
+        auth_ok = self.backend.authorize_rev_invoice(
+            inv.invoice_number,
+            inv.patient_name,
+            inv.dos,
+            inv.exam_code,
+        )
+        report.filed_claims.append(
+            FiledClaimOutcome(
+                pass_number=pass_number,
+                patient_name=inv.patient_name,
+                dos=inv.dos,
+                exam_code=inv.exam_code,
+                plan_carrier=payload["carrier"],
+                claim_number=new_claim.claim_number,
+                ref_number=new_claim.ref_number,
+                group_id=payload["group_id"],
+                group_label=payload["plan_name"],
+                auth=payload["auth"],
+                pos_insurance=new_claim.eyemed_paid,
+                pos_member=new_claim.member_resp,
+                pos_write_off=new_claim.discount,
+                rev_invoice_number=inv.invoice_number,
+                authorized_verified=auth_ok,
+                voided_claim_number=claim.claim_number,
+            )
+        )
+        self.logger.log_event(
+            "void_and_resubmitted",
+            voided_claim=claim.claim_number,
+            new_claim=new_claim.claim_number,
+            patient=inv.patient_name,
+            dos=inv.dos.isoformat(),
+            group_id=payload["group_id"],
+            rev_invoice=inv.invoice_number,
+            authorized_verified=auth_ok,
+        )
+
     def run_void_and_resubmit_check(
         self,
         prior_claims: list[EyeMedClaimRecord],
         rev_invoices: list[RevInvoice],
         extract_rows: list[FilingExtractRow],
         report: ClaimsRunReport,
+        *,
+        live_pending_claims: list[EyeMedClaimRecord] | None = None,
     ) -> None:
         """Void wrong-plan prior claims and resubmit under the authoritative VCP plan (§2.5)."""
-        for claim in prior_claims:
+        claims_to_check = list(prior_claims)
+        if (
+            live_pending_claims is None
+            and claims_to_check
+            and hasattr(self.backend, "search_eyemed_pending_assignment_claims")
+        ):
+            self.ensure_eyemed_ready()
+            live_pending_claims = self.backend.search_eyemed_pending_assignment_claims()
+
+        if live_pending_claims is not None:
+            claims_to_check = intersect_live_and_prior_claims(live_pending_claims, prior_claims)
+
+        for claim in claims_to_check:
             self._check_stop()
             if claim.plan_type != "assignment" or claim.status.lower() in ("voided", "paid"):
                 continue
@@ -375,105 +624,26 @@ class ClaimsWorkflowRunner:
             if vcp_detail is None or not check_wrong_plan(claim, vcp_detail):
                 continue
 
-            self.ensure_eyemed_ready()
-            voided_ok = self.backend.void_eyemed_claim(claim.claim_number)
-            if not voided_ok:
-                self.logger.log_event(
-                    "void_failed_abort_resubmit",
-                    claim_number=claim.claim_number,
-                    patient=claim.patient_name,
-                )
-                report.flags.append(
-                    FlagItem(
-                        title=f"Wrong plan on {claim.patient_name} ({claim.claim_number}) — void failed",
-                        summary=(
-                            f"Filed under group {claim.group_id}, VCP shows {vcp_detail.plan_id}. "
-                            "Void attempt failed; did NOT file a duplicate claim."
-                        ),
-                    )
-                )
-                continue
-
             inv, inv_status = select_rev_invoice_for_auth(rev_invoices, claim.patient_name, claim.dos)
             if inv is None:
                 report.flags.append(
                     FlagItem(
-                        title=f"Voided wrong-plan claim {claim.claim_number} — Rev invoice unavailable ({inv_status})",
+                        title=f"Wrong-plan claim {claim.claim_number} — Rev invoice unavailable ({inv_status})",
                         summary=(
-                            f"Voided {claim.claim_number} for {claim.patient_name}, "
-                            f"but could not isolate a single Rev invoice ({inv_status})."
+                            f"Wrong-plan claim {claim.claim_number} for {claim.patient_name}, "
+                            f"but could not isolate a single Rev invoice ({inv_status}); did not void."
                         ),
                     )
                 )
                 continue
 
-            payload, payload_flags = build_filing_payload(
+            self._void_and_resubmit_one(
+                claim,
                 inv,
                 vcp_detail,
-                vcp_detail,
-                provider=self.provider,
-            )
-            if payload is None:
-                report.flags.append(
-                    FlagItem(
-                        title=f"Voided wrong-plan claim {claim.claim_number} — resubmit blocked",
-                        summary=f"Cannot resubmit {claim.patient_name}: {', '.join(payload_flags)}.",
-                    )
-                )
-                continue
-
-            try:
-                new_claim = self.backend.submit_assignment_claim(payload)
-            except ClaimSubmissionError as exc:
-                report.errors.append(
-                    ErrorItem(
-                        patient_name=claim.patient_name,
-                        plan=payload["carrier"],
-                        dos=claim.dos,
-                        rev_invoice_number=inv.invoice_number,
-                        amount=inv.balance_due,
-                        group_id=payload["group_id"],
-                        ref_number=exc.ref_number,
-                        error_text=exc.error_text,
-                        step_name=exc.step_name,
-                    )
-                )
-                continue
-
-            self.ensure_rev_ready()
-            auth_ok = self.backend.authorize_rev_invoice(
-                inv.invoice_number,
-                inv.patient_name,
-                inv.dos,
-                inv.exam_code,
-            )
-            report.filed_claims.append(
-                FiledClaimOutcome(
-                    pass_number=1,
-                    patient_name=inv.patient_name,
-                    dos=inv.dos,
-                    exam_code=inv.exam_code,
-                    plan_carrier=payload["carrier"],
-                    claim_number=new_claim.claim_number,
-                    ref_number=new_claim.ref_number,
-                    group_id=payload["group_id"],
-                    group_label=payload["plan_name"],
-                    auth=payload["auth"],
-                    pos_insurance=new_claim.eyemed_paid,
-                    pos_member=new_claim.member_resp,
-                    pos_write_off=new_claim.discount,
-                    rev_invoice_number=inv.invoice_number,
-                    authorized_verified=auth_ok,
-                    voided_claim_number=claim.claim_number,
-                )
-            )
-            self.logger.log_event(
-                "void_and_resubmitted",
-                voided_claim=claim.claim_number,
-                new_claim=new_claim.claim_number,
-                group_id=payload["group_id"],
-                rev_invoice=inv.invoice_number,
-                authorized_verified=auth_ok,
+                report,
+                pass_number=1,
+                stage="void_check",
             )
 
     def run_filing(
@@ -484,6 +654,7 @@ class ClaimsWorkflowRunner:
         report: ClaimsRunReport,
         *,
         pass_number: int = 1,
+        max_filings: int | None = None,
     ) -> None:
         """File assignment claims from Rev Pending CSV oldest-first and authorize in Rev (§1.3–§2.5)."""
         # Never bill patients in extract/printouts who have no Rev invoice (§1.9, §3)
@@ -511,6 +682,7 @@ class ClaimsWorkflowRunner:
                 report.still_open.append(StillOpenItem(message=msg))
 
         ordered = sorted(pending_invoices, key=lambda inv: (inv.dos, inv.invoice_number))
+        filed_in_this_call = 0
         for inv in ordered:
             self._check_stop()
 
@@ -551,6 +723,8 @@ class ClaimsWorkflowRunner:
                 # EyeMed-plan claims are not assignment claims (§0)
                 continue
 
+            extract_row = self._find_extract_match(extract_rows, inv.patient_name, inv.dos)
+
             self.ensure_eyemed_ready()
             existing_claims = self.backend.search_eyemed_submitted_and_pending(
                 inv.patient_name, inv.dos
@@ -562,39 +736,101 @@ class ClaimsWorkflowRunner:
             ]
             if active_existing:
                 claim = active_existing[0]
-                report.already_filed.append(
-                    AlreadyFiledItem(
-                        patient_name=inv.patient_name,
-                        dos=inv.dos,
-                        claim_number=claim.claim_number,
-                        member_id=claim.member_id,
-                        rev_invoice_number=inv.invoice_number,
-                        status=claim.status or "Pending Payment",
-                        entry_date=claim.entry_date,
-                    )
+                vcp_for_existing: FilingExtractRow | None = (
+                    extract_row if (extract_row and extract_row.plan_id) else None
                 )
-                if inv.status.strip().lower() == "pending":
-                    selected, reason = select_rev_invoice_for_auth(
-                        pending_invoices, inv.patient_name, inv.dos, inv.exam_code
+                if vcp_for_existing is None:
+                    self.ensure_vcp_ready()
+                    vcp_for_existing = self.backend.lookup_vcp_detail(
+                        inv.patient_name,
+                        inv.dos,
+                        extract_row.member_id if extract_row else claim.member_id,
                     )
-                    if selected is None:
+
+                if vcp_for_existing is not None and check_wrong_plan(claim, vcp_for_existing):
+                    self._void_and_resubmit_one(
+                        claim,
+                        inv,
+                        vcp_for_existing,
+                        report,
+                        pass_number=pass_number,
+                        stage="filing",
+                    )
+                    continue
+
+                already_item = AlreadyFiledItem(
+                    patient_name=inv.patient_name,
+                    dos=inv.dos,
+                    claim_number=claim.claim_number,
+                    member_id=claim.member_id,
+                    rev_invoice_number=inv.invoice_number,
+                    status=claim.status or "Pending Payment",
+                    entry_date=claim.entry_date,
+                )
+                report.already_filed.append(already_item)
+                if inv.status.strip().lower() == "pending":
+                    if claim.group_id and (vcp_for_existing is None or not vcp_for_existing.plan_id):
                         report.flags.append(
                             FlagItem(
-                                title=f"Ambiguous duplicate Rev invoice for {inv.patient_name}",
-                                summary=f"Left invoice Pending ({reason}); do not guess (§3).",
+                                title=f"Unverified plan on existing claim {claim.claim_number} ({inv.patient_name})",
+                                summary=(
+                                    f"Existing EyeMed claim {claim.claim_number} uses group {claim.group_id}, "
+                                    "but VCP plan could not be verified; left Rev invoice Pending (§2.1, §2.5)."
+                                ),
                             )
                         )
                     else:
-                        self.ensure_rev_ready()
-                        self.backend.authorize_rev_invoice(
-                            selected.invoice_number,
-                            selected.patient_name,
-                            selected.dos,
-                            selected.exam_code,
+                        self._enrich_rev_invoice(inv, extract_row)
+                        selected, reason = select_rev_invoice_for_auth(
+                            pending_invoices, inv.patient_name, inv.dos, inv.exam_code
                         )
+                        if selected is None:
+                            report.flags.append(
+                                FlagItem(
+                                    title=f"Ambiguous duplicate Rev invoice for {inv.patient_name}",
+                                    summary=f"Left invoice Pending ({reason}); do not guess (§3).",
+                                )
+                            )
+                        elif self._approve_write(
+                            stage="filing",
+                            action="authorize_rev_invoice",
+                            patient_name=selected.patient_name,
+                            dos=selected.dos,
+                            summary=(
+                                f"Authorize Rev {selected.invoice_number} for verified "
+                                f"correct-plan claim {claim.claim_number}"
+                            ),
+                            details={
+                                "rev_invoice": selected.invoice_number,
+                                "claim_number": claim.claim_number,
+                            },
+                            report=report,
+                        ):
+                            self.ensure_rev_ready()
+                            auth_ok = self.backend.authorize_rev_invoice(
+                                selected.invoice_number,
+                                selected.patient_name,
+                                selected.dos,
+                                selected.exam_code,
+                            )
+                            already_item.authorized_verified = auth_ok
+                            self.logger.log_event(
+                                "already_filed_authorized",
+                                patient=selected.patient_name,
+                                dos=selected.dos.isoformat(),
+                                rev_invoice=selected.invoice_number,
+                                claim_number=claim.claim_number,
+                                authorized_verified=auth_ok,
+                            )
                 continue
 
-            extract_row = self._find_extract_match(extract_rows, inv.patient_name, inv.dos)
+            if max_filings == 0:
+                continue
+            if max_filings is not None and filed_in_this_call >= max_filings:
+                self.logger.log_event("filing_cap_reached", cap=max_filings)
+                break
+
+            self._enrich_rev_invoice(inv, extract_row)
             vcp_detail: FilingExtractRow | None = None
             if extract_row is None or extract_row.dob is None or extract_row.dob_source != "vcp":
                 self.ensure_vcp_ready()
@@ -652,6 +888,28 @@ class ClaimsWorkflowRunner:
                         )
                     )
 
+            if not self._approve_write(
+                stage="filing",
+                action="submit_and_authorize",
+                patient_name=inv.patient_name,
+                dos=inv.dos,
+                summary=(
+                    f"Submit {payload['carrier']} claim (group {payload['group_id']}, "
+                    f"CPT {payload['exam_code']}, auth {payload['auth']}) & authorize Rev {inv.invoice_number}"
+                ),
+                details={
+                    "carrier": payload["carrier"],
+                    "group_id": payload["group_id"],
+                    "exam_code": payload["exam_code"],
+                    "rev_invoice": inv.invoice_number,
+                },
+                report=report,
+            ):
+                if self.dry_run:
+                    filed_in_this_call += 1
+                continue
+
+            filed_in_this_call += 1
             try:
                 submitted = self.backend.submit_assignment_claim(payload)
             except ClaimSubmissionError as exc:
@@ -765,7 +1023,9 @@ class ClaimsWorkflowRunner:
             self.logger.log_event(
                 "claim_filed",
                 patient=inv.patient_name,
+                dos=inv.dos.isoformat(),
                 claim_number=submitted.claim_number,
+                group_id=payload["group_id"],
                 rev_invoice=inv.invoice_number,
                 authorized_verified=auth_verified,
             )
@@ -777,6 +1037,8 @@ class ClaimsWorkflowRunner:
         *,
         assignment_filter_prefix: str = "",
         prior_assignment_claims: list[EyeMedClaimRecord] | None = None,
+        max_provider_location_lookups: int = 10,
+        max_detail_lookups: int | None = None,
     ) -> None:
         """Check Paid claims on EyeMed Claim Search and post matching payments in Rev (§1.5, §1.6, §2.4)."""
         self._check_stop()
@@ -788,15 +1050,33 @@ class ClaimsWorkflowRunner:
         cn_summary = self.backend.search_eyemed_claim_number_tab("Paid")
         cn_claims: list[EyeMedClaimRecord] = list(cn_summary.get("claims", []))
 
+        self.logger.log_event(
+            "payments_eyemed_tabs_loaded",
+            assignment_paid_count=len(assign_claims),
+            assignment_paid_total=assign_total,
+            claim_number_paid_count=len(cn_claims),
+        )
+        print(
+            f"[payments] EyeMed tabs loaded: assignment_paid={len(assign_claims)}, claim_number_paid={len(cn_claims)}",
+            flush=True,
+        )
+
         all_paid_claims = assign_claims + cn_claims
         seen_keys = {
             (c.claim_number, c.patient_name.lower(), c.dos) for c in all_paid_claims
         }
 
-        # Fallback to Provider Location tab for active Authorized invoices not in recent 100
+        # Fallback to Provider Location tab for active Authorized EyeMed-plan invoices not in recent 100
+        pl_lookups = 0
         for inv in authorized_invoices:
             self._check_stop()
+            if max_provider_location_lookups <= 0:
+                break
             if not inv.active or inv.status.strip().lower() != "authorized":
+                continue
+            if inv.balance_due <= Decimal("0.00"):
+                continue
+            if classify_plan_category(inv.payer) not in ("eyemed", "aetna"):
                 continue
             ignore_hit = match_ignore_list(
                 self.ignore_entries,
@@ -811,6 +1091,13 @@ class ClaimsWorkflowRunner:
                 for c in all_paid_claims
             )
             if not already_present:
+                if pl_lookups >= max_provider_location_lookups:
+                    self.logger.log_event(
+                        "provider_location_lookup_cap_reached",
+                        cap=max_provider_location_lookups,
+                    )
+                    break
+                pl_lookups += 1
                 try:
                     older_claims = self.backend.search_eyemed_provider_location(
                         inv.patient_name, inv.dos
@@ -832,6 +1119,8 @@ class ClaimsWorkflowRunner:
 
         matched_posted = 0
         unmatched_paid = 0
+        detail_lookups = 0
+        post_decisions: list[dict[str, Any]] = []
 
         for claim in all_paid_claims:
             self._check_stop()
@@ -859,8 +1148,39 @@ class ClaimsWorkflowRunner:
                 invoice_number=claim.rev_invoice_number,
             )
 
+            if (
+                claim.eyemed_paid == Decimal("0.00")
+                and hasattr(self.backend, "fetch_eyemed_claim_detail")
+                and claim.dos is not None
+                and any(
+                    inv.active
+                    and inv.status.strip().lower() == "authorized"
+                    and inv.dos == claim.dos
+                    and names_match(inv.patient_name, claim.patient_name)
+                    for inv in authorized_invoices
+                )
+            ):
+                if max_detail_lookups is not None and detail_lookups >= max_detail_lookups:
+                    self.logger.log_event(
+                        "claim_detail_lookup_cap_reached",
+                        cap=max_detail_lookups,
+                    )
+                    continue
+                detail_lookups += 1
+                claim = self.backend.fetch_eyemed_claim_detail(claim)
+
             decision = evaluate_payment_match(claim, authorized_invoices)
             action = decision["action"]
+
+            if action == "post_rev_balance":
+                inv = decision["invoice"]
+                if any(
+                    f in inv.missing_fields
+                    for f in ("has_secondary_insurance", "write_off", "exam_code")
+                ):
+                    self._enrich_rev_invoice(inv)
+                    decision = evaluate_payment_match(claim, [inv])
+                    action = decision["action"]
 
             if action == "skip_not_paid":
                 continue
@@ -907,12 +1227,56 @@ class ClaimsWorkflowRunner:
                 continue
 
             if action == "post_rev_balance":
-                inv = decision["invoice"]
-                amount_to_post: Decimal = decision["amount_to_post"]
-                pay_date = claim.payment_date or self.as_of_date
-                self.ensure_rev_ready()
-                verified_paid, balance_after = self.backend.record_rev_payment(
-                    inv, amount_to_post, pay_date, payer="Eyemed"
+                post_decisions.append(decision)
+
+        batches: list[PaymentBatchPlan] = group_payments_into_batches(
+            post_decisions, as_of_date=self.as_of_date
+        )
+        for batch in batches:
+            self._check_stop()
+            inv_nums = [d["invoice"].invoice_number for d in batch.items]
+            approved = self._approve_write(
+                stage="payments",
+                action="apply_payment_batch",
+                patient_name=f"{len(batch.items)} invoice(s)",
+                dos=batch.payment_date,
+                summary=(
+                    f"Post combined {batch.payer} Check payment ${batch.total_amount:.2f} "
+                    f"for Rev {', '.join(inv_nums)}"
+                ),
+                details={
+                    "payer": batch.payer,
+                    "payment_date": batch.payment_date.isoformat(),
+                    "total_amount": str(batch.total_amount),
+                    "invoices": inv_nums,
+                },
+                report=report,
+            )
+            if not approved:
+                continue
+
+            self.ensure_rev_ready()
+            items_for_backend = [
+                (d["invoice"], d["amount_to_post"]) for d in batch.items
+            ]
+            if hasattr(self.backend, "record_rev_payment_batch"):
+                batch_results = self.backend.record_rev_payment_batch(
+                    batch.payer, batch.payment_date, items_for_backend
+                )
+            else:
+                batch_results = {
+                    inv.invoice_number: self.backend.record_rev_payment(
+                        inv, amt, batch.payment_date, payer=batch.payer
+                    )
+                    for inv, amt in items_for_backend
+                }
+
+            for dec in batch.items:
+                claim = dec["claim"]
+                inv = dec["invoice"]
+                amount_to_post: Decimal = dec["amount_to_post"]
+                verified_paid, balance_after = batch_results.get(
+                    inv.invoice_number, (False, inv.balance_due)
                 )
                 matched_posted += 1
                 codes_str = ", ".join([inv.exam_code, *inv.other_codes]).strip(", ") or "exam-only"
@@ -929,8 +1293,8 @@ class ClaimsWorkflowRunner:
                         invoice_summary=summary,
                         rev_payment_entered=amount_to_post,
                         balance_after=balance_after,
-                        payment_date=pay_date,
-                        within_ten_dollar_note=decision["within_ten_dollar_note"],
+                        payment_date=batch.payment_date,
+                        within_ten_dollar_note=dec["within_ten_dollar_note"],
                         verified_paid=verified_paid,
                     )
                 )
@@ -939,6 +1303,8 @@ class ClaimsWorkflowRunner:
                     claim_number=claim.claim_number,
                     rev_invoice=inv.invoice_number,
                     amount=str(amount_to_post),
+                    payer=batch.payer,
+                    payment_date=batch.payment_date.isoformat(),
                     verified_paid=verified_paid,
                     balance_after=str(balance_after),
                 )
@@ -979,16 +1345,22 @@ class PlaywrightClaimsBackend:
         headless: bool = False,
         manual_signin_timeout_ms: int = 180_000,
         user_data_dir: str | Path | None = None,
+        dry_run: bool = False,
     ) -> None:
         self.selectors = selectors or DEFAULT_LIVE_SELECTORS
         self.headless = headless
         self.manual_signin_timeout_ms = manual_signin_timeout_ms
         self.user_data_dir = Path(user_data_dir) if user_data_dir else None
+        self.dry_run = dry_run
         self._playwright: Any = None
         self._browser: Any = None
         self._context: Any = None
         self._eyemed_page: Any = None
+        self._eyemed_assignment_active_cache: list[EyeMedClaimRecord] | None = None
         self._vcp_page: Any = None
+        self._vcp_loaded_span: tuple[date, date] | None = None
+        self._vcp_window_rows: dict[tuple[date, date], list[tuple[str, str]]] = {}
+        self._vcp_window_truncated: dict[tuple[date, date], bool] = {}
         self._rev_page: Any = None
         self._tab_page: Any = None
 
@@ -998,14 +1370,17 @@ class PlaywrightClaimsBackend:
         from playwright.sync_api import sync_playwright
 
         self._playwright = sync_playwright().start()
+        launch_args = ["--start-minimized"] if not self.headless else []
         if self.user_data_dir is not None:
             self.user_data_dir.mkdir(parents=True, exist_ok=True)
             self._browser = None
             self._context = self._playwright.chromium.launch_persistent_context(
-                str(self.user_data_dir), headless=self.headless
+                str(self.user_data_dir), headless=self.headless, args=launch_args
             )
         else:
-            self._browser = self._playwright.chromium.launch(headless=self.headless)
+            self._browser = self._playwright.chromium.launch(
+                headless=self.headless, args=launch_args
+            )
             self._context = self._browser.new_context()
 
     def close(self) -> None:
@@ -1020,17 +1395,27 @@ class PlaywrightClaimsBackend:
             self._playwright = None
 
     def _require_confirmed_for_url(self, url: str) -> None:
-        if not _is_local_url(url) and not self.selectors.confirmed_on_live_run:
+        if not _is_local_url(url) and not self.selectors.confirmed_on_live_run and not self.dry_run:
             raise UnconfirmedSelectorsError(
                 "Live portal selectors are not yet confirmed. Run `python3 run_claims.py --discover` "
                 "first and set `confirmed_on_live_run = True` in claims_workflow/selectors.py."
+            )
+
+    def _guard_not_dry_run(self, action_name: str) -> None:
+        if self.dry_run:
+            raise DryRunWriteBlockedError(
+                f"Blocked portal write action '{action_name}' while dry_run=True (--dry-run-live)."
             )
 
     def _wait_for_login_or_ready(
         self, page: Any, ready_selector: str, portal_name: str
     ) -> dict[str, Any]:
         two_factor_observed = False
-        _site = {"VCP": "assignment_verifier.vcp", "RevolutionEHR": "scripts.revolution"}.get(portal_name)
+        _site = {
+            "EyeMed": "eyemed-verifier-portal",
+            "VCP": "assignment_verifier.vcp",
+            "RevolutionEHR": "scripts.revolution",
+        }.get(portal_name)
         if _site and page.locator(self.selectors.login_form_selector).count() > 0:
             _vault_autofill(page, _site)
         if page.locator(self.selectors.two_factor_selector).count() > 0:
@@ -1050,6 +1435,7 @@ class PlaywrightClaimsBackend:
     def ensure_eyemed_signed_in(self, *, is_retry: bool = False) -> dict[str, Any]:
         self._require_confirmed_for_url(self.selectors.eyemed_url)
         self._ensure_browser()
+        self._eyemed_assignment_active_cache = None
         if self._eyemed_page is None:
             self._eyemed_page = self._context.new_page()
         page = self._eyemed_page
@@ -1057,6 +1443,21 @@ class PlaywrightClaimsBackend:
         body_text = page.locator("body").inner_text()
         if self.selectors.eyemed_no_associations_text in body_text:
             raise NoActiveAssociationsError(self.selectors.eyemed_no_associations_text)
+        if not _is_local_url(page.url or "") and self._has_visible_selector(
+            page, self.selectors.login_form_selector
+        ) is not None:
+            filled = self._wait_for_password_autofill(page, timeout_s=1.5)
+            if not filled:
+                page.bring_to_front()
+                filled = self._wait_for_password_autofill(page, timeout_s=2.5)
+            if filled:
+                btn = self._has_visible_selector(
+                    page,
+                    "button#next, button:has-text('Sign In'), button:has-text('Log In'), input[type='submit'], button[type='submit']",
+                )
+                if btn is not None and btn.is_enabled():
+                    btn.click()
+                    self._settle_if_live(page, delay_ms=1500)
         info = self._wait_for_login_or_ready(
             page, self.selectors.eyemed_home_ready_selector, "EyeMed"
         )
@@ -1073,25 +1474,298 @@ class PlaywrightClaimsBackend:
                 logout.first.click()
             self._eyemed_page.wait_for_timeout(300)
 
+    def _has_visible_selector(self, page: Any, selector: str) -> Any | None:
+        if not selector:
+            return None
+        for scope in [page, *list(getattr(page, "frames", []))]:
+            try:
+                loc = scope.locator(selector)
+                for i in range(loc.count()):
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        return el
+            except Exception:
+                continue
+        return None
+
+    def _autofill_vcp_store_if_prompted(self, page: Any, store_id: str = "") -> bool:
+        store_el = self._has_visible_selector(
+            page, self.selectors.vcp_post_login_store_input_selector
+        )
+        if store_el is None:
+            return False
+        sid = (store_id or "").strip()
+        if not sid:
+            creds = _load_vcp_vault_credentials()
+            sid = (getattr(creds, "store_id", "") or "").strip() if creds is not None else ""
+        if not sid:
+            sid = self.selectors.vcp_default_store_id
+        store_el.fill(sid)
+        submit_el = None
+        for scope in [page, *list(getattr(page, "frames", []))]:
+            try:
+                b_loc = scope.locator(self.selectors.vcp_post_login_store_submit_selector)
+                for i in range(b_loc.count()):
+                    cand = b_loc.nth(i)
+                    if cand.is_visible() and cand.is_enabled():
+                        submit_el = cand
+                        break
+                if submit_el is not None:
+                    break
+            except Exception:
+                continue
+        if submit_el is not None:
+            submit_el.click()
+        else:
+            store_el.press("Enter")
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=1000)
+            except Exception:
+                pass
+            if self._has_visible_selector(page, self.selectors.vcp_post_login_store_input_selector) is None:
+                return True
+            if (
+                self._find_vcp_scope(self.selectors.vcp_home_ready_selector) is not None
+                and self._has_visible_selector(page, self.selectors.vcp_post_login_store_input_selector) is None
+            ):
+                return True
+            time.sleep(0.25)
+        return True
+
+    def _visible_password_has_value(self, page: Any) -> bool:
+        for scope in [page, *list(getattr(page, "frames", []))]:
+            try:
+                pw_loc = scope.locator("input[type='password']")
+                for i in range(pw_loc.count()):
+                    el = pw_loc.nth(i)
+                    if el.is_visible() and el.input_value().strip():
+                        return True
+            except Exception:
+                continue
+        return False
+
+    def _wait_for_password_autofill(self, page: Any, timeout_s: float = 1.5) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if self._visible_password_has_value(page):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.15)
+
+    def _try_submit_vcp_login(self, page: Any) -> bool:
+        st_el = self._has_visible_selector(page, self.selectors.vcp_login_store_id_selector)
+        if st_el is not None:
+            try:
+                if not st_el.input_value().strip():
+                    creds = _load_vcp_vault_credentials()
+                    sid = (
+                        (getattr(creds, "store_id", "") or "").strip()
+                        if creds is not None
+                        else ""
+                    ) or self.selectors.vcp_default_store_id
+                    st_el.fill(sid)
+            except Exception:
+                pass
+        btn = self._has_visible_selector(
+            page,
+            "input[type='submit'][name='_eventId_loginStore'], input[type='submit'], button[type='submit']",
+        )
+        if btn is not None and btn.is_enabled():
+            btn.click()
+            return True
+        return False
+
     def ensure_vcp_signed_in(self, *, is_retry: bool = False) -> dict[str, Any]:
         self._require_confirmed_for_url(self.selectors.vcp_url)
         self._ensure_browser()
+        self._vcp_loaded_span = None
+        self._vcp_window_rows = {}
+        self._vcp_window_truncated = {}
         if self._vcp_page is None:
             self._vcp_page = self._context.new_page()
-        self._vcp_page.goto(self.selectors.vcp_url, wait_until="domcontentloaded")
-        return self._wait_for_login_or_ready(
-            self._vcp_page, self.selectors.vcp_home_ready_selector, "VCP"
+        page = self._vcp_page
+        page.goto(self.selectors.vcp_url, wait_until="domcontentloaded")
+        two_factor_observed = page.locator(self.selectors.two_factor_selector).count() > 0
+
+        last_login_click = time.monotonic()
+        if self._has_visible_selector(page, self.selectors.login_form_selector) is not None:
+            filled = self._wait_for_password_autofill(page, timeout_s=1.5)
+            if not filled and not _is_local_url(page.url or ""):
+                page.bring_to_front()
+                filled = self._wait_for_password_autofill(page, timeout_s=2.5)
+            if filled:
+                if self._try_submit_vcp_login(page):
+                    last_login_click = time.monotonic()
+            else:
+                _vault_autofill(page, "assignment_verifier.vcp")
+                last_login_click = time.monotonic()
+            wait_deadline = time.monotonic() + 12.0
+            while time.monotonic() < wait_deadline:
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=1000)
+                except Exception:
+                    pass
+                if self._has_visible_selector(page, self.selectors.vcp_post_login_store_input_selector) is not None:
+                    break
+                if self._find_vcp_scope(self.selectors.vcp_home_ready_selector) is not None:
+                    break
+                time.sleep(0.25)
+
+        self._autofill_vcp_store_if_prompted(page)
+        if (
+            self._find_vcp_scope(self.selectors.vcp_home_ready_selector) is not None
+            and self._has_visible_selector(page, self.selectors.vcp_post_login_store_input_selector) is None
+        ):
+            return {"two_factor_observed": two_factor_observed}
+
+        poll_deadline = time.monotonic() + (self.manual_signin_timeout_ms / 1000.0)
+        while time.monotonic() < poll_deadline:
+            if page.locator(self.selectors.two_factor_selector).count() > 0:
+                two_factor_observed = True
+            if (
+                self._has_visible_selector(page, self.selectors.login_form_selector) is not None
+                and self._visible_password_has_value(page)
+                and (time.monotonic() - last_login_click) >= 8.0
+            ):
+                if self._try_submit_vcp_login(page):
+                    last_login_click = time.monotonic()
+            self._autofill_vcp_store_if_prompted(page)
+            if (
+                self._find_vcp_scope(self.selectors.vcp_home_ready_selector) is not None
+                and self._has_visible_selector(page, self.selectors.vcp_post_login_store_input_selector) is None
+            ):
+                return {"two_factor_observed": two_factor_observed}
+            time.sleep(0.5)
+
+        raise SignInFailedError("VCP sign-in timed out or failed")
+
+    def _clear_rev_live_sessions_if_prompted(self, page: Any) -> bool:
+        keywords = (
+            "clear all active sessions",
+            "other active sessions",
+            "other live session",
+            "active session",
+            "another session",
+            "clear other",
+            "logged in elsewhere",
+            "concurrent session",
+            "end other session",
         )
+        matched_text = False
+        try:
+            modal_loc = page.locator(".modal, .modal-dialog, [role='dialog'], .alert")
+            for i in range(modal_loc.count()):
+                el = modal_loc.nth(i)
+                if el.is_visible():
+                    txt = (el.inner_text() or "").lower()
+                    if any(k in txt for k in keywords):
+                        matched_text = True
+                        break
+        except Exception:
+            pass
+        if not matched_text:
+            try:
+                body_low = (page.locator("body").inner_text() or "").lower()
+                if any(k in body_low for k in keywords):
+                    matched_text = True
+            except Exception:
+                pass
+        if not matched_text:
+            return False
+
+        for sel in (
+            "a:has-text('clear all active sessions')",
+            "a:has-text('clear other')",
+            "button:has-text('Clear')",
+            "button:has-text('Continue')",
+            "button:has-text('End')",
+            "button:has-text('Yes')",
+            "button:has-text('OK')",
+            ".modal button.btn-primary",
+            ".modal button.btn-success",
+            ".modal button.btn-danger",
+        ):
+            btn = self._has_visible_selector(page, sel)
+            if btn is not None and btn.is_enabled():
+                btn.click()
+                page.wait_for_timeout(1500)
+                if (
+                    self._has_visible_selector(page, self.selectors.login_form_selector) is not None
+                    and self._wait_for_password_autofill(page, timeout_s=1.5)
+                ):
+                    login_btn = self._has_visible_selector(
+                        page,
+                        "button[type='submit']:has-text('Login'), button[type='submit'], input[type='submit']",
+                    )
+                    if login_btn is not None and login_btn.is_enabled():
+                        login_btn.click()
+                        page.wait_for_timeout(2000)
+                return True
+        return False
 
     def ensure_rev_signed_in(self, *, is_retry: bool = False) -> dict[str, Any]:
         self._require_confirmed_for_url(self.selectors.rev_url)
         self._ensure_browser()
         if self._rev_page is None:
             self._rev_page = self._context.new_page()
-        self._rev_page.goto(self.selectors.rev_url, wait_until="domcontentloaded")
-        return self._wait_for_login_or_ready(
-            self._rev_page, self.selectors.rev_home_ready_selector, "RevolutionEHR"
-        )
+        page = self._rev_page
+        page.goto(self.selectors.rev_url, wait_until="domcontentloaded")
+
+        boot_deadline = time.monotonic() + 3.0
+        while time.monotonic() < boot_deadline:
+            if (
+                page.locator(self.selectors.rev_home_ready_selector).count() > 0
+                or self._has_visible_selector(page, self.selectors.login_form_selector) is not None
+            ):
+                break
+            time.sleep(0.25)
+
+        self._clear_rev_live_sessions_if_prompted(page)
+
+        two_factor_observed = page.locator(self.selectors.two_factor_selector).count() > 0
+        if self._has_visible_selector(page, self.selectors.login_form_selector) is not None:
+            filled = self._wait_for_password_autofill(page, timeout_s=2.0)
+            if not filled and not _is_local_url(page.url or ""):
+                page.bring_to_front()
+                filled = self._wait_for_password_autofill(page, timeout_s=2.5)
+            if filled:
+                page.wait_for_timeout(1000)
+                login_btn_sel = (
+                    "button[type='submit']:has-text('Login'), button[type='submit'], input[type='submit']"
+                )
+                btn = self._has_visible_selector(page, login_btn_sel)
+                if btn is not None and btn.is_enabled():
+                    btn.click()
+                    page.wait_for_timeout(2500)
+                    if (
+                        not self._clear_rev_live_sessions_if_prompted(page)
+                        and self._has_visible_selector(page, self.selectors.login_form_selector) is not None
+                    ):
+                        btn2 = self._has_visible_selector(page, login_btn_sel)
+                        if btn2 is not None and btn2.is_enabled():
+                            btn2.click()
+                            page.wait_for_timeout(1000)
+            else:
+                _vault_autofill(page, "scripts.revolution")
+
+        poll_deadline = time.monotonic() + (self.manual_signin_timeout_ms / 1000.0)
+        while time.monotonic() < poll_deadline:
+            if page.locator(self.selectors.two_factor_selector).count() > 0:
+                two_factor_observed = True
+            cleared = self._clear_rev_live_sessions_if_prompted(page)
+            if (
+                not cleared
+                and page.locator(self.selectors.rev_home_ready_selector).count() > 0
+                and self._has_visible_selector(page, self.selectors.login_form_selector) is None
+            ):
+                return {"two_factor_observed": two_factor_observed}
+            time.sleep(0.5)
+
+        raise SignInFailedError("RevolutionEHR sign-in timed out or failed")
 
     def ensure_tab_signed_in(self, *, is_retry: bool = False) -> dict[str, Any]:
         self._require_confirmed_for_url(self.selectors.tab_url)
@@ -1125,11 +1799,225 @@ class PlaywrightClaimsBackend:
             self._tab_page.close()
             self._tab_page = None
 
-    def _parse_claim_rows(self, page: Any) -> list[EyeMedClaimRecord]:
-        from .io_loader import parse_currency, parse_flexible_date
+    @staticmethod
+    def _split_full_name(full_name: str) -> tuple[str, str]:
+        cleaned = " ".join((full_name or "").strip().split())
+        if not cleaned:
+            return ("", "")
+        if "," in cleaned:
+            last_part, first_part = [p.strip() for p in cleaned.split(",", 1)]
+            first = first_part.split()[0] if first_part else ""
+            return (first, last_part)
+        parts = cleaned.split()
+        if len(parts) == 1:
+            return ("", parts[0])
+        return (parts[0], " ".join(parts[1:]))
 
-        rows = page.locator(self.selectors.eyemed_claim_row_selector)
+    @staticmethod
+    def _set_field_value(page: Any, selector: str, value: Any) -> bool:
+        """Set visible input, select (by value/label/reverse-substring), or checkbox/radio safely."""
+        if not selector or value is None:
+            return False
+        loc = page.locator(selector)
+        count = loc.count()
+        if count == 0:
+            return False
+        el = None
+        for i in range(count):
+            cand = loc.nth(i)
+            try:
+                if cand.is_visible():
+                    el = cand
+                    break
+            except Exception:
+                continue
+        if el is None:
+            return False
+        tag = (el.evaluate("e => e.tagName.toLowerCase()") or "").strip()
+        val_str = str(value).strip()
+        if tag == "select":
+            chosen = el.evaluate(
+                """(sel, needle) => {
+                    const opts = Array.from(sel.options || []).filter(
+                        o => (o.value || '').trim() !== '' && !/^(select|--)/i.test((o.text || '').trim())
+                    );
+                    const n = (needle || '').trim().toLowerCase();
+                    if (!n) return null;
+                    const exact = opts.find(
+                        o => (o.value || '').trim().toLowerCase() === n || (o.text || '').trim().toLowerCase() === n
+                    );
+                    if (exact) return exact.value;
+                    const sub = opts.find(o => (o.text || '').toLowerCase().includes(n));
+                    if (sub) return sub.value;
+                    const rev = opts.find(o => {
+                        const t = (o.text || '').trim().toLowerCase();
+                        return t.length >= 3 && n.includes(t);
+                    });
+                    return rev ? rev.value : null;
+                }""",
+                val_str,
+            )
+            if chosen is not None:
+                el.select_option(chosen)
+                return True
+            return False
+        input_type = (el.get_attribute("type") or "").strip().lower()
+        if input_type in ("checkbox", "radio"):
+            if val_str.lower() in ("true", "1", "yes", "y"):
+                el.check()
+            else:
+                el.uncheck()
+            return True
+        el.fill(val_str)
+        return True
+
+    @staticmethod
+    def _select_placeholder_if_needed(page: Any, selector: str, preferred_text: str = "") -> None:
+        if not selector:
+            return
+        loc = page.locator(selector)
+        if loc.count() == 0 or not loc.first.is_visible():
+            return
+        tag = (loc.first.evaluate("e => e.tagName.toLowerCase()") or "").strip()
+        if tag != "select":
+            return
+        chosen = loc.first.evaluate(
+            """(el, pref) => {
+                const cur = (el.value || '').trim();
+                const curOpt = el.options[el.selectedIndex];
+                const curTxt = curOpt ? (curOpt.text || '').trim().toLowerCase() : '';
+                if (cur && cur !== '0' && cur !== '-1' && !curTxt.startsWith('select')) return null;
+                const opts = Array.from(el.options).filter(o => {
+                    const v = (o.value || '').trim();
+                    const t = (o.text || '').trim().toLowerCase();
+                    return v && v !== '0' && v !== '-1' && !t.startsWith('select');
+                });
+                if (!opts.length) return null;
+                const p = (pref || '').trim().toLowerCase();
+                const hit = p ? opts.find(o => (o.text || '').toLowerCase().includes(p)) : null;
+                return (hit || opts[0]).value;
+            }""",
+            preferred_text,
+        )
+        if chosen is not None:
+            loc.first.select_option(chosen)
+
+    def _set_datatables_100_per_page(self, page: Any) -> None:
+        per_page = page.locator(self.selectors.eyemed_assignment_per_page_select)
+        if per_page.count() > 0 and per_page.first.is_visible():
+            try:
+                per_page.first.select_option("100")
+            except Exception:
+                pass
+
+    def _parse_datatables_total(self, page: Any) -> int | None:
+        info = page.locator(self.selectors.eyemed_results_info_selector)
+        if info.count() == 0:
+            return None
+        txt = info.first.inner_text()
+        m = re.search(r"\bof\s+([\d,]+)\s+entr", txt, re.IGNORECASE)
+        if m:
+            return int(m.group(1).replace(",", ""))
+        return None
+
+    def _wait_for_eyemed_datatables_settle(
+        self, page: Any, *, timeout_ms: int = 10_000
+    ) -> None:
+        """Wait for EyeMed WebFlow navigation and DataTables/AJAX spinners to settle."""
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+        except Exception:
+            pass
+        for spin_sel in ("#facetsClaimSearchWaiting", "#updatingDialog"):
+            spin = page.locator(spin_sel)
+            if spin.count() > 0:
+                try:
+                    if spin.first.is_visible():
+                        spin.first.wait_for(state="hidden", timeout=timeout_ms)
+                except Exception:
+                    pass
+        tbl = page.locator(self.selectors.eyemed_results_table_selector)
+        if tbl.count() > 0:
+            try:
+                page.locator(
+                    f"{self.selectors.eyemed_results_table_selector} tbody tr"
+                ).first.wait_for(state="attached", timeout=3_000)
+            except Exception:
+                pass
+
+    def _parse_claim_rows(
+        self, page: Any, *, default_plan_type: str = "assignment"
+    ) -> list[EyeMedClaimRecord]:
         results: list[EyeMedClaimRecord] = []
+
+        # 1. Live EyeMed DataTables (#facetsClaimSearchResults)
+        dt_table = page.locator(self.selectors.eyemed_results_table_selector)
+        if dt_table.count() > 0:
+            raw_rows = dt_table.first.evaluate(
+                """(tbl) => {
+                    const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                    const headers = Array.from(tbl.querySelectorAll('thead th, tr:first-child th'))
+                        .map(th => clean(th.innerText).toLowerCase());
+                    const rows = [];
+                    tbl.querySelectorAll('tbody tr').forEach(tr => {
+                        if (tr.querySelector('.dataTables_empty')) return;
+                        if (tr.style && tr.style.display === 'none') return;
+                        const cells = Array.from(tr.children).map(td => clean(td.innerText));
+                        if (!cells.length) return;
+                        rows.push({
+                            headers,
+                            cells,
+                            raw: clean(tr.innerText),
+                            claimAttr: tr.getAttribute('data-claim-number') || '',
+                            groupAttr: tr.getAttribute('data-group-id') || ''
+                        });
+                    });
+                    return rows;
+                }"""
+            )
+            for item in raw_rows:
+                headers: list[str] = item.get("headers") or []
+                cells: list[str] = item.get("cells") or []
+
+                def _col(*candidates: str) -> str:
+                    for cand in candidates:
+                        for idx, h in enumerate(headers):
+                            if cand in h and idx < len(cells):
+                                return cells[idx]
+                    return ""
+
+                cnum = _col("claim num", "claim #", "claim number", "claim id") or item.get("claimAttr", "")
+                if not cnum:
+                    continue
+                group_raw = _col("group id", "group", "plan") or item.get("groupAttr", "")
+                group_id = group_raw.split()[0] if group_raw else ""
+                results.append(
+                    EyeMedClaimRecord(
+                        claim_number=cnum.strip(),
+                        ref_number=_col("ref #", "ref number", "reference", "ref").strip(),
+                        patient_name=_col("patient name", "member name", "patient", "name").strip(),
+                        dos=parse_flexible_date(_col("date of service", "service date", "dos")),
+                        member_id=_col("member id", "subscriber id").strip(),
+                        plan_type=default_plan_type,
+                        group_id=group_id.strip(),
+                        group_label=group_raw.strip(),
+                        status=_col("claim status", "status").strip(),
+                        entry_date=parse_flexible_date(_col("entry date", "submitted date", "received")),
+                        payment_date=parse_flexible_date(
+                            _col("disbursement date", "payment date", "paid date")
+                        ),
+                        eyemed_paid=parse_currency(_col("eyemed paid", "paid amount", "reimbursement", "paid") or "0"),
+                        member_resp=parse_currency(_col("member resp", "member responsibility", "patient resp") or "0"),
+                        discount=parse_currency(_col("discount", "write-off", "write off") or "0"),
+                        disbursement_id=_col("disbursement id", "disbursement").strip(),
+                        raw_text=item.get("raw", ""),
+                    )
+                )
+            if results or page.locator(self.selectors.eyemed_claim_row_selector).count() == 0:
+                return results
+
+        # 2. Local mock HTML rows (.claim-result-row with data-* attributes)
+        rows = page.locator(self.selectors.eyemed_claim_row_selector)
         for idx in range(rows.count()):
             row = rows.nth(idx)
             results.append(
@@ -1139,7 +2027,7 @@ class PlaywrightClaimsBackend:
                     patient_name=(row.get_attribute("data-patient") or "").strip(),
                     dos=parse_flexible_date(row.get_attribute("data-dos") or ""),
                     member_id=(row.get_attribute("data-member-id") or "").strip(),
-                    plan_type=(row.get_attribute("data-plan-type") or "assignment").strip(),
+                    plan_type=(row.get_attribute("data-plan-type") or default_plan_type).strip(),
                     group_id=(row.get_attribute("data-group-id") or "").strip(),
                     status=(row.get_attribute("data-status") or "").strip(),
                     entry_date=parse_flexible_date(row.get_attribute("data-entry-date") or ""),
@@ -1147,44 +2035,346 @@ class PlaywrightClaimsBackend:
                     eyemed_paid=parse_currency(row.get_attribute("data-paid") or "0"),
                     member_resp=parse_currency(row.get_attribute("data-member-resp") or "0"),
                     discount=parse_currency(row.get_attribute("data-discount") or "0"),
+                    disbursement_id=(row.get_attribute("data-disbursement-id") or "").strip(),
                 )
             )
         return results
 
+    @staticmethod
+    def fetch_eyemed_claim_detail_disbursement_id(page: Any) -> str:
+        """Extract Disbursement ID from an open EyeMed claim detail page (Dec 16 finding)."""
+        txt = page.locator("body").inner_text()
+        m = re.search(r"Disbursement\s*(?:ID|#)?\s*[:#]?\s*([A-Za-z0-9-]+)", txt, re.IGNORECASE)
+        return m.group(1).strip() if m else ""
+
+    def fetch_eyemed_claim_detail(self, claim: EyeMedClaimRecord) -> EyeMedClaimRecord:
+        """Open a matched EyeMed claim detail page to read Insurance Payment / Write-Off / Disbursement ID (§1.6)."""
+        page = self._eyemed_page
+        if not claim.claim_number:
+            return claim
+
+        # 1. Click claim number link directly if visible on current search results; else search by #claimId
+        link = page.locator(
+            f"{self.selectors.eyemed_results_table_selector} a:has-text('{claim.claim_number}')"
+        )
+        if link.count() == 0 or not link.first.is_visible():
+            page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
+            cn_tab = page.locator(self.selectors.eyemed_claim_number_tab_selector)
+            if page.locator("#claimid.active").count() == 0 and cn_tab.count() > 0 and cn_tab.first.is_visible():
+                cn_tab.first.click()
+                self._wait_for_eyemed_datatables_settle(page)
+            claim_input = page.locator("#claimId")
+            if claim_input.count() > 0 and claim_input.first.is_visible():
+                claim_input.first.fill(claim.claim_number)
+                sbtn = page.locator("#search[name='_eventId_showSearchResults']")
+                if sbtn.count() > 0 and sbtn.first.is_visible():
+                    sbtn.first.click()
+                    self._wait_for_eyemed_datatables_settle(page)
+            link = page.locator(
+                f"{self.selectors.eyemed_results_table_selector} a:has-text('{claim.claim_number}')"
+            )
+
+        if link.count() > 0 and link.first.is_visible():
+            link.first.click()
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=10_000)
+            except Exception:
+                pass
+
+        try:
+            page.locator("#orderDetailClaimStatus, th:has-text('Insurance Payment'), th:has-text('Total Charges')").first.wait_for(
+                state="visible", timeout=8_000
+            )
+        except Exception:
+            pass
+
+        parsed = page.evaluate(
+            """() => {
+                const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                const statusEl = document.querySelector('#orderDetailClaimStatus');
+                const statusText = statusEl ? clean(statusEl.innerText) : '';
+                const kv = {};
+                document.querySelectorAll('table tr').forEach(tr => {
+                    const th = tr.querySelector('th');
+                    const td = tr.querySelector('td');
+                    if (th && td && !tr.querySelector('th + th')) {
+                        kv[clean(th.innerText).replace(/:$/, '').toLowerCase()] = clean(td.innerText);
+                    }
+                });
+                let moneyRow = null;
+                let moneyHeaders = [];
+                document.querySelectorAll('table').forEach(tbl => {
+                    const allTrs = Array.from(tbl.querySelectorAll('tr'));
+                    const headerTr = allTrs.find(tr => {
+                        const ths = Array.from(tr.children).filter(el => el.tagName === 'TH');
+                        const hdrTxt = ths.map(th => clean(th.innerText).toLowerCase());
+                        return hdrTxt.some(h => h.includes('eyemed payment') || h.includes('insurance payment') || h.includes('eyemed reimbursement') || h.includes('total charges'));
+                    });
+                    if (!headerTr) return;
+                    const hdrs = Array.from(headerTr.children).map(th => clean(th.innerText).toLowerCase());
+                    moneyHeaders = hdrs;
+                    const trs = allTrs.filter(tr => {
+                        if (tr === headerTr) return false;
+                        const cells = Array.from(tr.children).map(c => clean(c.innerText));
+                        if (cells.length < 3) return false;
+                        if (/^remark/i.test(cells[0])) return false;
+                        return cells.some(txt => /\\d+\\.\\d{2}/.test(txt));
+                    });
+                    if (trs.length) {
+                        const totalTr = trs.find(tr => /^totals?:?$/i.test(clean(tr.children[0].innerText)));
+                        const chosen = totalTr || trs[trs.length - 1];
+                        moneyRow = Array.from(chosen.children).map(c => clean(c.innerText));
+                    }
+                });
+                const bodyText = document.body ? document.body.innerText : '';
+                return { statusText, kv, moneyHeaders, moneyRow, bodyText };
+            }"""
+        )
+
+        kv = parsed.get("kv") or {}
+        m_headers: list[str] = parsed.get("moneyHeaders") or []
+        m_row: list[str] = parsed.get("moneyRow") or []
+        body_txt: str = parsed.get("bodyText") or ""
+
+        def _mcol(*candidates: str) -> str:
+            for cand in candidates:
+                for idx, h in enumerate(m_headers):
+                    if cand in h and idx < len(m_row):
+                        return m_row[idx]
+            return ""
+
+        paid_str = _mcol("eyemed payment", "insurance payment", "eyemed reimbursement", "eyemed paid", "reimbursement")
+        mem_str = _mcol("member resp", "calculated member payment", "member payment")
+        disc_str = _mcol("contractual write-off", "write-off", "discount")
+        usual_str = _mcol("total charges", "usual")
+
+        disb_id = self.fetch_eyemed_claim_detail_disbursement_id(page)
+        pay_dt_raw = (
+            kv.get("disbursement date")
+            or kv.get("payment date")
+            or kv.get("paid date")
+            or kv.get("check date")
+            or ""
+        )
+        if not pay_dt_raw:
+            m_dt = re.search(
+                r"(?:Disbursement|Payment|Paid|Check)\s*Date\s*[:\s]+([0-9]{1,2}/[0-9]{1,2}/[0-9]{2,4}|[A-Za-z]+\s+\d{1,2},?\s+\d{4})",
+                body_txt,
+                re.IGNORECASE,
+            )
+            if m_dt:
+                pay_dt_raw = m_dt.group(1).strip()
+
+        def _safe_money(raw_val: str, fallback: Decimal) -> Decimal:
+            if not raw_val:
+                return fallback
+            try:
+                return parse_currency(raw_val)
+            except ValueError:
+                return fallback
+
+        updated = EyeMedClaimRecord(
+            claim_number=claim.claim_number,
+            ref_number=claim.ref_number,
+            patient_name=claim.patient_name,
+            dos=claim.dos,
+            member_id=claim.member_id,
+            plan_type=claim.plan_type,
+            group_id=claim.group_id,
+            group_label=claim.group_label,
+            status=(parsed.get("statusText") or kv.get("claim status") or claim.status).strip(),
+            entry_date=claim.entry_date,
+            payment_date=parse_flexible_date(pay_dt_raw) or claim.payment_date,
+            usual_charge=_safe_money(usual_str, claim.usual_charge),
+            discount=_safe_money(disc_str, claim.discount),
+            eyemed_paid=_safe_money(paid_str, claim.eyemed_paid),
+            member_resp=_safe_money(mem_str, claim.member_resp),
+            disbursement_id=disb_id or claim.disbursement_id,
+            rev_invoice_number=claim.rev_invoice_number,
+            raw_text=claim.raw_text,
+        )
+
+        if updated.eyemed_paid == Decimal("0.00"):
+            print(
+                f"[detail-diag] has_status={bool(parsed.get('statusText'))} "
+                f"headers={m_headers} row_len={len(m_row)}",
+                flush=True,
+            )
+
+        ret_btn = page.locator("input[type='submit'][name='_eventId_return']")
+        if ret_btn.count() > 0 and ret_btn.first.is_visible():
+            ret_btn.first.click()
+            self._wait_for_eyemed_datatables_settle(page)
+        return updated
+
+    def _search_eyemed_assignment_tab(
+        self,
+        *,
+        status_value: str = "",
+        patient_name: str = "",
+        dos: date | None = None,
+    ) -> tuple[list[EyeMedClaimRecord], int]:
+        page = self._eyemed_page
+        page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
+        tab = page.locator(self.selectors.eyemed_assignment_tab_selector)
+        if tab.count() > 0 and tab.first.is_visible():
+            tab.first.click()
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=10_000)
+            except Exception:
+                pass
+            try:
+                page.locator("#claimStatus, #selectedAssignmentTax").first.wait_for(
+                    state="visible", timeout=3_000
+                )
+            except Exception:
+                pass
+        self._select_placeholder_if_needed(page, self.selectors.eyemed_assignment_tax_select)
+        if page.locator(self.selectors.eyemed_assignment_tax_select).count() > 0:
+            page.wait_for_timeout(400)
+        self._select_placeholder_if_needed(
+            page, self.selectors.eyemed_assignment_location_select, "Coleman"
+        )
+        if page.locator(self.selectors.eyemed_assignment_location_select).count() > 0:
+            page.wait_for_timeout(400)
+        self._select_placeholder_if_needed(
+            page, self.selectors.eyemed_assignment_provider_select, "Nguyen"
+        )
+        if status_value:
+            status_sel = page.locator(self.selectors.eyemed_assignment_status_select)
+            if status_sel.count() > 0 and status_sel.first.is_visible():
+                self._set_field_value(page, self.selectors.eyemed_assignment_status_select, status_value)
+        if patient_name:
+            _, last = self._split_full_name(patient_name)
+            ln_loc = page.locator(self.selectors.eyemed_search_last_name)
+            if ln_loc.count() > 0 and ln_loc.first.is_visible():
+                ln_loc.first.fill(last or patient_name)
+        if dos is not None:
+            dos_loc = page.locator(self.selectors.eyemed_search_dos)
+            if dos_loc.count() > 0 and dos_loc.first.is_visible():
+                dos_loc.first.fill(dos.strftime("%m/%d/%Y"))
+        btn = page.locator(self.selectors.eyemed_assignment_search_btn)
+        if btn.count() > 0 and btn.first.is_visible():
+            btn.first.click()
+        self._wait_for_eyemed_datatables_settle(page)
+        self._set_datatables_100_per_page(page)
+        if page.locator(self.selectors.eyemed_assignment_per_page_select).count() > 0:
+            page.wait_for_timeout(250)
+        rows = self._parse_claim_rows(page, default_plan_type="assignment")
+        seen_keys = {
+            (r.claim_number or f"{r.patient_name}|{r.dos}|{r.status}") for r in rows
+        }
+        next_sel = self.selectors.eyemed_results_next_selector
+        for _ in range(4):
+            next_btn = page.locator(next_sel)
+            if next_btn.count() == 0 or not next_btn.first.is_visible():
+                break
+            cls = (next_btn.first.get_attribute("class") or "").lower()
+            if "disabled" in cls or not next_btn.first.is_enabled():
+                break
+            next_btn.first.click()
+            self._wait_for_eyemed_datatables_settle(page)
+            page.wait_for_timeout(250)
+            more_rows = self._parse_claim_rows(page, default_plan_type="assignment")
+            added = 0
+            for r in more_rows:
+                k = r.claim_number or f"{r.patient_name}|{r.dos}|{r.status}"
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    rows.append(r)
+                    added += 1
+            if added == 0:
+                break
+        if not rows and page.locator(self.selectors.eyemed_assignment_status_select).count() > 0:
+            diag = page.evaluate(
+                """() => {
+                    const cs = document.querySelector('#claimStatus');
+                    const opts = cs ? Array.from(cs.options || []).map(o => ({v: o.value, t: (o.text || '').trim()})) : [];
+                    const selInfo = (id) => {
+                        const el = document.querySelector(id);
+                        return el ? {idx: el.selectedIndex, len: el.options ? el.options.length : 0} : null;
+                    };
+                    return {
+                        claimStatus: opts,
+                        tax: selInfo('#selectedAssignmentTax'),
+                        loc: selInfo('#selectAssignmentLocationOption'),
+                        prov: selInfo('#selectAssignmentProviderOption'),
+                    };
+                }"""
+            )
+            print(f"[assignment-tab] 0 rows returned; select diag={diag}", flush=True)
+        total = self._parse_datatables_total(page)
+        return (rows, total if total is not None else len(rows))
+
     def search_eyemed_submitted_and_pending(
         self, patient_name: str, dos: date
     ) -> list[EyeMedClaimRecord]:
-        page = self._eyemed_page
-        page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
-        all_rows = self._parse_claim_rows(page)
-        return [
+        is_live = not _is_local_url(self.selectors.eyemed_claim_search_url)
+        if self._eyemed_assignment_active_cache is not None:
+            all_rows = self._eyemed_assignment_active_cache
+        else:
+            page = self._eyemed_page
+            page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
+            if page.locator(self.selectors.eyemed_assignment_tab_selector).count() > 0:
+                pending_rows, _ = self._search_eyemed_assignment_tab(status_value="Pending Payment")
+                if is_live and not pending_rows:
+                    page.wait_for_timeout(2000)
+                    pending_rows, _ = self._search_eyemed_assignment_tab(status_value="Pending Payment")
+                if is_live and not pending_rows:
+                    raise SignInFailedError(
+                        "EyeMed Pending Payment returned 0 rows — aborting to prevent duplicate filings"
+                    )
+                paid_rows, _ = self._search_eyemed_assignment_tab(status_value="Paid")
+                combined: list[EyeMedClaimRecord] = []
+                seen: set[str] = set()
+                for r in [*pending_rows, *paid_rows]:
+                    key = r.claim_number or f"{r.patient_name}|{r.dos}|{r.status}"
+                    if key not in seen:
+                        seen.add(key)
+                        combined.append(r)
+                self._eyemed_assignment_active_cache = combined
+                all_rows = combined
+            else:
+                all_rows = self._parse_claim_rows(page, default_plan_type="assignment")
+        matches = [
             r
             for r in all_rows
             if r.dos == dos and names_match(r.patient_name, patient_name)
+        ]
+        if not matches and is_live and patient_name and dos is not None:
+            filtered_rows, _ = self._search_eyemed_assignment_tab(
+                status_value="Pending Payment",
+                patient_name=patient_name,
+                dos=dos,
+            )
+            matches = [
+                r
+                for r in filtered_rows
+                if r.dos == dos and names_match(r.patient_name, patient_name)
+            ]
+        return matches
+
+    def search_eyemed_pending_assignment_claims(self) -> list[EyeMedClaimRecord]:
+        """Pull current Pending Payment assignment claims live from EyeMed Claim Search (§2.5)."""
+        rows, _ = self._search_eyemed_assignment_tab(status_value="Pending Payment")
+        return [
+            r
+            for r in rows
+            if r.plan_type == "assignment" and r.status.strip().lower() == "pending payment"
         ]
 
     def search_eyemed_paid_assignment_claims(
         self, prefix: str = ""
     ) -> tuple[list[EyeMedClaimRecord], int]:
-        page = self._eyemed_page
-        page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
-        tab = page.locator(self.selectors.eyemed_assignment_tab_selector)
-        if tab.count() > 0:
-            tab.first.click()
-        status_sel = page.locator(self.selectors.eyemed_assignment_status_select)
-        if status_sel.count() > 0:
-            status_sel.select_option("Paid")
-        btn = page.locator(self.selectors.eyemed_assignment_search_btn)
-        if btn.count() > 0:
-            btn.first.click()
+        all_rows, total = self._search_eyemed_assignment_tab(status_value="Paid")
         rows = [
             r
-            for r in self._parse_claim_rows(page)
-            if r.plan_type == "assignment" and r.status.lower() == "paid"
+            for r in all_rows
+            if r.plan_type == "assignment" and r.status.strip().lower() == "paid"
         ]
         if prefix:
             rows = [r for r in rows if r.patient_name.lower().startswith(prefix.lower())]
-        return (rows, len(rows))
+        return (rows, total if not prefix else len(rows))
 
     def search_eyemed_claim_number_tab(
         self, status_filter: str = "Paid"
@@ -1192,15 +2382,24 @@ class PlaywrightClaimsBackend:
         page = self._eyemed_page
         page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
         tab = page.locator(self.selectors.eyemed_claim_number_tab_selector)
-        if tab.count() > 0:
+        if page.locator("#claimid.active").count() == 0 and tab.count() > 0 and tab.first.is_visible():
             tab.first.click()
+        self._wait_for_eyemed_datatables_settle(page)
+        self._set_datatables_100_per_page(page)
+        if page.locator(self.selectors.eyemed_assignment_per_page_select).count() > 0:
+            page.wait_for_timeout(250)
         filter_box = page.locator(self.selectors.eyemed_claim_number_filter_selector)
-        if filter_box.count() > 0:
-            filter_box.fill(status_filter)
-        all_cn = [r for r in self._parse_claim_rows(page) if r.plan_type == "eyemed"]
-        paid = [r for r in all_cn if r.status.lower() == "paid"]
-        pending = sum(1 for r in all_cn if r.status.lower() == "pending payment")
-        adjusted = sum(1 for r in all_cn if r.status.lower() == "adjusted")
+        if filter_box.count() > 0 and filter_box.first.is_visible():
+            filter_box.first.fill(status_filter)
+            page.wait_for_timeout(250)
+        all_cn = [
+            r
+            for r in self._parse_claim_rows(page, default_plan_type="eyemed")
+            if r.plan_type == "eyemed"
+        ]
+        paid = [r for r in all_cn if r.status.strip().lower() == "paid"]
+        pending = sum(1 for r in all_cn if r.status.strip().lower() == "pending payment")
+        adjusted = sum(1 for r in all_cn if r.status.strip().lower() == "adjusted")
         return {
             "claims": paid,
             "paid_count": len(paid),
@@ -1216,6 +2415,19 @@ class PlaywrightClaimsBackend:
         tab = page.locator(self.selectors.eyemed_provider_location_tab_selector)
         if tab.count() > 0:
             tab.first.click()
+        self._select_placeholder_if_needed(page, self.selectors.eyemed_provider_select, "Nguyen")
+        self._select_placeholder_if_needed(page, self.selectors.eyemed_location_select, "Coleman")
+        _, last = self._split_full_name(patient_name)
+        ln_loc = page.locator(self.selectors.eyemed_search_last_name)
+        if ln_loc.count() > 0 and ln_loc.first.is_visible():
+            ln_loc.first.fill(last or patient_name)
+        if member_id:
+            mid_loc = page.locator(self.selectors.eyemed_search_member_id)
+            if mid_loc.count() > 0 and mid_loc.first.is_visible():
+                mid_loc.first.fill(member_id)
+        dos_loc = page.locator(self.selectors.eyemed_search_dos)
+        if dos_loc.count() > 0 and dos_loc.first.is_visible():
+            dos_loc.first.fill(dos.strftime("%m/%d/%Y"))
         btn = page.locator(self.selectors.eyemed_provider_location_search_btn)
         if btn.count() > 0:
             btn.first.click()
@@ -1231,66 +2443,575 @@ class PlaywrightClaimsBackend:
                 ) from exc
         return [
             r
-            for r in self._parse_claim_rows(page)
+            for r in self._parse_claim_rows(page, default_plan_type="eyemed")
             if r.dos == dos and names_match(r.patient_name, patient_name)
         ]
+
+    def _find_vcp_scope(self, selector: str) -> Any | None:
+        page = self._vcp_page
+        for scope in [page, *list(getattr(page, "frames", []))]:
+            try:
+                if scope.locator(selector).count() > 0:
+                    return scope
+            except Exception:
+                continue
+        return None
+
+    def _dismiss_vcp_dialogs(self, page: Any) -> None:
+        for scope in [page, *list(getattr(page, "frames", []))]:
+            try:
+                close_loc = scope.locator(self.selectors.vcp_dialog_close_selector)
+                for i in range(close_loc.count()):
+                    el = close_loc.nth(i)
+                    if el.is_visible() and el.is_enabled():
+                        el.click()
+                        page.wait_for_timeout(200)
+            except Exception:
+                continue
+
+    def _wait_for_vcp_submitted_table(
+        self, page: Any, timeout_s: float = 15.0
+    ) -> Any | None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            scope = self._find_vcp_scope(self.selectors.vcp_submitted_table_selector)
+            if scope is not None:
+                try:
+                    tbl = scope.locator(self.selectors.vcp_submitted_table_selector).first
+                    if "loading..." not in tbl.inner_text().lower():
+                        return scope
+                except Exception:
+                    return scope
+            time.sleep(0.25)
+        return self._find_vcp_scope(self.selectors.vcp_submitted_table_selector)
+
+    def _locate_in_vcp_scopes(self, primary_scope: Any, page: Any, selector: str) -> Any | None:
+        if not selector:
+            return None
+        for scope in [primary_scope, page, *list(getattr(page, "frames", []))]:
+            if scope is None:
+                continue
+            try:
+                loc = scope.locator(selector)
+                if loc.count() > 0 and loc.first.is_visible():
+                    return loc.first
+            except Exception:
+                continue
+        return None
+
+    def _apply_vcp_date_span(
+        self, page: Any, sub_scope: Any, start_d: date, end_d: date
+    ) -> Any | None:
+        if (
+            self._vcp_loaded_span == (start_d, end_d)
+            and sub_scope is not None
+            and sub_scope.locator(self.selectors.vcp_submitted_table_selector).count() > 0
+        ):
+            return sub_scope
+
+        from_el = self._locate_in_vcp_scopes(sub_scope, page, self.selectors.vcp_date_from_selector)
+        to_el = self._locate_in_vcp_scopes(sub_scope, page, self.selectors.vcp_date_to_selector)
+        btn_el = self._locate_in_vcp_scopes(sub_scope, page, self.selectors.vcp_submitted_search_btn)
+
+        if from_el is not None and to_el is not None and btn_el is not None:
+            want_from = start_d.strftime("%m/%d/%Y")
+            want_to = end_d.strftime("%m/%d/%Y")
+            try:
+                cur_from = from_el.input_value().strip()
+                cur_to = to_el.input_value().strip()
+            except Exception:
+                cur_from, cur_to = "", ""
+            if cur_from != want_from or cur_to != want_to:
+                from_el.fill(want_from)
+                to_el.fill(want_to)
+                btn_el.click()
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+                refreshed = self._wait_for_vcp_submitted_table(page)
+                time.sleep(0.4)
+                self._vcp_loaded_span = (start_d, end_d)
+                return refreshed if refreshed is not None else sub_scope
+            self._vcp_loaded_span = (start_d, end_d)
+        return sub_scope
+
+    def _read_vcp_table_rows(self, sub_scope: Any) -> list[tuple[str, str]]:
+        try:
+            rows = sub_scope.evaluate(
+                """(sel) => Array.from(document.querySelectorAll(sel)).map(tr => {
+                    const c3 = tr.querySelector('td:nth-child(3)');
+                    const c6 = tr.querySelector('td:nth-child(6)');
+                    if (!c3 || !c6) return null;
+                    return [
+                        (c3.innerText || c3.textContent || '').trim(),
+                        (c6.innerText || c6.textContent || '').trim().toLowerCase()
+                    ];
+                }).filter(Boolean)""",
+                self.selectors.vcp_submitted_row_selector,
+            )
+            return [(str(r[0]), str(r[1])) for r in (rows or [])]
+        except Exception:
+            out: list[tuple[str, str]] = []
+            row_locs = sub_scope.locator(self.selectors.vcp_submitted_row_selector)
+            for i in range(row_locs.count()):
+                r = row_locs.nth(i)
+                if r.locator("td:nth-child(3)").count() == 0 or r.locator("td:nth-child(6)").count() == 0:
+                    continue
+                out.append(
+                    (
+                        r.locator("td:nth-child(3)").inner_text().strip(),
+                        r.locator("td:nth-child(6)").inner_text().strip().lower(),
+                    )
+                )
+            return out
+
+    def _vcp_window_is_truncated(
+        self, sub_scope: Any, rows: list[tuple[str, str]]
+    ) -> bool:
+        if len(rows) >= 99:
+            return True
+        try:
+            info_loc = sub_scope.locator("#submittedRequest_info, .dataTables_info")
+            if info_loc.count() > 0:
+                info_txt = info_loc.first.inner_text()
+                m = re.search(
+                    r"Showing\s+\d+\s+to\s+(\d+)\s+of\s+(\d+)", info_txt, re.IGNORECASE
+                )
+                if m and int(m.group(1)) >= 99 and int(m.group(1)) < int(m.group(2)):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _navigate_to_vcp_submitted_table(self, page: Any) -> Any | None:
+        def _open_submitted() -> None:
+            self._autofill_vcp_store_if_prompted(page)
+            nav_scope = self._find_vcp_scope(self.selectors.vcp_submitted_requests_refresh_btn)
+            if nav_scope is not None:
+                try:
+                    nav_scope.locator(self.selectors.vcp_submitted_requests_refresh_btn).first.click()
+                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+            elif not _is_local_url(self.selectors.vcp_url):
+                page.goto(self.selectors.vcp_submitted_requests_url, wait_until="domcontentloaded")
+
+        _open_submitted()
+        scope = self._wait_for_vcp_submitted_table(page)
+        if scope is None and not _is_local_url(self.selectors.vcp_url):
+            try:
+                title = page.title()
+            except Exception:
+                title = ""
+            frames = [getattr(f, "url", "") for f in getattr(page, "frames", [])][:5]
+            print(
+                f"[vcp-diag] submitted table missing at url={page.url!r} title={title!r} frames={frames}",
+                flush=True,
+            )
+            self.ensure_vcp_signed_in(is_retry=True)
+            _open_submitted()
+            scope = self._wait_for_vcp_submitted_table(page)
+            if scope is None:
+                raise SignInFailedError(
+                    f"VCP Submitted Requests table unreachable at {page.url}"
+                )
+        return scope
+
+    def _check_vcp_window_for_patient(
+        self,
+        page: Any,
+        sub_scope: Any,
+        start_d: date,
+        end_d: date,
+        patient_name: str,
+        *,
+        label_prefix: str = "window",
+    ) -> tuple[Any, Any | None]:
+        win = (start_d, end_d)
+        if win not in self._vcp_window_rows:
+            if sub_scope is None:
+                sub_scope = self._wait_for_vcp_submitted_table(page)
+                if sub_scope is None:
+                    return (sub_scope, None)
+            sub_scope = self._apply_vcp_date_span(page, sub_scope, start_d, end_d)
+            if sub_scope is None:
+                return (sub_scope, None)
+            rows = self._read_vcp_table_rows(sub_scope)
+            self._vcp_window_rows[win] = rows
+            self._vcp_window_truncated[win] = self._vcp_window_is_truncated(sub_scope, rows)
+            completed_count = sum(
+                1 for _, st in rows if "incomplete" not in st and "complete" in st
+            )
+            tag = (
+                start_d.strftime("%m/%d")
+                if start_d == end_d
+                else f"{start_d.strftime('%m/%d')}..{end_d.strftime('%m/%d')}"
+            )
+            print(
+                f"[vcp] {label_prefix} {tag}: {len(rows)} rows ({completed_count} completed)",
+                flush=True,
+            )
+
+        cached_rows = self._vcp_window_rows[win]
+        has_match = any(
+            names_match(row_pat, patient_name)
+            and "incomplete" not in row_status
+            and "complete" in row_status
+            for row_pat, row_status in cached_rows
+        )
+        if not has_match:
+            return (sub_scope, None)
+
+        if sub_scope is None or self._vcp_loaded_span != win:
+            if sub_scope is None:
+                sub_scope = self._navigate_to_vcp_submitted_table(page)
+            if sub_scope is None:
+                return (sub_scope, None)
+            sub_scope = self._apply_vcp_date_span(page, sub_scope, start_d, end_d)
+            if sub_scope is None:
+                return (sub_scope, None)
+
+        detail_scope = None
+        row_locs = sub_scope.locator(self.selectors.vcp_submitted_row_selector)
+        matching_indices: list[int] = []
+        for i in range(row_locs.count()):
+            r = row_locs.nth(i)
+            if r.locator("td:nth-child(3)").count() == 0 or r.locator("td:nth-child(6)").count() == 0:
+                continue
+            row_pat = r.locator("td:nth-child(3)").inner_text().strip()
+            row_status = r.locator("td:nth-child(6)").inner_text().strip().lower()
+            if (
+                names_match(row_pat, patient_name)
+                and "incomplete" not in row_status
+                and "complete" in row_status
+            ):
+                matching_indices.append(i)
+        for idx_pos, row_idx in enumerate(matching_indices):
+            r = row_locs.nth(row_idx)
+            link = r.locator("td:nth-child(6) a")
+            if link.count() > 0:
+                link.first.click()
+            else:
+                r.click()
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:
+                pass
+            detail_deadline = time.monotonic() + 10.0
+            detail_txt = ""
+            while time.monotonic() < detail_deadline:
+                detail_scope = self._find_vcp_scope(self.selectors.vcp_detail_container_selector)
+                if detail_scope is not None:
+                    try:
+                        text_now = (
+                            detail_scope.locator(self.selectors.vcp_detail_container_selector)
+                            .first.inner_text()
+                            .lower()
+                        )
+                        if "loading..." not in text_now:
+                            detail_txt = text_now
+                            break
+                    except Exception:
+                        break
+                time.sleep(0.25)
+            if (
+                ("member was not found" in detail_txt or "dependent was not found" in detail_txt)
+                and idx_pos < len(matching_indices) - 1
+            ):
+                self._dismiss_vcp_dialogs(page)
+                page.wait_for_timeout(300)
+                if self._find_vcp_scope(self.selectors.vcp_submitted_table_selector) is None:
+                    sub_scope = self._navigate_to_vcp_submitted_table(page)
+                    if sub_scope is None:
+                        break
+                    sub_scope = self._apply_vcp_date_span(page, sub_scope, start_d, end_d)
+                    if sub_scope is None:
+                        break
+                    row_locs = sub_scope.locator(self.selectors.vcp_submitted_row_selector)
+                detail_scope = None
+                continue
+            break
+        return (sub_scope, detail_scope)
 
     def lookup_vcp_detail(
         self, patient_name: str, dos: date, member_id: str = ""
     ) -> FilingExtractRow | None:
-        from .io_loader import parse_flexible_date
-
         page = self._vcp_page
-        if page.locator(self.selectors.vcp_submitted_requests_refresh_btn).count() > 0:
-            page.locator(self.selectors.vcp_submitted_requests_refresh_btn).first.click()
-        dob_text = (
-            page.locator(self.selectors.vcp_detail_dob_selector).inner_text().strip()
-            if page.locator(self.selectors.vcp_detail_dob_selector).count() > 0
-            else ""
+        self._dismiss_vcp_dialogs(page)
+
+        sub_scope = self._find_vcp_scope(self.selectors.vcp_submitted_table_selector)
+        if sub_scope is None:
+            if (
+                _is_local_url(self.selectors.vcp_url)
+                and self._find_vcp_scope(self.selectors.vcp_detail_dob_selector) is not None
+            ):
+                dob_text = (
+                    page.locator(self.selectors.vcp_detail_dob_selector).inner_text().strip()
+                    if page.locator(self.selectors.vcp_detail_dob_selector).count() > 0
+                    else ""
+                )
+                plan_name = (
+                    page.locator(self.selectors.vcp_detail_plan_name_selector).inner_text().strip()
+                    if page.locator(self.selectors.vcp_detail_plan_name_selector).count() > 0
+                    else ""
+                )
+                plan_id = (
+                    page.locator(self.selectors.vcp_detail_plan_id_selector).inner_text().strip()
+                    if page.locator(self.selectors.vcp_detail_plan_id_selector).count() > 0
+                    else ""
+                )
+                auth = (
+                    page.locator(self.selectors.vcp_detail_auth_selector).inner_text().strip()
+                    if page.locator(self.selectors.vcp_detail_auth_selector).count() > 0
+                    else ""
+                )
+                mem = (
+                    page.locator(self.selectors.vcp_detail_member_id_selector).inner_text().strip()
+                    if page.locator(self.selectors.vcp_detail_member_id_selector).count() > 0
+                    else member_id
+                )
+                elig_text = (
+                    page.locator(self.selectors.vcp_detail_eligible_selector).inner_text().strip().lower()
+                    if page.locator(self.selectors.vcp_detail_eligible_selector).count() > 0
+                    else "eligible"
+                )
+                return FilingExtractRow(
+                    patient_name=patient_name,
+                    dos=dos,
+                    plan_name=plan_name,
+                    plan_id=plan_id,
+                    carrier=plan_name,
+                    member_id=mem,
+                    auth=auth,
+                    dob=parse_flexible_date(dob_text),
+                    dob_source="vcp",
+                    vcp_eligible="not" not in elig_text and "ineligible" not in elig_text,
+                )
+
+            self._vcp_loaded_span = None
+            sub_scope = self._navigate_to_vcp_submitted_table(page)
+
+        if sub_scope is None and not self._vcp_window_rows:
+            return None
+
+        detail_scope = None
+        for start_d, end_d in _compute_vcp_search_windows(dos, date.today()):
+            win = (start_d, end_d)
+            sub_scope, detail_scope = self._check_vcp_window_for_patient(
+                page, sub_scope, start_d, end_d, patient_name
+            )
+            if detail_scope is not None:
+                break
+            if self._vcp_window_truncated.get(win) and (end_d - start_d).days > 1:
+                for offset in range((end_d - start_d).days + 1):
+                    d_sub = end_d - timedelta(days=offset)
+                    sub_scope, detail_scope = self._check_vcp_window_for_patient(
+                        page, sub_scope, d_sub, d_sub, patient_name, label_prefix="split-day"
+                    )
+                    if detail_scope is not None:
+                        break
+                if detail_scope is not None:
+                    break
+
+        if detail_scope is None:
+            return None
+
+        raw = detail_scope.evaluate(
+            r"""() => {
+                const headerFields = {};
+                document.querySelectorAll('#benefitDetailsModel .benefit_det_container div, #benefitDetailsModel div').forEach(row => {
+                    const labels = Array.from(row.querySelectorAll('label'));
+                    for (let i = 0; i < labels.length - 1; i++) {
+                        const k = (labels[i].innerText || '').trim().replace(/:$/, '').toLowerCase();
+                        const v = (labels[i + 1].innerText || '').trim();
+                        if (k && labels[i].classList.contains('bold')) {
+                            headerFields[k] = v;
+                        }
+                    }
+                });
+                const pickEl = sel => {
+                    const el = document.querySelector(sel);
+                    return el ? (el.value || el.innerText || el.textContent || '').trim() : '';
+                };
+                const blocks = [];
+                let curSection = '';
+                let cur = null;
+                const root = document.getElementById('benefitDetailsModel') || document.body;
+                root.querySelectorAll('label, td, th, h1, h2, h3, h4, span, div').forEach(el => {
+                    const id = (el.id || '').toLowerCase();
+                    const rawTxt = (el.value || el.innerText || el.textContent || '').trim();
+                    const isLeaf = el.children.length === 0;
+                    if (isLeaf && rawTxt.length <= 30) {
+                        if (/^contacts?\s*:?$/i.test(rawTxt)) { curSection = 'contacts'; cur = null; return; }
+                        if (/^exam\s*:?$/i.test(rawTxt)) { curSection = 'exam'; cur = null; return; }
+                        if (/^(frame|frames|lens|lenses|materials?)\s*:?$/i.test(rawTxt)) { curSection = 'materials'; cur = null; return; }
+                    }
+                    if (id === 'planid') {
+                        if (rawTxt && !/^(n\/a|na|none|-)$/i.test(rawTxt)) {
+                            if (!cur || cur.planId || cur.planName) {
+                                cur = { section: curSection, planId: rawTxt, planName: '' };
+                                blocks.push(cur);
+                            } else {
+                                cur.planId = rawTxt;
+                            }
+                        }
+                    } else if (id === 'providerplanid') {
+                        if (rawTxt && !/^(n\/a|na|none|-)$/i.test(rawTxt)) {
+                            if (!cur) {
+                                cur = { section: curSection, planId: rawTxt, planName: '' };
+                                blocks.push(cur);
+                            } else if (!cur.planId) {
+                                cur.planId = rawTxt;
+                            }
+                        }
+                    } else if (id === 'planname') {
+                        if (rawTxt && !/^\d+$/.test(rawTxt) && !/^(n\/a|na|none|-)$/i.test(rawTxt)) {
+                            if (!cur || cur.planName) {
+                                cur = { section: curSection, planId: '', planName: rawTxt };
+                                blocks.push(cur);
+                            } else {
+                                cur.planName = rawTxt;
+                            }
+                        }
+                    }
+                });
+                const modelEl = document.getElementById('benefitDetailsModel');
+                const fullText = modelEl ? (modelEl.innerText || '') : (document.body ? document.body.innerText : '');
+                return {
+                    headerFields,
+                    planBlocks: blocks,
+                    planName: pickEl('#planName'),
+                    planId: pickEl('#planId') || pickEl('#providerPlanID'),
+                    memberVal: pickEl('#memberValue'),
+                    eligText: pickEl('#eligibility'),
+                    fullText
+                };
+            }"""
         )
+        hdr = raw.get("headerFields") or {}
+        full_txt = raw.get("fullText") or ""
+        dob_str = hdr.get("date of birth") or hdr.get("patient date of birth") or ""
+        if not dob_str:
+            m_dob = re.search(r"Date\s+of\s+Birth\s*:\s*([0-9/-]+)", full_txt, re.IGNORECASE)
+            dob_str = m_dob.group(1).strip() if m_dob else ""
+        plan_blocks = [
+            b
+            for b in (raw.get("planBlocks") or [])
+            if (b.get("planName") or "").strip() or (b.get("planId") or "").strip()
+        ]
+        chosen_block: dict[str, str] | None = None
+        def _is_non_exam_plan(pname: str) -> bool:
+            if re.search(r"\b(frames?|lens(?:es)?)\b", pname, re.IGNORECASE):
+                return True
+            if "vsp" in pname.lower() and re.search(r"\bcontacts?\b", pname, re.IGNORECASE):
+                return True
+            return False
+
+        for pred in (
+            lambda b: b.get("section") == "exam"
+            and bool((b.get("planName") or "").strip())
+            and not _is_non_exam_plan(b.get("planName") or ""),
+            lambda b: bool(re.search(r"\bexam\b", b.get("planName") or "", re.IGNORECASE))
+            and not _is_non_exam_plan(b.get("planName") or ""),
+            lambda b: bool((b.get("planName") or "").strip())
+            and not _is_non_exam_plan(b.get("planName") or ""),
+            lambda b: True,
+        ):
+            chosen_block = next((b for b in plan_blocks if pred(b)), None)
+            if chosen_block is not None:
+                break
         plan_name = (
-            page.locator(self.selectors.vcp_detail_plan_name_selector).inner_text().strip()
-            if page.locator(self.selectors.vcp_detail_plan_name_selector).count() > 0
+            (chosen_block.get("planName") or "").strip()
+            if chosen_block is not None
             else ""
         )
         plan_id = (
-            page.locator(self.selectors.vcp_detail_plan_id_selector).inner_text().strip()
-            if page.locator(self.selectors.vcp_detail_plan_id_selector).count() > 0
+            (chosen_block.get("planId") or "").strip()
+            if chosen_block is not None
             else ""
         )
-        auth = (
-            page.locator(self.selectors.vcp_detail_auth_selector).inner_text().strip()
-            if page.locator(self.selectors.vcp_detail_auth_selector).count() > 0
-            else ""
-        )
+        if not plan_name or not plan_id:
+            m_exam_sec = re.search(
+                r"Exam\s*:[\s\S]*?Plan\s+Id\s*:\s*([A-Za-z0-9-]+)[\s\S]*?Plan\s+Name\s*:\s*([^\r\n]+)",
+                full_txt,
+                re.IGNORECASE,
+            )
+            if m_exam_sec:
+                if not plan_id:
+                    plan_id = m_exam_sec.group(1).strip()
+                if not plan_name:
+                    plan_name = m_exam_sec.group(2).strip()
+        if not plan_name:
+            plan_name = raw.get("planName") or hdr.get("plan name") or ""
+        if not plan_id:
+            plan_id = raw.get("planId") or hdr.get("plan id") or hdr.get("independent plan id") or ""
+        if not plan_id:
+            m_pid = re.search(r"Plan\s+Id\s*:\s*([A-Za-z0-9-]+)", full_txt, re.IGNORECASE)
+            plan_id = m_pid.group(1).strip() if m_pid else ""
+        auth = hdr.get("authorization id") or ""
+        if not auth:
+            m_auth = re.search(r"Authorization\s*ID\s*:\s*([A-Za-z0-9-]+)", full_txt, re.IGNORECASE)
+            auth = m_auth.group(1).strip() if m_auth else ""
+        def _clean_vcp_val(val: str) -> str:
+            s = (val or "").strip()
+            return "" if s.lower() in ("n/a", "na", "none", "-") else s
         mem = (
-            page.locator(self.selectors.vcp_detail_member_id_selector).inner_text().strip()
-            if page.locator(self.selectors.vcp_detail_member_id_selector).count() > 0
-            else member_id
+            _clean_vcp_val(raw.get("memberVal") or "")
+            or _clean_vcp_val(hdr.get("insurance id") or "")
+            or _clean_vcp_val(hdr.get("member id") or "")
+            or _clean_vcp_val(member_id)
         )
-        elig_text = (
-            page.locator(self.selectors.vcp_detail_eligible_selector).inner_text().strip().lower()
-            if page.locator(self.selectors.vcp_detail_eligible_selector).count() > 0
-            else "eligible"
-        )
-        return FilingExtractRow(
+        sub_name = hdr.get("subscriber") or ""
+        elig_text = (raw.get("eligText") or full_txt).lower()
+        result = FilingExtractRow(
             patient_name=patient_name,
             dos=dos,
-            plan_name=plan_name,
-            plan_id=plan_id,
-            carrier=plan_name,
-            member_id=mem,
-            auth=auth,
-            dob=parse_flexible_date(dob_text),
+            plan_name=plan_name.strip(),
+            plan_id=plan_id.strip(),
+            carrier=plan_name.strip(),
+            member_id=mem.strip(),
+            auth=auth.strip(),
+            dob=parse_flexible_date(dob_str),
             dob_source="vcp",
-            vcp_eligible="not" not in elig_text and "ineligible" not in elig_text,
+            subscriber_name=sub_name.strip(),
+            is_dependent=bool(sub_name.strip() and not names_match(sub_name, patient_name)),
+            vcp_eligible=(
+                "not eligible" not in elig_text
+                and "ineligible" not in elig_text
+                and "member was not found" not in full_txt.lower()
+                and "dependent was not found" not in full_txt.lower()
+            ),
         )
+        self._dismiss_vcp_dialogs(page)
+        if self._find_vcp_scope(self.selectors.vcp_submitted_table_selector) is None:
+            self._vcp_loaded_span = None
+        return result
 
     def lookup_assignment_group_search(self, plan_name: str) -> dict[str, Any]:
         page = self._eyemed_page
         page.goto(self.selectors.eyemed_assignment_group_search_url, wait_until="domcontentloaded")
+        self._select_placeholder_if_needed(page, self.selectors.eyemed_group_provider_select, "Nguyen")
+        self._select_placeholder_if_needed(page, self.selectors.eyemed_group_location_select, "Coleman")
         page.locator(self.selectors.eyemed_group_search_input).fill(plan_name)
         page.locator(self.selectors.eyemed_group_search_submit).click()
+
+        tbl = page.locator(self.selectors.eyemed_group_results_table)
+        if tbl.count() > 0:
+            rows = tbl.first.evaluate(
+                """(t) => Array.from(t.querySelectorAll('tbody tr')).map(tr => ({
+                    cells: Array.from(tr.children).map(td => (td.innerText || '').trim()),
+                    text: (tr.innerText || '').trim(),
+                    planId: tr.getAttribute('data-plan-id') || ''
+                }))"""
+            )
+            if rows:
+                first = rows[0]
+                cells = first["cells"]
+                # Columns: Group Name | Group Alias | Group ID | Group Type | Carrier
+                plan_id = first["planId"] or (cells[2] if len(cells) >= 3 else "")
+                return {"resolved": True, "plan_id": plan_id.strip(), "details": first["text"], "rows": rows}
+
         res = page.locator(self.selectors.eyemed_group_search_result)
         if res.count() == 0:
             return {"resolved": False}
@@ -1298,43 +3019,399 @@ class PlaywrightClaimsBackend:
         plan_id = (res.first.get_attribute("data-plan-id") or "").strip()
         return {"resolved": bool(text), "plan_id": plan_id, "details": text}
 
-    def submit_assignment_claim(self, payload: dict[str, Any]) -> EyeMedClaimRecord:
-        page = self._eyemed_page
-        nav = page.locator(self.selectors.eyemed_assignment_file_nav)
-        if nav.count() > 0:
-            nav.first.click()
-        s = self.selectors
-        page.locator(s.eyemed_form_provider_name).fill(payload["provider_name"])
-        page.locator(s.eyemed_form_provider_address).fill(payload["provider_address"])
-        page.locator(s.eyemed_form_patient_name).fill(payload["patient_name"])
-        page.locator(s.eyemed_form_dob).fill(payload["dob"].strftime("%m/%d/%Y"))
-        page.locator(s.eyemed_form_dos).fill(payload["dos"].strftime("%m/%d/%Y"))
-        page.locator(s.eyemed_form_member_id).fill(payload["member_id"])
-        page.locator(s.eyemed_form_group_id).fill(payload["group_id"])
-        page.locator(s.eyemed_form_exam_code).fill(payload["exam_code"])
-        page.locator(s.eyemed_form_diagnosis).fill(payload["diagnosis"])
-        page.locator(s.eyemed_form_gender).fill(payload["gender"])
-        page.locator(s.eyemed_form_relation).fill(payload["relation"])
-        if payload.get("subscriber_name") and page.locator(s.eyemed_form_subscriber).count() > 0:
-            page.locator(s.eyemed_form_subscriber).fill(payload["subscriber_name"])
-        page.locator(s.eyemed_form_auth).fill(payload["auth"])
-        page.locator(s.eyemed_form_usual_charge).fill(str(payload["usual_charge"]))
-        page.locator(s.eyemed_form_submit_btn).click()
+    _EYEMED_SERVER_ERROR_PHRASES = (
+        "transformation service is failed",
+        "update uc charges is failed",
+        "an error occurred while processing your request",
+    )
 
+    def _check_eyemed_wizard_errors(
+        self, page: Any, step_name: str, group_id: str
+    ) -> None:
+        s = self.selectors
+        err_text = ""
         err = page.locator(s.eyemed_form_error_banner)
         if err.count() > 0 and err.first.is_visible():
             err_text = err.first.inner_text().strip()
+        body_text = ""
+        if not err_text:
+            body_text = page.locator("body").inner_text()
+            body_lower = body_text.lower()
+            for phrase in self._EYEMED_SERVER_ERROR_PHRASES:
+                if phrase in body_lower:
+                    for line in body_text.splitlines():
+                        if phrase in line.lower():
+                            err_text = line.strip()
+                            break
+                    if not err_text:
+                        err_text = phrase
+                    break
+        if err_text:
             ref_el = page.locator(s.eyemed_form_confirmation_ref)
             ref_num = ref_el.first.inner_text().strip() if ref_el.count() > 0 else ""
+            if not ref_num:
+                if not body_text:
+                    body_text = page.locator("body").inner_text()
+                m_ref = re.search(
+                    r"Ref(?:erence)?\s*(?:#|Number|ID)\s*[:#]?\s*([A-Za-z0-9-]+)",
+                    body_text,
+                    re.IGNORECASE,
+                )
+                ref_num = m_ref.group(1).strip() if m_ref else ""
             raise ClaimSubmissionError(
                 err_text,
-                step_name="Usual Charges",
+                step_name=step_name,
+                ref_number=ref_num,
+                group_id=group_id,
+            )
+
+    @staticmethod
+    def _verify_review_pos_total(page: Any, expected: Decimal, group_id: str) -> None:
+        body_low = (page.locator("body").inner_text() or "").lower()
+        if "service not covered" in body_low:
+            raise ClaimSubmissionError(
+                "Review shows Service not covered by plan",
+                step_name="Review",
+                ref_number="",
+                group_id=group_id,
+            )
+        raw_rows = page.evaluate(
+            r"""() => Array.from(document.querySelectorAll('table tr'))
+                .filter(tr => !tr.querySelector('table'))
+                .map(tr => Array.from(tr.querySelectorAll('th, td'))
+                    .map(c => (c.innerText || '').trim().replace(/\s+/g, ' ')))
+                .filter(cells => cells.length > 0 && /^total\b/i.test(cells[0]))
+                .map(cells => cells
+                    .flatMap(c => (c.match(/\$\s*[\d,]+(?:\.\d{2})?/g) || [])))"""
+        )
+        parsed_candidates: list[list[Decimal]] = []
+        for row_tokens in raw_rows or []:
+            amts: list[Decimal] = []
+            for tok in row_tokens:
+                cleaned = tok.replace("$", "").replace(",", "").strip()
+                if cleaned:
+                    amts.append(Decimal(cleaned))
+            if amts:
+                parsed_candidates.append(amts)
+                sum_ok = (
+                    (len(amts) == 4 and amts[0] == expected and sum(amts[1:]) == expected)
+                    or (len(amts) == 3 and sum(amts) == expected)
+                )
+                if sum_ok:
+                    if amts[-2] > Decimal("0.00") and amts[-1] < expected:
+                        return
+                    got = [str(a) for a in amts]
+                    raise ClaimSubmissionError(
+                        f"Review POS rejected (expected insurance > $0 and member < ${expected:.2f}, got {got})",
+                        step_name="Review",
+                        ref_number="",
+                        group_id=group_id,
+                    )
+        got = [str(a) for a in (parsed_candidates[-1] if parsed_candidates else [])]
+        raise ClaimSubmissionError(
+            f"Review POS total mismatch (expected ${expected:.2f}, got {got})",
+            step_name="Review",
+            ref_number="",
+            group_id=group_id,
+        )
+
+    @staticmethod
+    def _click_first_visible(page: Any, selector: str) -> bool:
+        loc = page.locator(selector)
+        for i in range(loc.count()):
+            cand = loc.nth(i)
+            if cand.is_visible():
+                cand.click()
+                return True
+        return False
+
+    @staticmethod
+    def _settle_if_live(page: Any, delay_ms: int = 800) -> None:
+        if _is_local_url(page.url or ""):
+            return
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=5000)
+        except Exception:
+            pass
+        page.wait_for_timeout(delay_ms)
+
+    def submit_assignment_claim(self, payload: dict[str, Any]) -> EyeMedClaimRecord:
+        self._guard_not_dry_run("submit_assignment_claim")
+        self._eyemed_assignment_active_cache = None
+        page = self._eyemed_page
+        s = self.selectors
+
+        form_loc = page.locator("#facetsGroupAssignmentClaimModel, #patient-name")
+        form_already_visible = any(
+            form_loc.nth(i).is_visible() for i in range(form_loc.count())
+        )
+        if not form_already_visible:
+            is_live = not _is_local_url(page.url or "")
+            if is_live:
+                page.goto(s.eyemed_assignment_group_search_url, wait_until="domcontentloaded")
+                self._settle_if_live(page)
+            else:
+                nav = page.locator(s.eyemed_assignment_file_nav)
+                if nav.count() > 0:
+                    nav.first.click()
+            # Live Assignment Groups flow: search plan -> select row -> click Create Assignment Claim
+            if page.locator(s.eyemed_group_search_input).count() > 0:
+                self._select_placeholder_if_needed(page, s.eyemed_group_tax_input, "")
+                if is_live:
+                    page.wait_for_timeout(700)
+                self._select_placeholder_if_needed(page, s.eyemed_group_provider_select, "Nguyen, David")
+                if is_live:
+                    page.wait_for_timeout(1000)
+                self._select_placeholder_if_needed(page, s.eyemed_group_location_select, "Coleman")
+                self._set_field_value(page, s.eyemed_group_dos_input, payload["dos"].strftime("%m/%d/%Y"))
+
+                plan_txt = str(payload.get("plan_name", "") or "").strip()
+                carrier_txt = str(payload.get("carrier", "") or "").strip()
+                combined_low = f"{carrier_txt} {plan_txt}".lower()
+                raw_candidates: list[str] = []
+                if "vsp" in combined_low:
+                    raw_candidates.extend(["VSP EXAM", plan_txt, "VSP"])
+                elif "spectera" in combined_low:
+                    raw_candidates.extend([plan_txt, "SPECTERA"])
+                elif "davis" in combined_low:
+                    raw_candidates.extend([plan_txt, "DAVIS"])
+                elif "superior" in combined_low:
+                    raw_candidates.extend([plan_txt, "SUPERIOR"])
+                elif "metlife" in combined_low:
+                    raw_candidates.extend([plan_txt, "METLIFE"])
+                elif "fep" in combined_low:
+                    raw_candidates.extend([plan_txt, "FEP"])
+                else:
+                    first_tok = plan_txt.split()[0] if plan_txt.split() else ""
+                    raw_candidates.extend([plan_txt, first_tok])
+                search_candidates: list[str] = []
+                for cand in raw_candidates:
+                    if cand and cand not in search_candidates:
+                        search_candidates.append(cand)
+                if not search_candidates:
+                    search_candidates = [""]
+
+                matched_group = False
+                for term in search_candidates:
+                    self._set_field_value(page, s.eyemed_group_search_input, term)
+                    carrier_in = page.locator("#carrierName")
+                    if carrier_in.count() > 0 and carrier_in.first.is_visible():
+                        carrier_in.first.fill("")
+                    if page.locator(s.eyemed_group_search_submit).count() > 0:
+                        page.locator(s.eyemed_group_search_submit).first.click()
+                        self._settle_if_live(page)
+                    tbl = page.locator(s.eyemed_group_results_table)
+                    if tbl.count() == 0 or tbl.locator("tbody tr").count() == 0:
+                        continue
+                    flt = page.locator("#facetsGroupResults_filter input")
+                    if flt.count() > 0 and flt.first.is_visible():
+                        flt.first.fill(str(payload["group_id"]))
+                        if is_live:
+                            page.wait_for_timeout(400)
+                    target_row = tbl.locator(f"tbody tr:has-text('{payload['group_id']}')")
+                    if target_row.count() == 0 and not is_live:
+                        target_row = tbl.locator("tbody tr")
+                    if target_row.count() > 0:
+                        radio = target_row.first.locator("input[type='radio']")
+                        link = target_row.first.locator("a")
+                        if radio.count() > 0:
+                            radio.first.click()
+                        elif link.count() > 0:
+                            link.first.click()
+                        else:
+                            target_row.first.click()
+                        self._settle_if_live(page)
+                        matched_group = True
+                        break
+                if is_live and not matched_group:
+                    raise ClaimSubmissionError(
+                        f"Group ID {payload['group_id']} not found in EyeMed Assignment Groups",
+                        step_name="Assignment Group Search",
+                        group_id=str(payload["group_id"]),
+                    )
+                if is_live:
+                    page.wait_for_selector(s.eyemed_create_assignment_claim_btn, timeout=10_000)
+                create_btn = page.locator(s.eyemed_create_assignment_claim_btn)
+                if create_btn.count() > 0 and create_btn.first.is_visible():
+                    create_btn.first.click()
+                    if is_live:
+                        page.wait_for_selector("#facetsGroupAssignmentClaimModel", timeout=10_000)
+                    self._settle_if_live(page)
+
+        self._set_field_value(page, s.eyemed_form_provider_name, payload["provider_name"])
+        self._set_field_value(page, s.eyemed_form_provider_address, payload["provider_address"])
+
+        if page.locator(s.eyemed_form_patient_last_name).count() > 0:
+            p_first, p_last = self._split_full_name(payload["patient_name"])
+            self._set_field_value(page, s.eyemed_form_patient_name, p_first)
+            self._set_field_value(page, s.eyemed_form_patient_last_name, p_last)
+        else:
+            self._set_field_value(page, s.eyemed_form_patient_name, payload["patient_name"])
+
+        self._set_field_value(page, s.eyemed_form_patient_address, "533 Coleman Ave")
+        self._set_field_value(page, s.eyemed_form_patient_city, "San Jose")
+        self._set_field_value(page, s.eyemed_form_patient_state, "CA")
+        self._set_field_value(page, s.eyemed_form_patient_zip, "95110")
+
+        dob_str = payload["dob"].strftime("%m/%d/%Y")
+        self._set_field_value(page, s.eyemed_form_dob, dob_str)
+        self._set_field_value(page, s.eyemed_form_dos, payload["dos"].strftime("%m/%d/%Y"))
+        self._set_field_value(page, s.eyemed_form_member_id, payload["member_id"])
+        self._set_field_value(page, s.eyemed_form_group_id, payload["group_id"])
+        self._set_field_value(page, s.eyemed_form_exam_eligible, True)
+        self._set_field_value(page, s.eyemed_form_exam_filing, True)
+        self._set_field_value(page, s.eyemed_form_exam_code, payload["exam_code"])
+        self._set_field_value(page, s.eyemed_form_diagnosis, payload["diagnosis"])
+        self._set_field_value(page, s.eyemed_form_gender, payload["gender"])
+        self._set_field_value(page, s.eyemed_form_relation, payload["relation"])
+
+        is_live_after = not _is_local_url(page.url or "")
+        if payload["relation"].strip().lower() == "self":
+            rel_cb = page.locator(s.eyemed_form_patient_relation_check)
+            if rel_cb.count() > 0 and rel_cb.first.is_visible() and rel_cb.first.is_enabled():
+                rel_cb.first.check()
+                if is_live_after:
+                    page.wait_for_timeout(300)
+            ins_first_loc = page.locator(s.eyemed_form_subscriber)
+            ins_empty = True
+            if ins_first_loc.count() > 0 and ins_first_loc.first.is_visible():
+                try:
+                    ins_empty = not ins_first_loc.first.input_value().strip()
+                except Exception:
+                    ins_empty = True
+            if ins_empty:
+                p_first, p_last = self._split_full_name(payload["patient_name"])
+                if page.locator(s.eyemed_form_subscriber_last_name).count() > 0:
+                    self._set_field_value(page, s.eyemed_form_subscriber, p_first)
+                    self._set_field_value(page, s.eyemed_form_subscriber_last_name, p_last)
+                self._set_field_value(page, s.eyemed_form_insured_address, "533 Coleman Ave")
+                self._set_field_value(page, s.eyemed_form_insured_city, "San Jose")
+                self._set_field_value(page, s.eyemed_form_insured_state, "CA")
+                self._set_field_value(page, s.eyemed_form_insured_zip, "95110")
+                self._set_field_value(page, s.eyemed_form_insured_dob, dob_str)
+                self._set_field_value(page, s.eyemed_form_insured_gender, payload["gender"])
+        else:
+            if payload.get("subscriber_name"):
+                if page.locator(s.eyemed_form_subscriber_last_name).count() > 0:
+                    s_first, s_last = self._split_full_name(payload["subscriber_name"])
+                    self._set_field_value(page, s.eyemed_form_subscriber, s_first)
+                    self._set_field_value(page, s.eyemed_form_subscriber_last_name, s_last)
+                else:
+                    self._set_field_value(page, s.eyemed_form_subscriber, payload["subscriber_name"])
+            self._set_field_value(page, s.eyemed_form_insured_address, "533 Coleman Ave")
+            self._set_field_value(page, s.eyemed_form_insured_city, "San Jose")
+            self._set_field_value(page, s.eyemed_form_insured_state, "CA")
+            self._set_field_value(page, s.eyemed_form_insured_zip, "95110")
+            self._set_field_value(page, s.eyemed_form_insured_dob, dob_str)
+            self._set_field_value(page, s.eyemed_form_insured_gender, payload["gender"])
+
+        self._set_field_value(page, s.eyemed_form_auth, payload["auth"])
+        self._set_field_value(page, s.eyemed_form_usual_charge, str(payload["usual_charge"]))
+        page.locator(s.eyemed_form_submit_btn).first.click()
+        self._settle_if_live(page)
+        self._check_eyemed_wizard_errors(page, "Post-CreateClaim", payload["group_id"])
+
+        if (
+            page.locator(s.eyemed_step2_exam_type).count() > 0
+            and page.locator(s.eyemed_step2_exam_type).first.is_visible()
+        ):
+            self._set_field_value(page, s.eyemed_step2_exam_type, payload["exam_code"])
+            self._set_field_value(page, s.eyemed_step2_diagnosis, payload["diagnosis"])
+            self._set_field_value(page, s.eyemed_step2_disease_reporting, "false")
+            if self._click_first_visible(page, s.eyemed_step2_next_btn):
+                self._settle_if_live(page, delay_ms=1200)
+            self._check_eyemed_wizard_errors(page, "Step 2 Exam/Diagnosis", payload["group_id"])
+
+        if (
+            page.locator(s.eyemed_step3_usual_charge).count() > 0
+            and page.locator(s.eyemed_step3_usual_charge).first.is_visible()
+        ):
+            uc_amt = payload["usual_charge"]
+            uc_str = str(int(uc_amt)) if uc_amt == int(uc_amt) else f"{uc_amt:.2f}"
+            self._set_field_value(page, s.eyemed_step3_usual_charge, uc_str)
+            if self._click_first_visible(page, s.eyemed_step3_next_btn):
+                self._settle_if_live(page, delay_ms=1200)
+
+        self._check_eyemed_wizard_errors(page, "Usual Charges", payload["group_id"])
+
+        if (
+            page.locator(s.eyemed_step4_submit_btn).count() > 0
+            and page.locator(s.eyemed_step4_submit_btn).first.is_visible()
+        ):
+            self._verify_review_pos_total(
+                page, Decimal(str(payload["usual_charge"])), payload["group_id"]
+            )
+            self._click_first_visible(page, s.eyemed_step4_submit_btn)
+            self._settle_if_live(page, delay_ms=1500)
+            self._check_eyemed_wizard_errors(page, "Submit Claim", payload["group_id"])
+
+        claim_num = (
+            page.locator(s.eyemed_form_confirmation_claim).first.inner_text().strip()
+            if page.locator(s.eyemed_form_confirmation_claim).count() > 0
+            else ""
+        )
+        ref_num = (
+            page.locator(s.eyemed_form_confirmation_ref).first.inner_text().strip()
+            if page.locator(s.eyemed_form_confirmation_ref).count() > 0
+            else ""
+        )
+        if not claim_num or not ref_num:
+            body_txt = page.locator("body").inner_text()
+            if not claim_num:
+                m_c = re.search(r"Claim\s*(?:#|Number|ID)\s*[:#]?\s*([A-Za-z0-9-]+)", body_txt, re.IGNORECASE)
+                claim_num = m_c.group(1).strip() if m_c else ""
+            if not claim_num:
+                m_c2 = re.search(r"\b(2001\d{6,12})\b", body_txt)
+                claim_num = m_c2.group(1).strip() if m_c2 else ""
+            if not ref_num:
+                m_r = re.search(r"Ref(?:erence)?\s*(?:#|Number|ID)\s*[:#]?\s*([A-Za-z0-9-]+)", body_txt, re.IGNORECASE)
+                ref_num = m_r.group(1).strip() if m_r else ""
+            if not ref_num:
+                m_r2 = re.search(r"\b(9001\d{6,12})\b", body_txt)
+                ref_num = m_r2.group(1).strip() if m_r2 else ""
+        if not claim_num and not _is_local_url(page.url or ""):
+            try:
+                diag = page.evaluate(
+                    r"""() => ({
+                        url: location.href,
+                        title: document.title,
+                        errors: Array.from(document.querySelectorAll('.error, .alert, [class*="err" i], [id*="err" i]'))
+                            .filter(e => e.offsetWidth || e.offsetHeight)
+                            .map(e => (e.innerText || '').trim().slice(0, 120))
+                            .filter(Boolean).slice(0, 5),
+                        controls: Array.from(document.querySelectorAll('input, button, select'))
+                            .filter(el => el.offsetWidth || el.offsetHeight)
+                            .map(el => ({
+                                tag: el.tagName,
+                                type: el.type || '',
+                                id: el.id || '',
+                                name: el.name || '',
+                                label: (el.tagName === 'BUTTON' || el.type === 'submit' || el.type === 'button')
+                                    ? (el.value || el.innerText || '').trim().slice(0, 40) : '',
+                                opts: el.tagName === 'SELECT'
+                                    ? Array.from(el.options).slice(0, 8).map(o => ({v: o.value, t: o.text.trim().slice(0, 30)})) : undefined
+                            }))
+                            .slice(0, 40),
+                        money_rows: Array.from(document.querySelectorAll('table tr'))
+                            .filter(tr => /\$/.test(tr.innerText || ''))
+                            .slice(0, 15)
+                            .map(tr => Array.from(tr.querySelectorAll('th, td'))
+                                .map(c => (c.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 50))
+                                .filter(t => t && (/\$/.test(t) || /^(exam|92004|92014|total|insur|member|write|allow|copay|charge|usual|plan|billed|paid|benefit|service|description|amount|discount|patient\s+resp|provider)/i.test(t)))
+                            )
+                            .filter(r => r.length > 0)
+                    })"""
+                )
+                print(f"[submit-diag] no claim_num after submit: {diag}", flush=True)
+            except Exception:
+                pass
+            raise ClaimSubmissionError(
+                "Post-createClaim wizard step reached (no confirmation claim number yet)",
+                step_name="Post-CreateClaim",
                 ref_number=ref_num,
                 group_id=payload["group_id"],
             )
 
-        claim_num = page.locator(s.eyemed_form_confirmation_claim).first.inner_text().strip()
-        ref_num = page.locator(s.eyemed_form_confirmation_ref).first.inner_text().strip()
         return EyeMedClaimRecord(
             claim_number=claim_num,
             ref_number=ref_num,
@@ -1346,20 +3423,212 @@ class PlaywrightClaimsBackend:
             status="Pending Payment",
         )
 
-    def void_eyemed_claim(self, claim_number: str) -> bool:
+    def void_eyemed_claim(
+        self,
+        claim_number: str,
+        *,
+        patient_name: str = "",
+        dos: date | None = None,
+    ) -> bool:
+        self._guard_not_dry_run("void_eyemed_claim")
+        self._eyemed_assignment_active_cache = None
         page = self._eyemed_page
-        page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
+        is_live = not _is_local_url(self.selectors.eyemed_claim_search_url)
+        if is_live:
+            self._search_eyemed_assignment_tab(
+                status_value="Pending Payment",
+                patient_name=patient_name,
+                dos=dos,
+            )
+            flt = page.locator(self.selectors.eyemed_claim_number_filter_selector)
+            if flt.count() > 0 and flt.first.is_visible():
+                flt.first.fill(claim_number)
+                page.wait_for_timeout(400)
+            lnk = page.locator(
+                f"{self.selectors.eyemed_results_table_selector} tbody a:has-text('{claim_number}')"
+            )
+            if lnk.count() == 0:
+                return False
+            lnk.first.click()
+            self._settle_if_live(page, delay_ms=1200)
+        else:
+            page.goto(self.selectors.eyemed_claim_search_url, wait_until="domcontentloaded")
+
         btn = page.locator(f"{self.selectors.eyemed_void_claim_btn}[data-claim='{claim_number}']")
         if btn.count() == 0:
             btn = page.locator(self.selectors.eyemed_void_claim_btn)
         if btn.count() == 0:
             return False
-        btn.first.click()
-        confirm = page.locator(self.selectors.eyemed_void_confirm_btn)
-        if confirm.count() > 0:
-            confirm.first.click()
-        status_el = page.locator(self.selectors.eyemed_void_status_text)
-        return status_el.count() > 0 and "void" in status_el.first.inner_text().lower()
+
+        def _is_voided() -> bool:
+            status_el = page.locator(self.selectors.eyemed_void_status_text)
+            if status_el.count() > 0 and "void" in status_el.first.inner_text().lower():
+                return True
+            try:
+                body_txt = page.locator("body").inner_text()
+            except Exception:
+                body_txt = ""
+            body_low = body_txt.lower()
+            if "successfully voided" in body_low or "has been voided" in body_low:
+                return True
+            return bool(re.search(r"Claim\s+Status\s*:\s*Void", body_txt, re.IGNORECASE))
+
+        def _accept_dialog(dialog: Any) -> None:
+            try:
+                dialog.accept()
+            except Exception:
+                pass
+
+        page.once("dialog", _accept_dialog)
+        try:
+            btn.first.click()
+            self._settle_if_live(page, delay_ms=1500)
+        finally:
+            try:
+                page.remove_listener("dialog", _accept_dialog)
+            except Exception:
+                pass
+
+        if _is_voided():
+            return True
+
+        reason_loc = page.locator(self.selectors.eyemed_void_reason_select)
+        if reason_loc.count() > 0 and reason_loc.first.is_visible():
+            self._set_field_value(page, self.selectors.eyemed_void_reason_select, "na5")
+        ack_loc = page.locator(self.selectors.eyemed_void_ack_checkbox)
+        if ack_loc.count() > 0 and ack_loc.first.is_visible():
+            if not ack_loc.first.is_checked():
+                ack_loc.first.check()
+        page.wait_for_timeout(300)
+
+        confirm_sel = (
+            f"{self.selectors.eyemed_void_confirm_btn}, "
+            "input[type='submit'][name*='confirm' i], "
+            "input[type='submit'][value*='Confirm' i], "
+            "input[type='submit'][value*='Yes' i], "
+            "button:has-text('Confirm'), "
+            "button:has-text('Yes')"
+        )
+        confirm_locs = page.locator(confirm_sel)
+        clicked_confirm = False
+        for i in range(confirm_locs.count()):
+            cand = confirm_locs.nth(i)
+            if cand.is_visible() and cand.is_enabled():
+                cand.click()
+                clicked_confirm = True
+                break
+        if clicked_confirm:
+            self._settle_if_live(page, delay_ms=1500)
+            if _is_voided():
+                return True
+
+        if is_live:
+            try:
+                diag = page.evaluate(
+                    r"""() => ({
+                        url: location.href,
+                        controls: Array.from(document.querySelectorAll('input, button, select, textarea, a.btn'))
+                            .filter(el => el.offsetWidth || el.offsetHeight)
+                            .map(el => ({
+                                tag: el.tagName, type: el.type || '', id: el.id || '', name: el.name || '',
+                                val: (el.value || el.innerText || '').trim().slice(0, 40)
+                            }))
+                            .slice(0, 30)
+                    })"""
+                )
+                print(f"[void-diag] not voided after click: {diag}", flush=True)
+            except Exception:
+                pass
+        return False
+
+    def export_rev_csv(self, kind: str, download_dir: Path) -> Path:
+        """Export Pending or Authorized insurance CSV from RevolutionEHR Accounting > Invoices (§1.3)."""
+        page = self._rev_page
+        s = self.selectors
+        download_dir.mkdir(parents=True, exist_ok=True)
+        cur_url = page.url or ""
+        if "revolutionehr.com" in cur_url and s.rev_invoices_dashboard_hash not in cur_url:
+            base = cur_url.split("#", 1)[0]
+            page.goto(f"{base}{s.rev_invoices_dashboard_hash}", wait_until="domcontentloaded")
+            page.wait_for_timeout(500)
+        status_btn_sel = s.rev_status_pending_btn if kind.lower() == "pending" else s.rev_status_authorized_btn
+        status_btn = page.locator(status_btn_sel)
+        if status_btn.count() > 0 and status_btn.first.is_visible():
+            status_btn.first.click()
+            page.wait_for_timeout(300)
+        payer_type_loc = page.locator(s.rev_payer_type_input)
+        if payer_type_loc.count() > 0 and payer_type_loc.first.is_visible():
+            payer_type_loc.first.click()
+            ins_opt = page.locator("ul.e-list-parent li:text-is('Insurance'), li:text-is('Insurance'), [role='option']:text-is('Insurance')")
+            try:
+                ins_opt.first.wait_for(state="visible", timeout=3000)
+                ins_opt.first.click()
+                page.wait_for_timeout(200)
+            except Exception:
+                pass
+        search_btn = page.locator(s.rev_search_submit_btn)
+        if search_btn.count() > 0 and search_btn.first.is_visible():
+            search_btn.first.click()
+            page.wait_for_timeout(1000)
+        with page.expect_download(timeout=30_000) as dl_info:
+            export_el = page.locator(s.rev_export_menu_item)
+            export_el.first.click()
+        download = dl_info.value
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = download_dir / f"rev_{kind.lower()}_{ts}.csv"
+        download.save_as(str(dest))
+        return dest
+
+    def fetch_rev_invoice_details(self, invoice: RevInvoice) -> dict[str, Any]:
+        """Read missing CPT/exam code, gender, write-off, or secondary insurance from Rev invoice page."""
+        page = self._rev_page
+        url_now = (page.url or "") if page is not None else ""
+        is_rev = "revolutionehr.com" in url_now
+        is_local = _is_local_url(url_now) if url_now else False
+        if page is None or (not is_rev and not is_local):
+            return {}
+        if is_rev and invoice.invoice_number:
+            base = url_now.split("#", 1)[0]
+            page.goto(
+                f"{base}#/accounting/invoices/invoice/{invoice.invoice_number}",
+                wait_until="domcontentloaded",
+            )
+        start = time.monotonic()
+        time.sleep(0.75)
+        txt = ""
+        cpt_pat = re.compile(r"\b(92004|92014|92250|9231[0-3]|99\d{3})\b")
+        while True:
+            try:
+                txt = page.locator("body").inner_text()
+            except Exception:
+                txt = ""
+            if cpt_pat.search(txt):
+                break
+            elapsed = time.monotonic() - start
+            if invoice.invoice_number and invoice.invoice_number in txt and elapsed >= 2.0:
+                break
+            if elapsed >= 6.0:
+                break
+            time.sleep(0.25)
+        exam_code = ""
+        other_codes: list[str] = []
+        for m in cpt_pat.finditer(txt):
+            code = m.group(1)
+            if code in ("92004", "92014") and not exam_code:
+                exam_code = code
+            elif code not in ("92004", "92014") and code not in other_codes:
+                other_codes.append(code)
+        gender = ""
+        m_gen = re.search(r"\b(?:Gender|Sex)\s*[:\n]\s*(Female|Male)\b", txt, re.IGNORECASE)
+        if m_gen:
+            gender = m_gen.group(1).capitalize()
+        has_secondary = bool(re.search(r"Secondary\s+Insurance\s*[:\n]\s*(?!None|No\b)[A-Za-z0-9]", txt, re.IGNORECASE))
+        return {
+            "exam_code": exam_code,
+            "other_codes": other_codes,
+            "gender": gender,
+            "has_secondary_insurance": has_secondary,
+        }
 
     def authorize_rev_invoice(
         self,
@@ -1368,16 +3637,183 @@ class PlaywrightClaimsBackend:
         dos: date,
         exam_code: str = "",
     ) -> bool:
+        self._guard_not_dry_run("authorize_rev_invoice")
         page = self._rev_page
         s = self.selectors
+        cur_url = page.url or ""
+        is_rev_live = "revolutionehr.com" in cur_url and bool(invoice_number)
+        has_div_toggle = page.locator("div.btn:text-is('Authorized')").count() > 0
+        if is_rev_live or has_div_toggle:
+            if is_rev_live:
+                target_hash = f"#/accounting/invoices/invoice/{invoice_number}"
+                if target_hash not in cur_url:
+                    base = cur_url.split("#", 1)[0]
+                    page.goto(f"{base}{target_hash}", wait_until="domcontentloaded")
+                    page.wait_for_timeout(600)
+            modal_confirm_sel = (
+                "div.modal button:text-is('Yes'), div.modal button:text-is('OK'), "
+                "div.modal button:text-is('Confirm'), div.modal button:text-is('Authorize')"
+            )
+            clicked = False
+            for _ in range(16):
+                auth_active = page.locator(s.rev_invoice_authorized_active_selector)
+                pend_active = page.locator(s.rev_invoice_pending_active_selector)
+                is_auth_active = any(
+                    auth_active.nth(i).is_visible() for i in range(auth_active.count())
+                )
+                is_pend_active = any(
+                    pend_active.nth(i).is_visible() for i in range(pend_active.count())
+                )
+                if is_auth_active and not is_pend_active:
+                    return True
+                auth_btn = page.locator(s.rev_invoice_authorize_btn)
+                for i in range(auth_btn.count()):
+                    cand = auth_btn.nth(i)
+                    if not cand.is_visible():
+                        continue
+                    cls_tokens = (cand.get_attribute("class") or "").lower().split()
+                    if "active" in cls_tokens:
+                        continue
+                    cand.click()
+                    clicked = True
+                    page.wait_for_timeout(1500)
+                    modal_btn = page.locator(modal_confirm_sel)
+                    for j in range(modal_btn.count()):
+                        mb = modal_btn.nth(j)
+                        if mb.is_visible() and mb.is_enabled():
+                            mb.click()
+                            page.wait_for_timeout(1000)
+                            break
+                    break
+                if clicked:
+                    break
+                page.wait_for_timeout(500)
+            reload_btn = page.locator(s.rev_invoice_reload_btn)
+            if reload_btn.count() > 0 and reload_btn.first.is_visible():
+                reload_btn.first.click()
+            else:
+                page.reload(wait_until="domcontentloaded")
+            for _ in range(16):
+                page.wait_for_timeout(500)
+                auth_active = page.locator(s.rev_invoice_authorized_active_selector)
+                pend_active = page.locator(s.rev_invoice_pending_active_selector)
+                is_auth_active = any(
+                    auth_active.nth(i).is_visible() for i in range(auth_active.count())
+                )
+                is_pend_active = any(
+                    pend_active.nth(i).is_visible() for i in range(pend_active.count())
+                )
+                if is_auth_active and not is_pend_active:
+                    return True
+            return False
+
         if page.locator(s.rev_invoice_search_input).count() > 0:
-            page.locator(s.rev_invoice_search_input).fill(invoice_number)
-        page.locator(s.rev_invoice_status_select).select_option("Authorized")
-        page.locator(s.rev_invoice_save_btn).click()
+            page.locator(s.rev_invoice_search_input).first.fill(invoice_number)
+        self._set_field_value(page, s.rev_invoice_status_select, "Authorized")
+        if page.locator(s.rev_invoice_save_btn).count() > 0:
+            page.locator(s.rev_invoice_save_btn).first.click()
         if page.locator(s.rev_invoice_reload_btn).count() > 0:
-            page.locator(s.rev_invoice_reload_btn).click()
-        current_val = page.locator(s.rev_invoice_status_select).input_value()
-        return current_val.strip().lower() == "authorized"
+            page.locator(s.rev_invoice_reload_btn).first.click()
+        status_loc = page.locator(s.rev_invoice_status_select)
+        if status_loc.count() > 0:
+            tag = (status_loc.first.evaluate("e => e.tagName.toLowerCase()") or "").strip()
+            if tag in ("select", "input"):
+                return status_loc.first.input_value().strip().lower() == "authorized"
+            return "authorized" in status_loc.first.inner_text().strip().lower()
+        return False
+
+    def record_rev_payment_batch(
+        self,
+        payer: str,
+        payment_date: date,
+        items: list[tuple[RevInvoice, Decimal]],
+    ) -> dict[str, tuple[bool, Decimal]]:
+        """Post one combined Check payment across all invoices in a (payer, payment_date) batch (§1.5, §2.4)."""
+        self._guard_not_dry_run("record_rev_payment_batch")
+        page = self._rev_page
+        s = self.selectors
+        if not items:
+            return {}
+
+        if page.locator(s.rev_receive_payment_nav).count() > 0:
+            page.locator(s.rev_receive_payment_nav).first.click()
+        elif "revolutionehr.com" in (page.url or ""):
+            base = page.url.split("#", 1)[0]
+            page.goto(f"{base}{s.rev_receive_payment_hash}", wait_until="domcontentloaded")
+
+        payer_loc = page.locator(s.rev_payment_payer_select)
+        if payer_loc.count() > 0:
+            tag = (payer_loc.first.evaluate("e => e.tagName.toLowerCase()") or "").strip()
+            if tag == "select":
+                self._set_field_value(page, s.rev_payment_payer_select, payer)
+            else:
+                payer_loc.first.fill(payer)
+                opt = page.locator(f"li:has-text('{payer}'), [role='option']:has-text('{payer}')")
+                if opt.count() > 0 and opt.first.is_visible():
+                    opt.first.click()
+
+        for inv, _amt in items:
+            cb = page.locator(f"input[type='checkbox'][data-invoice='{inv.invoice_number}']")
+            if cb.count() > 0:
+                cb.first.check()
+            else:
+                row_cb = page.locator(
+                    f".ag-row:has-text('{inv.invoice_number}') input[type='checkbox'], "
+                    f"tr:has-text('{inv.invoice_number}') input[type='checkbox']"
+                )
+                if row_cb.count() > 0:
+                    row_cb.first.check()
+
+        total_amount = sum((amt for _, amt in items), start=Decimal("0.00")).quantize(Decimal("0.01"))
+        header_loc = page.locator(s.rev_payment_header_total)
+        if header_loc.count() > 0:
+            header_loc.first.fill(f"{total_amount:.2f}")
+        elif page.locator(s.rev_payment_amount_input).count() > 0:
+            page.locator(s.rev_payment_amount_input).first.fill(f"{total_amount:.2f}")
+
+        if page.locator(s.rev_payment_date_input).count() > 0:
+            page.locator(s.rev_payment_date_input).first.fill(payment_date.strftime("%m/%d/%Y"))
+
+        method_loc = page.locator(s.rev_payment_method_select)
+        if method_loc.count() > 0:
+            tag = (method_loc.first.evaluate("e => e.tagName.toLowerCase()") or "").strip()
+            if tag == "select":
+                method_loc.first.select_option("Check")
+            else:
+                method_loc.first.fill("Check")
+                opt = page.locator("li:has-text('Check'), [role='option']:has-text('Check')")
+                if opt.count() > 0 and opt.first.is_visible():
+                    opt.first.click()
+
+        # §1.5 step 6: ALWAYS Apply Payments, NEVER Save as Pending, NEVER Submit Claims in Rev
+        page.locator(s.rev_payment_apply_btn).first.click()
+
+        bal_loc = page.locator(s.rev_invoice_balance_after)
+        status_loc = page.locator(s.rev_invoice_status_select)
+        history_loc = page.locator(s.rev_payment_history_tab)
+        history_txt = history_loc.inner_text() if history_loc.count() > 0 else ""
+
+        results: dict[str, tuple[bool, Decimal]] = {}
+        for idx, (inv, _amt) in enumerate(items):
+            inv_bal_loc = page.locator(f"{s.rev_invoice_balance_after}[data-invoice='{inv.invoice_number}']")
+            if inv_bal_loc.count() > 0:
+                bal_text = inv_bal_loc.first.inner_text().strip()
+            elif bal_loc.count() > idx:
+                bal_text = bal_loc.nth(idx).inner_text().strip()
+            elif bal_loc.count() > 0:
+                bal_text = bal_loc.first.inner_text().strip()
+            else:
+                bal_text = "0.00"
+            balance_after = parse_currency(bal_text)
+            status_text = (
+                status_loc.first.input_value().strip().lower()
+                if status_loc.count() > 0
+                else "paid"
+            )
+            history_ok = True if history_loc.count() == 0 else (inv.invoice_number in history_txt)
+            verified = balance_after == Decimal("0.00") and status_text == "paid" and history_ok
+            results[inv.invoice_number] = (verified, balance_after)
+        return results
 
     def record_rev_payment(
         self,
@@ -1386,31 +3822,9 @@ class PlaywrightClaimsBackend:
         payment_date: date,
         payer: str = "Eyemed",
     ) -> tuple[bool, Decimal]:
-        from .io_loader import parse_currency
-
-        page = self._rev_page
-        s = self.selectors
-        if page.locator(s.rev_receive_payment_nav).count() > 0:
-            page.locator(s.rev_receive_payment_nav).first.click()
-        if page.locator(s.rev_payment_payer_select).count() > 0:
-            page.locator(s.rev_payment_payer_select).select_option(payer)
-        checkbox = page.locator(f"input[type='checkbox'][data-invoice='{invoice.invoice_number}']")
-        if checkbox.count() > 0:
-            checkbox.first.check()
-        page.locator(s.rev_payment_header_total).fill(f"{amount:.2f}")
-        page.locator(s.rev_payment_date_input).fill(payment_date.strftime("%m/%d/%Y"))
-        page.locator(s.rev_payment_method_select).select_option("Check")
-        # §1.5 step 6: ALWAYS Apply Payments, NEVER Save as Pending
-        page.locator(s.rev_payment_apply_btn).click()
-
-        bal_text = page.locator(s.rev_invoice_balance_after).first.inner_text().strip()
-        balance_after = parse_currency(bal_text)
-        status_text = page.locator(s.rev_invoice_status_select).input_value().strip().lower()
-        history_ok = True
-        if page.locator(s.rev_payment_history_tab).count() > 0:
-            history_ok = invoice.invoice_number in page.locator(s.rev_payment_history_tab).inner_text()
-        verified = balance_after == Decimal("0.00") and status_text == "paid" and history_ok
-        return (verified, balance_after)
+        self._guard_not_dry_run("record_rev_payment")
+        batch_res = self.record_rev_payment_batch(payer, payment_date, [(invoice, amount)])
+        return batch_res.get(invoice.invoice_number, (False, invoice.balance_due))
 
 
 def _active_page(context: Any) -> Any:
@@ -1429,35 +3843,65 @@ def _collect_controls_across_frames(page: Any, selector: str) -> list[dict[str, 
             items = frame.evaluate(
                 """(sel) => Array.from(document.querySelectorAll(sel))
                     .map(el => {
-                        const tag = el.tagName.toLowerCase();
-                        let labelText = null;
-                        if (el.id) {
-                            const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-                            if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim().slice(0, 80);
+                        try {
+                            const tag = (el.tagName || '').toLowerCase();
+                            let labelText = null;
+                            if (el.id) {
+                                try {
+                                    const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                                    if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim().slice(0, 80);
+                                } catch (e) {}
+                            }
+                            if (!labelText) {
+                                const parentLbl = el.closest('label');
+                                if (parentLbl) labelText = (parentLbl.innerText || parentLbl.textContent || '').trim().slice(0, 80);
+                            }
+                            const cls = typeof el.className === 'string'
+                                ? el.className
+                                : (el.className && typeof el.className.baseVal === 'string' ? el.className.baseVal : '');
+                            const iconEl = el.querySelector('i, svg, .fa, .e-icons');
+                            const iconCls = iconEl && typeof iconEl.className === 'string'
+                                ? iconEl.className.trim().slice(0, 60)
+                                : null;
+                            const valAttr = (tag === 'button' || (tag === 'input' && (el.getAttribute('type') === 'submit' || el.getAttribute('type') === 'button')))
+                                ? (el.getAttribute('value') || null)
+                                : null;
+                            const isSelect = tag === 'select';
+                            const selectOpts = (isSelect && el.id === 'claimStatus')
+                                ? Array.from(el.options || []).map(o => ({
+                                    value: o.value || '',
+                                    text: (o.text || '').trim()
+                                }))
+                                : null;
+                            return {
+                                tag,
+                                type: el.getAttribute('type') || null,
+                                id: el.id || null,
+                                name: el.getAttribute('name') || null,
+                                className: cls.trim().slice(0, 80) || null,
+                                iconClass: iconCls || null,
+                                title: el.getAttribute('title') || null,
+                                value: valAttr,
+                                href: el.getAttribute('href') || null,
+                                placeholder: el.getAttribute('placeholder') || null,
+                                ariaLabel: el.getAttribute('aria-label') || null,
+                                role: el.getAttribute('role') || null,
+                                dataTab: el.getAttribute('data-tab') || null,
+                                ngModel: el.getAttribute('ng-model') || null,
+                                ngClick: el.getAttribute('ng-click') || null,
+                                dataTestid: el.getAttribute('data-testid') || null,
+                                optionCount: isSelect ? (el.options ? el.options.length : 0) : null,
+                                selectedIndex: isSelect ? el.selectedIndex : null,
+                                options: selectOpts,
+                                visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length),
+                                label: labelText,
+                                text: tag === 'form' ? null : (el.innerText || el.textContent || '').trim().slice(0, 120)
+                            };
+                        } catch (e) {
+                            return null;
                         }
-                        if (!labelText) {
-                            const parentLbl = el.closest('label');
-                            if (parentLbl) labelText = (parentLbl.innerText || parentLbl.textContent || '').trim().slice(0, 80);
-                        }
-                        return {
-                            tag,
-                            type: el.getAttribute('type') || null,
-                            id: el.id || null,
-                            name: el.getAttribute('name') || null,
-                            className: (typeof el.className === 'string' ? el.className : '').trim().slice(0, 80) || null,
-                            href: el.getAttribute('href') || null,
-                            placeholder: el.getAttribute('placeholder') || null,
-                            ariaLabel: el.getAttribute('aria-label') || null,
-                            role: el.getAttribute('role') || null,
-                            dataTab: el.getAttribute('data-tab') || null,
-                            ngModel: el.getAttribute('ng-model') || null,
-                            ngClick: el.getAttribute('ng-click') || null,
-                            dataTestid: el.getAttribute('data-testid') || null,
-                            visible: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length),
-                            label: labelText,
-                            text: tag === 'form' ? null : (el.innerText || el.textContent || '').trim().slice(0, 120)
-                        };
-                    })""",
+                    })
+                    .filter(Boolean)""",
                 selector,
             )
             for item in items:
@@ -1497,6 +3941,34 @@ def _collect_detail_structure_across_frames(page: Any) -> list[dict[str, Any]]:
 
 
 def _discovery_checkpoints(sel: ClaimsPortalSelectors, profile: str) -> list[tuple[str, str, str, str]]:
+    if profile == "final-gaps":
+        return [
+            (
+                "rev_invoices_export",
+                "RevolutionEHR — Accounting > Invoices Export Controls",
+                sel.rev_url,
+                "Open Accounting > Invoices > Pending > Insurance and open/expose the Export button/menu (do NOT save/submit), then press ENTER...",
+            ),
+            (
+                "rev_single_invoice_auth",
+                "RevolutionEHR — Single Pending Invoice Status -> Authorized Controls",
+                "",
+                "Open one Pending insurance invoice and open/expose the control used to change status to Authorized (do NOT save/submit), then press ENTER...",
+            ),
+            (
+                "eyemed_assignment_claim_search",
+                "EyeMed — Assignment Claim Tab (Paid Search & Status Options)",
+                sel.eyemed_url,
+                "Open Claims > Assignment Claim tab and run a Paid search (capture #claimStatus options and results), then press ENTER...",
+            ),
+            (
+                "eyemed_claim_detail_void",
+                "EyeMed — Pending Assignment Claim Detail & Void Controls",
+                "",
+                "Open one Pending Payment assignment claim detail to expose its Void button/controls (do NOT click Void), then press ENTER...",
+            ),
+        ]
+
     if profile == "final-3":
         return [
             (
@@ -1513,9 +3985,9 @@ def _discovery_checkpoints(sel: ClaimsPortalSelectors, profile: str) -> list[tup
             ),
             (
                 "rev_single_invoice_auth",
-                "RevolutionEHR — Single Pending Invoice Status / Authorize Controls",
+                "RevolutionEHR — Single Pending Invoice Status / Export / CPT / Authorize Controls",
                 sel.rev_url,
-                "Sign in to RevolutionEHR (save password in Chromium if prompted), open one Pending insurance invoice (#/accounting/invoices/invoice/<id>), and open/expose the control used to change status to Authorized (do NOT save), then press ENTER...",
+                "Sign in to RevolutionEHR (save password in Chromium if prompted), inspect Accounting > Invoices > Actions > Export controls, then open one Pending insurance invoice (#/accounting/invoices/invoice/<id>) to capture CPT/gender/secondary fields and the Status -> Authorized controls (do NOT save or submit claims), then press ENTER...",
             ),
         ]
 
@@ -1711,6 +4183,14 @@ def run_supervised_discovery(
                     page.goto(url, wait_until="domcontentloaded")
                 except Exception as exc:
                     print(f"[{key}] Navigation note: {exc}", flush=True)
+                vault_service = {
+                    "eyemed": "eyemed-verifier-portal",
+                    "vcp": "assignment_verifier.vcp",
+                    "rev": "scripts.revolution",
+                }.get(site_group)
+                if vault_service and page.locator(sel.login_form_selector).count() > 0:
+                    if _vault_autofill(page, vault_service):
+                        print(f"[{key}] Autofilled saved login from OS vault.", flush=True)
             else:
                 print(f"\n[{key}] Continuing on active {site_group} tab ({label})", flush=True)
 
@@ -1766,15 +4246,200 @@ def run_supervised_discovery(
     return report_path
 
 
+def _fill_and_submit_login(page: Any, user: str, password: str) -> bool:
+    """Fill visible username/password inputs and click Sign In / Log In without logging secrets."""
+    pw_loc = page.locator("input[type='password']")
+    pw = None
+    for i in range(pw_loc.count()):
+        cand = pw_loc.nth(i)
+        if cand.is_visible():
+            pw = cand
+            break
+    if pw is None:
+        return False
+    form = pw.locator("xpath=ancestor::form")
+    scope = form.first if form.count() > 0 else page
+    ui_loc = scope.locator(
+        "input[name*='user' i], input[id*='user' i], input[name*='email' i], "
+        "input[id*='email' i], input[type='email'], input[type='text']"
+    )
+    ui = None
+    for i in range(ui_loc.count()):
+        cand = ui_loc.nth(i)
+        if cand.is_visible():
+            ui = cand
+            break
+    if ui is None:
+        return False
+    btn = None
+    for sel in (
+        "button#next",
+        "button:text-is('Sign In')",
+        "button:text-is('Log In')",
+        "button:text-is('Login')",
+        "input[type='submit']",
+        "button[type='submit']",
+    ):
+        cand_loc = scope.locator(sel)
+        for i in range(cand_loc.count()):
+            if cand_loc.nth(i).is_visible():
+                btn = cand_loc.nth(i)
+                break
+        if btn is not None:
+            break
+    ui.fill(user)
+    pw.fill(password)
+    if btn is not None:
+        btn.click()
+    else:
+        pw.press("Enter")
+    try:
+        pw.wait_for(state="hidden", timeout=35_000)
+    except Exception:
+        pass
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=8000)
+    except Exception:
+        pass
+    return True
+
+
+def _compute_vcp_search_windows(dos: date, today: date) -> list[tuple[date, date]]:
+    """Return deduplicated 3-day VCP search buckets anchored to today (~15 days before DOS + 3 days after)."""
+    days_ago = max(0, (today - dos).days)
+    k = days_ago // 3
+
+    def _bucket(idx: int) -> tuple[date, date]:
+        end_d = today - timedelta(days=3 * idx)
+        return (end_d - timedelta(days=3), end_d)
+
+    candidates: list[tuple[date, date]] = [
+        _bucket(k),
+        _bucket(k + 1),
+        _bucket(k + 2),
+        _bucket(k + 3),
+        _bucket(k + 4),
+    ]
+    if k > 0:
+        candidates.append(_bucket(k - 1))
+    candidates.append(_bucket(0))
+
+    unique: list[tuple[date, date]] = []
+    for win in candidates:
+        if win not in unique:
+            unique.append(win)
+    return unique
+
+
+def _load_vcp_vault_credentials() -> Any:
+    """Best-effort OS-vault lookup for VCP credentials (never raises or logs secrets)."""
+    try:
+        root = Path(__file__).resolve().parents[2]
+        assign_dir = str(root / "Assignment")
+        if assign_dir not in sys.path:
+            sys.path.insert(0, assign_dir)
+        if sys.platform == "win32":
+            from assignment_verifier.vault import WindowsCredentialVault
+
+            return WindowsCredentialVault().load_vcp()
+        from assignment_verifier.vault import MacOSKeychainVault
+
+        return MacOSKeychainVault().load_vcp()
+    except Exception:
+        return None
+
+
 def _vault_autofill(page: Any, service: str) -> bool:
-    """Best-effort OS-vault login autofill (shared_creds). Never raises; falls back to manual sign-in."""
+    """Best-effort OS-vault login autofill for EyeMed, VCP, Rev, and TAB. Never raises or logs secrets."""
     try:
         import sys as _sys
         from pathlib import Path as _Path
 
-        root = str(_Path(__file__).resolve().parents[2])
-        if root not in _sys.path:
-            _sys.path.insert(0, root)
+        root = _Path(__file__).resolve().parents[2]
+        if service == "eyemed-verifier-portal":
+            eyemed_dir = str(root / "Eyemed")
+            if eyemed_dir not in _sys.path:
+                _sys.path.insert(0, eyemed_dir)
+            from eyemed_verifier.vault import load_keychain_credentials
+
+            creds = load_keychain_credentials(service=service)
+            if not creds:
+                return False
+            return _fill_and_submit_login(page, creds[0], creds[1])
+
+        if service == "assignment_verifier.vcp":
+            creds = _load_vcp_vault_credentials()
+            if creds is None:
+                return False
+            acted = False
+            scopes = [page, *list(getattr(page, "frames", []))]
+            user_sel = (
+                "input[name='j_username'], input[name*='lux' i], input[id*='lux' i], "
+                "input[name*='user' i], input[id*='user' i], input[type='text']:not([name*='store' i])"
+            )
+            pw_sel = "input[name='j_password'], input[type='password']"
+            store_sel = "input[name*='store' i], input[id*='store' i], input#storeExternalID"
+            submit_sel = "button[type='submit'], input[type='submit'], #loginBtn"
+            pw_el = None
+            for sc in scopes:
+                try:
+                    u_loc = sc.locator(user_sel)
+                    for i in range(u_loc.count()):
+                        if u_loc.nth(i).is_visible():
+                            u_loc.nth(i).fill(creds.lux_id)
+                            acted = True
+                            break
+                    if acted:
+                        break
+                except Exception:
+                    continue
+            for sc in scopes:
+                try:
+                    p_loc = sc.locator(pw_sel)
+                    for i in range(p_loc.count()):
+                        if p_loc.nth(i).is_visible():
+                            pw_el = p_loc.nth(i)
+                            pw_el.fill(creds.password)
+                            acted = True
+                            break
+                    if pw_el is not None:
+                        break
+                except Exception:
+                    continue
+            sid = (getattr(creds, "store_id", "") or "").strip() or "9669"
+            for sc in scopes:
+                try:
+                    s_loc = sc.locator(store_sel)
+                    for i in range(s_loc.count()):
+                        if s_loc.nth(i).is_visible():
+                            s_loc.nth(i).fill(sid)
+                            break
+                except Exception:
+                    continue
+            if acted:
+                clicked = False
+                for sc in scopes:
+                    try:
+                        b_loc = sc.locator(submit_sel)
+                        for i in range(b_loc.count()):
+                            if b_loc.nth(i).is_visible() and b_loc.nth(i).is_enabled():
+                                b_loc.nth(i).click()
+                                clicked = True
+                                break
+                        if clicked:
+                            break
+                    except Exception:
+                        continue
+                if not clicked and pw_el is not None:
+                    try:
+                        pw_el.press("Enter")
+                    except Exception:
+                        pass
+            return acted
+
+        root_str = str(root)
+        if root_str not in _sys.path:
+            _sys.path.insert(0, root_str)
         from shared_creds import autofill_login
 
         return bool(autofill_login(page, service))

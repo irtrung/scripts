@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from decimal import Decimal
 from typing import Any
@@ -11,6 +12,7 @@ from .models import (
     EyeMedClaimRecord,
     FilingExtractRow,
     IgnoreEntry,
+    PaymentBatchPlan,
     ProviderInfo,
     RevInvoice,
 )
@@ -172,6 +174,9 @@ def build_filing_payload(
     if invoice.exam_code not in ("92004", "92014"):
         return (None, ["missing_or_invalid_rev_exam_code"])
 
+    if invoice.other_codes:
+        return (None, [f"other_cpt_codes_hold:{','.join(invoice.other_codes)}"])
+
     source = vcp_detail or extract
     if source is None:
         return (None, ["vcp_not_found"])
@@ -193,6 +198,12 @@ def build_filing_payload(
     group_id = (vcp_detail.plan_id if vcp_detail and vcp_detail.plan_id else source.plan_id)
     if not plan_name or not group_id:
         return (None, ["missing_vcp_plan_or_group_id"])
+    if (
+        "vsp" in plan_name.lower()
+        and re.search(r"\bcontacts?\b", plan_name, re.IGNORECASE)
+        and not re.search(r"\bexam\b", plan_name, re.IGNORECASE)
+    ):
+        return (None, ["non_exam_plan_hold"])
 
     carrier = (vcp_detail.carrier if vcp_detail and vcp_detail.carrier else source.carrier) or plan_name
     carrier_lower = carrier.lower()
@@ -200,8 +211,10 @@ def build_filing_payload(
         auth = "1"
     else:
         auth = (vcp_detail.auth if vcp_detail and vcp_detail.auth else source.auth).strip()
-        if "spectera" in carrier_lower and not auth:
-            return (None, ["missing_spectera_auth"])
+        if not auth:
+            if "spectera" in carrier_lower:
+                return (None, ["missing_spectera_auth"])
+            return (None, ["missing_assignment_auth"])
 
     member_id = (vcp_detail.member_id if vcp_detail and vcp_detail.member_id else source.member_id).strip()
     if not member_id:
@@ -263,11 +276,20 @@ def evaluate_payment_match(
     claim: EyeMedClaimRecord,
     authorized_invoices: list[RevInvoice],
 ) -> dict[str, Any]:
-    """Evaluate a Claim Search record against active Authorized Rev invoices (§2.4, §3)."""
+    """Evaluate a Claim Search record against active Authorized Rev invoices (§2.4, §3).
+
+    Applies the $10.00 variance rule uniformly to all invoices (exam-only and multi-code):
+    |EyeMed paid - Rev balance| <= $10.00 posts full Rev balance; > $10.00 holds.
+    Dec 16 finding: claims listed as 'Pending Payment' that carry a non-empty
+    disbursement_id on detail view are treated as Paid.
+    """
     status_norm = claim.status.strip().lower()
     if status_norm in ("denied", "rejected"):
         return {"action": "hold_denied_or_rejected", "claim": claim}
-    if status_norm != "paid":
+    effectively_paid = status_norm == "paid" or (
+        status_norm == "pending payment" and bool(claim.disbursement_id.strip())
+    )
+    if not effectively_paid:
         return {"action": "skip_not_paid", "claim": claim}
 
     if claim.dos is None:
@@ -364,3 +386,37 @@ def find_extract_no_shows(
         if not has_inv:
             no_shows.append(row)
     return no_shows
+
+
+def _normalize_payment_payer(raw_payer: str, default_payer: str = "Eyemed") -> str:
+    cleaned = (raw_payer or "").strip()
+    if not cleaned:
+        return default_payer
+    if classify_plan_category(cleaned) == "eyemed" or "eyemed" in cleaned.lower():
+        return "Eyemed"
+    return cleaned
+
+
+def group_payments_into_batches(
+    decisions: list[dict[str, Any]],
+    *,
+    as_of_date: date,
+    default_payer: str = "Eyemed",
+) -> list[PaymentBatchPlan]:
+    """Group `post_rev_balance` payment decisions by `(payer, payment_date)` (§1.5, §2.4)."""
+    batches: dict[tuple[str, date], PaymentBatchPlan] = {}
+    for dec in decisions:
+        if dec.get("action") != "post_rev_balance":
+            continue
+        claim: EyeMedClaimRecord = dec["claim"]
+        inv: RevInvoice = dec["invoice"]
+        amount: Decimal = dec["amount_to_post"]
+        pay_date = claim.payment_date or as_of_date
+        payer = _normalize_payment_payer(inv.payer, default_payer=default_payer)
+        key = (payer, pay_date)
+        if key not in batches:
+            batches[key] = PaymentBatchPlan(payer=payer, payment_date=pay_date)
+        batch = batches[key]
+        batch.items.append(dec)
+        batch.total_amount = (batch.total_amount + amount).quantize(Decimal("0.01"))
+    return list(batches.values())
