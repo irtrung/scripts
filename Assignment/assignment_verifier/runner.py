@@ -919,7 +919,7 @@ class AssignmentBatchRunner:
         if item.submission is None or item.submission.status != "Completed":
             return False
         if item.flags and any(
-            f in {"versant_down", "dob_mismatch", "last_name_mismatch", "portal_error", "unclassifiable_portal_result"}
+            f in {"versant_down", "dob_mismatch", "portal_error", "unclassifiable_portal_result"}
             for f in item.flags
         ):
             return False

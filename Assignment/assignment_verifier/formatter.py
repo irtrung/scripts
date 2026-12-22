@@ -216,6 +216,7 @@ def format_appointment_note(
     status: str,
     primary_dob_four_digit_year: bool = False,
     tried_ids: list[str] | None = None,
+    flags: list[str] | None = None,
 ) -> str | None:
     """Format the full Appointment text-box note for Symptoms & Patient Notes (§4.2 & §4.3)."""
     verif_str = format_verification_date(verification_date)
@@ -252,6 +253,16 @@ def format_appointment_note(
         for p in plans
     ):
         lines.append(DEFAULT_1900_OPERATOR_NOTE)
+
+    # Record VCP name when portal last name differed from TAB
+    if "last_name_mismatch" in (flags or []):
+        for p in plans:
+            raw_vcp_name = " ".join(
+                x for x in (p.portal_first_name or "", p.portal_last_name or "") if x.strip()
+            ).strip()
+            if raw_vcp_name:
+                lines.append(f"VCP name: {normalize_person_name_case(raw_vcp_name)}.")
+                break
 
     return "\n".join(lines)
 
@@ -462,11 +473,10 @@ def evaluate_verification(
             flags=flags,
         )
 
-    # 6. §0, §3.10 Stop / review blockers (Versant down, DOB/last-name mismatch, portal parse error)
+    # 6. §0, §3.10 Stop / review blockers (Versant down, DOB mismatch, portal parse error)
     review_blockers = {
         "versant_down",
         "dob_mismatch",
-        "last_name_mismatch",
         "unclassifiable_portal_result",
         "portal_error",
         "not_submitted_in_vcp",
@@ -670,6 +680,7 @@ def evaluate_verification(
         note_verif_date,
         status=status,
         primary_dob_four_digit_year=primary_dob_four_digit_year,
+        flags=flags,
     )
     notes_col = format_notes_column(
         patient,

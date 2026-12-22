@@ -4,6 +4,9 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-22)
+- **Assignment VCP `last_name_mismatch` handling (`Assignment/`):**
+  - Updated `Assignment/assignment_verifier/formatter.py`, `Assignment/assignment_verifier/runner.py`, `Assignment/SPEC.md`, and `Assignment/tests/test_runner_and_playwright_dom.py` so `last_name_mismatch` no longer halts at `needs_review`, retains `last_name_mismatch` in `flags`, allows VSP Eyefinity fallback if VCP shows exam ineligible, and appends `VCP name: <VCP Name>.` (title-cased) to `appointment_note`.
+  - Added synthetic unit test `test_last_name_mismatch_proceeds_and_records_vcp_name` and verified `47/47` tests passing (`Assignment/tests/`).
 - **WorkSchedule headless redacted screenshot email mode, scheduled tasks & exam counter fix (`WorkSchedule/`):**
   - Added `--mode redacted-screenshot` in `WorkSchedule/check_work_schedule.py` + `WorkSchedule/work_schedule/redacted_screenshot.py`: runs headless by default (`--headed` opt-in), redacts patient names from the TAB grid while keeping color-coded statuses, exam types (preserving `CL` modifiers like `NP CL`), patient ages from TAB DOB (`birthDate`), and actual `N. Notes` column text (with roster patient names scrubbed), verifies zero patient names before capture, and emails the PNG + zero-PHI summary via Gmail SMTP (`--email-to`, `--screenshot-out`, `--no-email`, `--tomorrow`, `--workdays-only`).
   - Registered 3 Windows Task Scheduler jobs on the Office PC (`WorkSchedule_RedactedEmail_Nightly10PM` daily 10 PM for tomorrow workdays, `WorkSchedule_RedactedEmail_Weekday9AM` Mon/Thu/Fri 9 AM, `WorkSchedule_RedactedEmail_Saturday8AM` Sat 8 AM).

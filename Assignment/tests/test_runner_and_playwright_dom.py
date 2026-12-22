@@ -533,6 +533,38 @@ class TestBatchRunnerAsyncAndGotchas(unittest.TestCase):
         self.assertEqual(res.plans[0].member_id, "4321")
         self.assertEqual(res.notes_column_note, "ARG VSP 10.")
 
+    def test_last_name_mismatch_proceeds_and_records_vcp_name(self) -> None:
+        """Different VCP last name keeps extracting benefits, retains flag, and appends VCP name line."""
+        vcp = FakeVcpBackend()
+        vcp.status_schedule_by_id["REQ-1"] = ["Completed"]
+        vcp.plans_by_id["REQ-1"] = [
+            PlanBenefit(
+                plan_name="VSP Choice",
+                member_id="7788",
+                portal_first_name="CASEY",
+                portal_last_name="ALVAREZ",
+                exam=ExamBenefit(eligible=True, copay=10, reimbursement=50),
+                frame=FrameBenefit(allowance=70),
+                sv=SvBenefit(copay=50),
+                contacts=ContactsBenefit(allowance=105),
+                vcp_patient_dob=date(1990, 4, 3),
+            )
+        ]
+        p = PatientInput(
+            first_name="Casey",
+            last_name="Morgan",
+            dob=date(1990, 4, 3),
+            carrier="VSP",
+            ssn_last4="7788",
+        )
+        runner = AssignmentBatchRunner(vcp, verification_date=VERIF_DATE, sleep_fn=lambda _: None)
+        res = runner.run_batch([p])[0]
+        self.assertEqual(res.status, "eligible")
+        self.assertEqual(res.tab_status, "Approved")
+        self.assertIn("last_name_mismatch", res.flags)
+        assert res.appointment_note is not None
+        self.assertIn("VCP name: Casey Alvarez.", res.appointment_note)
+
     def test_metlife_substitutes_vsp_and_versant_down_flags_needs_review(self) -> None:
         """§1.3, §3.10, §3.16: MetLife with no plan uses VSP; Davis/Superior Versant outage -> needs_review."""
         vcp = FakeVcpBackend()

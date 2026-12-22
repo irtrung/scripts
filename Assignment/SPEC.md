@@ -91,6 +91,7 @@ Extract per patient:
 - **Contact lenses (CLS):** allowance $
 - Per-benefit next eligible dates (frame / SV / CLS can each differ from the exam date).
 - **Portal name quirk:** a portal name may carry two first names (e.g. first name "TIFFANY UYEN"). Do not infer a last name from it — match on the TAB last name only. If multiple plans exist and VCP names one differently, record which plan it is (e.g. `VCP VSP: FN = Tiffany Uyen`).
+- **VCP last-name mismatch:** if VCP returns a different last name than TAB, do not halt at `needs_review` — still extract and evaluate the VCP benefits, retain `last_name_mismatch` in `flags`, and append `VCP name: <VCP Name>.` to `appointment_note`.
 - **DOB from the VCP detail page only** for the filing extract — never guess a DOB.
 - **Assignment-plan benefits unclear?** If the VCP detail does not list assignment plan details, look them up on the Assignment Group Search page at `https://claims.eyemedvisioncare.com/claims/assignmentplan.emvc?execution=e2s1` — enter the group name = the full plan name found in VCP. (NOT the left-menu 'Groups' link.) This is a lookup aid for the operator; the script records `flag: assignment_lookup_needed` if the detail is missing.
 
