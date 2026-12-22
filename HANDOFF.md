@@ -14,6 +14,9 @@
   - Added `--write-tab-notes` (and `--tab-notes-root`) to `Eyemed/verify_eyemed.py` to hand writable verified records (`eligible`, `not_eligible`, `materials_only`, `not_found`) to `TabNotes/run_tab_notes.py` (logging to git-ignored `TabNotes/inputs/eyemed_<ts>.json` and `TabNotes/runs/tab_results_eyemed_<ts>.json`).
   - Wired `filter_eyemed_eligible_patients()` and `launch_background_eyemed_verifier()` into `schedule_watcher.py` (default enabled; opt-out via `--no-pull-eyemed` / `SCHEDULE_WATCHER_PULL_EYEMED=0` and `--no-write-tab-notes` / `SCHEDULE_WATCHER_WRITE_TAB_NOTES=0`), plus `--pause-muse` / `--no-email` (`SCHEDULE_WATCHER_SEND_EMAIL=0` currently set in local `.env` to suppress Muse Mail `NEW MM/DD` and VCP completion emails).
   - Added unit tests in `Eyemed/tests/test_runner_and_playwright_dom.py` (strictly synthetic data); verified `Eyemed` (`30/30` OK), `TabNotes` (`39/39` OK), and live read-only `schedule_watcher.py --dry-run --pause-muse` (exit 0).
+- **Schedule Watcher all-calendar-day scan (`schedule_watcher.py`, `Assignment/tests/test_schedule_watcher_vcp.py`):**
+  - Updated `get_target_workdays()` (committed in `2faa532`) to scan every calendar day from `today` through `today + 6 days` so occasional Tue/Wed/Sun clinic days with booked patients are covered automatically.
+  - Added regression test `test_get_target_workdays_includes_all_calendar_days` in `Assignment/tests/test_schedule_watcher_vcp.py` (`6/6` OK) and verified live 7-day `schedule_watcher.py --dry-run` (exit 0).
 
 ## Completed (Office PC, 2026-12-18)
 - **Claims live filing, void-and-resubmit, duplicate protection & Rev authorization (`Claims/`):**

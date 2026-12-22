@@ -24,6 +24,21 @@ from work_schedule.models import AppointmentDetail, GridCell  # noqa: E402
 
 
 class TestScheduleWatcherVcpBridge(unittest.TestCase):
+    def test_get_target_workdays_includes_all_calendar_days(self) -> None:
+        days = schedule_watcher.get_target_workdays(date(2026, 12, 22), horizon_days=6)
+        self.assertEqual(
+            days,
+            [
+                date(2026, 12, 22),  # Tue
+                date(2026, 12, 23),  # Wed
+                date(2026, 12, 24),  # Thu
+                date(2026, 12, 25),  # Fri
+                date(2026, 12, 26),  # Sat
+                date(2026, 12, 27),  # Sun
+                date(2026, 12, 28),  # Mon
+            ],
+        )
+
     def test_verify_assignment_headless_flag(self) -> None:
         parser = verify_assignment.build_arg_parser()
         args_default = parser.parse_args(["--input", "dummy.json"])
