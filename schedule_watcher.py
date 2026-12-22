@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Lightweight Playwright watcher for Total Recall (TAB) new-appointment triggers.
 
-Scans clinic workdays (Monday, Thursday, Friday, Saturday) for today through
-today + 6 days, detects newly added appointments against ``seen_appointments.json``,
-and sends a zero-PHI Gmail SMTP trigger (``NEW MM/DD``) to Muse Mail.
+Scans every calendar day from today through today + 6 days (so occasional Tue/Wed/Sun
+clinic days with booked patients are covered automatically), detects newly added
+appointments against ``seen_appointments.json``, and sends a zero-PHI Gmail SMTP
+trigger (``NEW MM/DD``) to Muse Mail while pulling VCP as needed.
 """
 
 from __future__ import annotations
@@ -28,10 +29,13 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 WORK_SCHEDULE_ROOT = SCRIPT_DIR / "WorkSchedule"
 ASSIGNMENT_ROOT = SCRIPT_DIR / "Assignment"
+EYEMED_ROOT = SCRIPT_DIR / "Eyemed"
 if str(WORK_SCHEDULE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORK_SCHEDULE_ROOT))
 if str(ASSIGNMENT_ROOT) not in sys.path:
     sys.path.insert(0, str(ASSIGNMENT_ROOT))
+if str(EYEMED_ROOT) not in sys.path:
+    sys.path.insert(0, str(EYEMED_ROOT))
 
 from work_schedule.classifier import is_work_day  # noqa: E402
 from work_schedule.models import AppointmentDetail, GridCell  # noqa: E402
@@ -47,6 +51,12 @@ from assignment_verifier.parsers import (  # noqa: E402
     check_already_verified_state,
     classify_carrier,
     parse_date,
+)
+
+from eyemed_verifier.models import PatientInput as EyeMedPatientInput  # noqa: E402
+from eyemed_verifier.parsers import (  # noqa: E402
+    classify_tab_insurer,
+    is_already_verified,
 )
 
 CARRIER_KEYWORD_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -117,12 +127,8 @@ def load_env_file(env_path: Path) -> None:
 
 
 def get_target_workdays(today: date, horizon_days: int = 6) -> list[date]:
-    """Return clinic workdays (Mon/Thu/Fri/Sat) from ``today`` through ``today + horizon_days``."""
-    return [
-        candidate
-        for offset in range(horizon_days + 1)
-        if is_work_day(candidate := today + timedelta(days=offset))
-    ]
+    """Return every calendar day from ``today`` through ``today + horizon_days``."""
+    return [today + timedelta(days=offset) for offset in range(horizon_days + 1)]
 
 
 def extract_booked_slots(target_date: date, cells: list[GridCell]) -> list[BookedSlot]:
@@ -369,6 +375,7 @@ def build_assignment_patient_from_detail(
         "carrier": carrier,
         "primary_insurance_name": primary_ins,
         "appointment_date": workday.isoformat(),
+        "appointment_time": cell.time_label.strip(),
         "member_id": (detail.insurance_member_id or "").strip() or None,
         "subscriber_first_name": sub_first,
         "subscriber_last_name": sub_last,
@@ -416,11 +423,137 @@ def filter_vcp_eligible_patients(raw_patients: list[dict[str, Any]]) -> list[dic
     return eligible
 
 
+def filter_eyemed_eligible_patients(raw_patients: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only unverified patients routed to EyeMed (incl. Aetna/Cigna/blank check-first) with valid name + DOB."""
+    eligible: list[dict[str, Any]] = []
+    allowed_routes = {"eyemed", "aetna_check_eyemed_first", "cigna_check_eyemed_first"}
+    for rec in raw_patients:
+        fn = str(rec.get("first_name") or "").strip()
+        ln = str(rec.get("last_name") or "").strip()
+        dob_raw = str(rec.get("dob") or "").strip()
+        dob_parsed = parse_date(dob_raw) if dob_raw else None
+        if not fn or not ln or dob_parsed is None:
+            continue
+
+        tab_insurer = (
+            str(rec.get("tab_insurer") or rec.get("primary_insurance_name") or rec.get("carrier") or "").strip()
+            or None
+        )
+        route = classify_tab_insurer(tab_insurer)
+        if route not in allowed_routes:
+            continue
+
+        member_id = str(rec.get("member_id") or "").strip() or None
+        existing_status = str(rec.get("existing_tab_status") or "").strip() or None
+        existing_note = str(rec.get("existing_note") or "").strip() or None
+
+        em_pat = EyeMedPatientInput(
+            first_name=fn,
+            last_name=ln,
+            dob=dob_parsed,
+            member_id=member_id,
+            tab_insurer=tab_insurer,
+            existing_tab_status=existing_status,
+            existing_note=existing_note,
+        )
+        if is_already_verified(em_pat):
+            continue
+
+        eligible.append(
+            {
+                "first_name": fn,
+                "last_name": ln,
+                "dob": dob_parsed.isoformat(),
+                "member_id": member_id,
+                "tab_insurer": tab_insurer,
+                "existing_tab_status": existing_status,
+                "existing_note": existing_note,
+                "appointment_date": rec.get("appointment_date"),
+                "appointment_time": rec.get("appointment_time"),
+            }
+        )
+    return eligible
+
+
+def launch_background_eyemed_verifier(
+    eyemed_patients: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+    eyemed_root: Path | None = None,
+    write_tab_notes: bool = True,
+) -> Path | None:
+    """Write a git-ignored EyeMed batch JSON and launch headless verify_eyemed.py detached."""
+    if not eyemed_patients:
+        return None
+    if dry_run:
+        mode = " + TAB note write" if write_tab_notes else " (read-only)"
+        print(
+            f"DRY RUN: Would trigger EyeMed{mode} for {len(eyemed_patients)} new EyeMed-eligible patient(s)."
+        )
+        return None
+
+    root = eyemed_root or EYEMED_ROOT
+    inputs_dir = root / "inputs"
+    runs_dir = root / "runs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    batch_path = inputs_dir / f"watcher_{ts}.json"
+    out_path = runs_dir / f"results_watcher_{ts}.json"
+    run_log_path = runs_dir / f"run_watcher_{ts}.jsonl"
+    log_path = runs_dir / f"watcher_eyemed_{ts}.log"
+
+    batch_path.write_text(json.dumps(eyemed_patients, indent=2), encoding="utf-8")
+
+    cmd = [
+        sys.executable,
+        str(root / "verify_eyemed.py"),
+        "--input",
+        str(batch_path),
+        "--headless",
+        "--output",
+        str(out_path),
+        "--log-file",
+        str(run_log_path),
+    ]
+    if write_tab_notes:
+        cmd.append("--write-tab-notes")
+
+    sub_env = os.environ.copy()
+    sub_env.setdefault("EYEMED_OPERATOR_GREETING", "Welcome")
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(root),
+        "stdin": subprocess.DEVNULL,
+        "env": sub_env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with open(log_path, "ab") as log_handle:
+        popen_kwargs["stdout"] = log_handle
+        popen_kwargs["stderr"] = subprocess.STDOUT
+        subprocess.Popen(cmd, **popen_kwargs)
+
+    print(
+        f"Triggered background EyeMed verification for {len(eyemed_patients)} patient(s) "
+        f"-> {batch_path.name} (results: {out_path.name}, log: {log_path.name})."
+    )
+    return batch_path
+
+
 def launch_background_vcp_verifier(
     vcp_patients: list[dict[str, Any]],
     *,
     dry_run: bool = False,
     assignment_root: Path | None = None,
+    notify_muse: bool = True,
 ) -> Path | None:
     """Write a git-ignored Assignment batch JSON and launch headless verify_assignment.py detached."""
     if not vcp_patients:
@@ -457,8 +590,9 @@ def launch_background_vcp_verifier(
         "120",
         "--poll-timeout",
         "14400",
-        "--notify-muse-on-complete",
     ]
+    if notify_muse:
+        cmd.append("--notify-muse-on-complete")
 
     popen_kwargs: dict[str, Any] = {
         "cwd": str(root),
@@ -731,6 +865,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic background VCP verification when new VCP-eligible appointments are detected.",
     )
+    parser.add_argument(
+        "--no-pull-eyemed",
+        action="store_true",
+        help="Disable automatic background EyeMed verification when new EyeMed-eligible appointments are detected.",
+    )
+    parser.add_argument(
+        "--no-write-tab-notes",
+        action="store_true",
+        help="Run EyeMed verification read-only without invoking TabNotes to write notes into TAB.",
+    )
+    parser.add_argument(
+        "--pause-muse",
+        "--no-email",
+        dest="pause_muse",
+        action="store_true",
+        help="Skip sending NEW MM/DD emails to Muse Mail (and VCP completion emails) while still running background verifiers.",
+    )
     return parser
 
 
@@ -805,6 +956,15 @@ def main(argv: list[str] | None = None) -> int:
     env_pull_vcp = os.environ.get("SCHEDULE_WATCHER_PULL_VCP", "1").strip().lower()
     pull_vcp = (not args.no_pull_vcp) and env_pull_vcp not in {"0", "false", "no", "off"}
 
+    env_pull_eyemed = os.environ.get("SCHEDULE_WATCHER_PULL_EYEMED", "1").strip().lower()
+    pull_eyemed = (not args.no_pull_eyemed) and env_pull_eyemed not in {"0", "false", "no", "off"}
+
+    env_write_tab = os.environ.get("SCHEDULE_WATCHER_WRITE_TAB_NOTES", "1").strip().lower()
+    write_tab_notes = (not args.no_write_tab_notes) and env_write_tab not in {"0", "false", "no", "off"}
+
+    env_send_email = os.environ.get("SCHEDULE_WATCHER_SEND_EMAIL", "1").strip().lower()
+    send_email = (not args.pause_muse) and env_send_email not in {"0", "false", "no", "off"}
+
     seen_by_date, is_first_run = load_seen_state(state_file)
     known_ids_by_date = {
         d_iso: set(slot_map.keys()) for d_iso, slot_map in seen_by_date.items()
@@ -819,13 +979,14 @@ def main(argv: list[str] | None = None) -> int:
             headless=not args.headed,
             login_only=False,
             known_ids_by_date=known_ids_by_date,
-            fetch_new_details=pull_vcp and not is_first_run,
+            fetch_new_details=(pull_vcp or pull_eyemed) and not is_first_run,
         )
     except (TabSessionExpiredError, TabSessionStalledError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     vcp_candidates = filter_vcp_eligible_patients(new_patient_records) if pull_vcp else []
+    eyemed_candidates = filter_eyemed_eligible_patients(new_patient_records) if pull_eyemed else []
 
     if args.dry_run:
         if is_first_run:
@@ -846,11 +1007,20 @@ def main(argv: list[str] | None = None) -> int:
             )
             if new_slots:
                 any_new = True
-                print(f"DRY RUN: Would send NEW {workday.strftime('%m/%d')}")
+                if send_email:
+                    print(f"DRY RUN: Would send NEW {workday.strftime('%m/%d')}")
+                else:
+                    print(f"DRY RUN: Muse Mail paused — would skip NEW {workday.strftime('%m/%d')}")
         if pull_vcp and vcp_candidates:
-            launch_background_vcp_verifier(vcp_candidates, dry_run=True)
+            launch_background_vcp_verifier(vcp_candidates, dry_run=True, notify_muse=send_email)
         elif pull_vcp and any_new and not is_first_run and sample_html is None:
             print("DRY RUN: No new VCP-eligible patients found.")
+        if pull_eyemed and eyemed_candidates:
+            launch_background_eyemed_verifier(
+                eyemed_candidates, dry_run=True, write_tab_notes=write_tab_notes
+            )
+        elif pull_eyemed and any_new and not is_first_run and sample_html is None:
+            print("DRY RUN: No new EyeMed-eligible patients found.")
         if not any_new:
             print("DRY RUN: No new appointments found.")
         return 0
@@ -879,22 +1049,28 @@ def main(argv: list[str] | None = None) -> int:
         new_slots = [slot for slot in slots if slot.id not in existing_for_date]
 
         if new_slots:
-            try:
-                trigger = send_trigger_email(
-                    workday,
-                    gmail_address=gmail_address,
-                    gmail_app_password=gmail_app_password,
-                    muse_mail_address=muse_mail_address,
-                )
-            except Exception as exc:
-                had_send_error = True
+            if not send_email:
                 print(
-                    f"ERROR sending trigger for {d_iso}: {exc}",
-                    file=sys.stderr,
+                    f"Muse Mail paused: skipping NEW {workday.strftime('%m/%d')} "
+                    f"({len(new_slots)} new slot(s) on {d_iso})."
                 )
-                continue
-            emails_sent += 1
-            print(f"Sent {trigger} ({len(new_slots)} new slot(s) on {d_iso}).")
+            else:
+                try:
+                    trigger = send_trigger_email(
+                        workday,
+                        gmail_address=gmail_address,
+                        gmail_app_password=gmail_app_password,
+                        muse_mail_address=muse_mail_address,
+                    )
+                except Exception as exc:
+                    had_send_error = True
+                    print(
+                        f"ERROR sending trigger for {d_iso}: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
+                emails_sent += 1
+                print(f"Sent {trigger} ({len(new_slots)} new slot(s) on {d_iso}).")
 
         for slot in slots:
             existing_for_date[slot.id] = slot.to_dict()
@@ -903,10 +1079,20 @@ def main(argv: list[str] | None = None) -> int:
     save_seen_state(state_file, seen_by_date, today)
     if pull_vcp and vcp_candidates:
         try:
-            launch_background_vcp_verifier(vcp_candidates, dry_run=False)
+            launch_background_vcp_verifier(vcp_candidates, dry_run=False, notify_muse=send_email)
         except Exception as exc:
             print(
                 f"ERROR launching background VCP verification: {exc}",
+                file=sys.stderr,
+            )
+    if pull_eyemed and eyemed_candidates:
+        try:
+            launch_background_eyemed_verifier(
+                eyemed_candidates, dry_run=False, write_tab_notes=write_tab_notes
+            )
+        except Exception as exc:
+            print(
+                f"ERROR launching background EyeMed verification: {exc}",
                 file=sys.stderr,
             )
     if emails_sent == 0 and not had_send_error:

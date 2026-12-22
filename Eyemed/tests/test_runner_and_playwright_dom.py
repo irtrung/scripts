@@ -827,5 +827,87 @@ class TestEyeMedWindowsCredentialVault(unittest.TestCase):
             clear_keychain_credentials(service=test_service)
 
 
+class TestWatcherIntegrationAndHeadlessCli(unittest.TestCase):
+    def test_verify_eyemed_headless_flag_parsing(self) -> None:
+        import verify_eyemed
+
+        args_default = verify_eyemed.build_arg_parser().parse_args(["--dry-run-demo"])
+        self.assertFalse(args_default.headless)
+        args_headless = verify_eyemed.build_arg_parser().parse_args(
+            ["--input", "dummy.json", "--headless", "--write-tab-notes"]
+        )
+        self.assertTrue(args_headless.headless)
+        self.assertTrue(args_headless.write_tab_notes)
+
+    def test_appointment_date_and_time_passthrough_to_result(self) -> None:
+        from eyemed_verifier.formatter import evaluate_verification
+
+        patient = PatientInput(
+            first_name="Jane",
+            last_name="Roe",
+            dob=date(1985, 4, 12),
+            appointment_date="2026-12-23",
+            appointment_time="10:10 AM",
+        )
+        plan = PlanBenefit(
+            plan_name="Acme Corp",
+            member_id="12345678901",
+            exam=ExamBenefit(eligible=True, copay=10),
+        )
+        res = evaluate_verification(patient, [plan], verification_date=date(2026, 12, 22))
+        d = res.to_dict()
+        self.assertEqual(d["appointment_date"], "2026-12-23")
+        self.assertEqual(d["appointment_time"], "10:10 AM")
+
+    def test_schedule_watcher_filter_eyemed_eligible_patients(self) -> None:
+        import sys
+        from pathlib import Path
+
+        root_dir = str(Path(__file__).resolve().parent.parent.parent)
+        if root_dir not in sys.path:
+            sys.path.insert(0, root_dir)
+        import schedule_watcher
+
+        synthetic = [
+            {
+                "first_name": "Jane",
+                "last_name": "Roe",
+                "dob": "1985-04-12",
+                "carrier": "EyeMed",
+                "member_id": "1001",
+                "appointment_date": "2026-12-23",
+                "appointment_time": "10:10 AM",
+            },
+            {"first_name": "Alex", "last_name": "Kim", "dob": "1990-02-02", "carrier": "Aetna"},
+            {"first_name": "Sam", "last_name": "Patel", "dob": "1988-03-09", "carrier": "Cigna"},
+            {"first_name": "Dana", "last_name": "Cruz", "dob": "1995-02-14", "carrier": ""},
+            {"first_name": "Robin", "last_name": "Ford", "dob": "1982-01-20", "carrier": "VSP"},
+            {
+                "first_name": "Chris",
+                "last_name": "Lee",
+                "dob": "1975-09-01",
+                "carrier": "EyeMed",
+                "existing_tab_status": "Approved",
+                "existing_note": "12/15/26 EM E10. ID 999. -D",
+            },
+        ]
+        filtered = schedule_watcher.filter_eyemed_eligible_patients(synthetic)
+        self.assertEqual(
+            [p["last_name"] for p in filtered],
+            ["Roe", "Kim", "Patel", "Cruz"],
+        )
+        self.assertEqual(filtered[0]["appointment_date"], "2026-12-23")
+        self.assertEqual(filtered[0]["appointment_time"], "10:10 AM")
+        watcher_args = schedule_watcher.build_arg_parser().parse_args(
+            ["--dry-run", "--pause-muse", "--no-pull-vcp"]
+        )
+        self.assertTrue(watcher_args.pause_muse)
+        self.assertTrue(watcher_args.no_pull_vcp)
+        self.assertFalse(watcher_args.no_pull_eyemed)
+        self.assertFalse(watcher_args.no_write_tab_notes)
+        watcher_ro = schedule_watcher.build_arg_parser().parse_args(["--no-write-tab-notes"])
+        self.assertTrue(watcher_ro.no_write_tab_notes)
+
+
 if __name__ == "__main__":
     unittest.main()

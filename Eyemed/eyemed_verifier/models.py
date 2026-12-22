@@ -29,6 +29,8 @@ class PatientInput:
     existing_tab_status: str | None = None
     existing_note: str | None = None
     initials_override: str | None = None
+    appointment_date: str | None = None
+    appointment_time: str | None = None
 
     @property
     def tab_display_name(self) -> str:
@@ -302,6 +304,8 @@ class VerificationResult:
     notes_column_note: str | None
     flags: list[str] = field(default_factory=list)
     carrier_label: str | None = None
+    appointment_date: str | None = None
+    appointment_time: str | None = None
     id_mismatch_detail: dict[str, Any] | None = None
     raw_portal_text: str | None = None
 
@@ -320,6 +324,10 @@ class VerificationResult:
         }
         if self.carrier_label is not None:
             record["carrier_label"] = self.carrier_label
+        if self.appointment_date is not None:
+            record["appointment_date"] = self.appointment_date
+        if self.appointment_time is not None:
+            record["appointment_time"] = self.appointment_time
         if self.id_mismatch_detail is not None:
             record["id_mismatch_detail"] = self.id_mismatch_detail
         if self.raw_portal_text is not None:

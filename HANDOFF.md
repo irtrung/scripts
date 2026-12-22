@@ -1,7 +1,15 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-18
+- **Date:** 2026-12-22
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-22)
+- **Schedule Watcher -> Headless EyeMed -> Headless TAB Notes pipeline (`schedule_watcher.py`, `Eyemed/`, `TabNotes/`):**
+  - Added `--headless` support to `Eyemed/verify_eyemed.py` and `TabNotes/run_tab_notes.py` (unattended fail-fast `SignInFailedError` / `SignInStalledError` when manual login or 2FA is needed).
+  - Preserved `appointment_date` and `appointment_time` through `Eyemed/eyemed_verifier/models.py`, `io_loader.py`, and `formatter.py` onto every `VerificationResult` JSON record so `TabNotes` resolves the exact slot.
+  - Added `--write-tab-notes` (and `--tab-notes-root`) to `Eyemed/verify_eyemed.py` to hand writable verified records (`eligible`, `not_eligible`, `materials_only`, `not_found`) to `TabNotes/run_tab_notes.py` (logging to git-ignored `TabNotes/inputs/eyemed_<ts>.json` and `TabNotes/runs/tab_results_eyemed_<ts>.json`).
+  - Wired `filter_eyemed_eligible_patients()` and `launch_background_eyemed_verifier()` into `schedule_watcher.py` (default enabled; opt-out via `--no-pull-eyemed` / `SCHEDULE_WATCHER_PULL_EYEMED=0` and `--no-write-tab-notes` / `SCHEDULE_WATCHER_WRITE_TAB_NOTES=0`), plus `--pause-muse` / `--no-email` (`SCHEDULE_WATCHER_SEND_EMAIL=0` currently set in local `.env` to suppress Muse Mail `NEW MM/DD` and VCP completion emails).
+  - Added unit tests in `Eyemed/tests/test_runner_and_playwright_dom.py` (strictly synthetic data); verified `Eyemed` (`30/30` OK), `TabNotes` (`39/39` OK), and live read-only `schedule_watcher.py --dry-run --pause-muse` (exit 0).
 
 ## Completed (Office PC, 2026-12-18)
 - **Claims live filing, void-and-resubmit, duplicate protection & Rev authorization (`Claims/`):**

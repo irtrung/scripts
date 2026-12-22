@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from eyemed_verifier.parsers import parse_date
 from eyemed_verifier.run_logger import RunLogger
 from eyemed_verifier.runner import (
     PlaywrightEyeMedBackend,
+    SignInFailedError,
     VerificationBatchRunner,
     run_supervised_detail_discovery,
     run_supervised_discovery,
@@ -253,6 +255,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Persistent Chromium profile directory (default: {DEFAULT_PROFILE_DIR}).",
     )
     parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run Chromium headless (unattended mode; fails fast if manual sign-in / 2FA is required).",
+    )
+    parser.add_argument(
+        "--write-tab-notes",
+        action="store_true",
+        help="After verifying EyeMed benefits, invoke TabNotes/run_tab_notes.py to write verified notes into TAB.",
+    )
+    parser.add_argument(
+        "--tab-notes-root",
+        default=str(Path(__file__).resolve().parent.parent / "TabNotes"),
+        help="Path to TabNotes project directory (used with --write-tab-notes).",
+    )
+    parser.add_argument(
         "--no-persistent-profile",
         action="store_true",
         help="Use a fresh ephemeral Chromium session instead of the persistent browser profile.",
@@ -325,10 +342,16 @@ def main(argv: list[str] | None = None) -> int:
 
     from playwright.sync_api import sync_playwright
 
+    def _unattended_pause(_message: str) -> None:
+        raise SignInFailedError(
+            "EyeMed manual sign-in / 2FA required in headless mode; "
+            "run verify_eyemed.py interactively to refresh login."
+        )
+
     with sync_playwright() as pw:
-        # Headed browser with persistent profile + macOS Keychain autofill (§0 & §1.2)
+        # Browser with persistent profile + OS credential vault autofill (§0 & §1.2)
         if args.no_persistent_profile:
-            browser = pw.chromium.launch(headless=False)
+            browser = pw.chromium.launch(headless=args.headless)
             context = browser.new_context()
             page = context.new_page()
             close_target = browser
@@ -337,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             profile_path.mkdir(parents=True, exist_ok=True)
             context = pw.chromium.launch_persistent_context(
                 user_data_dir=str(profile_path),
-                headless=False,
+                headless=args.headless,
             )
             page = context.pages[0] if context.pages else context.new_page()
             close_target = context
@@ -349,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                 operator_greeting=args.operator_greeting,
                 provider_name=args.provider,
                 credential_provider=load_keychain_credentials,
+                pause_prompt_fn=_unattended_pause if args.headless else None,
             )
             runner = VerificationBatchRunner(
                 backend,
@@ -363,6 +387,52 @@ def main(argv: list[str] | None = None) -> int:
     _print_human_summary(results)
     print(f"Saved JSON results: {out_path}")
     print(f"Saved run log:      {log_path}")
+
+    if args.write_tab_notes:
+        writable = [
+            r
+            for r in results
+            if r.status in {"eligible", "not_eligible", "materials_only", "not_found"}
+            and r.appointment_note
+        ]
+        if not writable:
+            print("No writable EyeMed results to pass to TabNotes.")
+            return 0
+        tab_root = Path(args.tab_notes_root)
+        tab_inputs = tab_root / "inputs"
+        tab_runs = tab_root / "runs"
+        tab_inputs.mkdir(parents=True, exist_ok=True)
+        tab_runs.mkdir(parents=True, exist_ok=True)
+        tab_input_path = tab_inputs / f"eyemed_{ts}.json"
+        tab_out_path = tab_runs / f"tab_results_eyemed_{ts}.json"
+        tab_log_path = tab_runs / f"tab_run_eyemed_{ts}.jsonl"
+        tab_input_path.write_text(
+            json.dumps([r.to_dict() for r in writable], indent=2),
+            encoding="utf-8",
+        )
+        tab_cmd = [
+            sys.executable,
+            str(tab_root / "run_tab_notes.py"),
+            "--input",
+            str(tab_input_path),
+            "--output",
+            str(tab_out_path),
+            "--log-file",
+            str(tab_log_path),
+        ]
+        if args.headless:
+            tab_cmd.append("--headless")
+        print(
+            f"Writing {len(writable)} verified EyeMed result(s) to TAB via "
+            f"{tab_root.name}/run_tab_notes.py..."
+        )
+        proc = subprocess.run(tab_cmd, cwd=str(tab_root), stdin=subprocess.DEVNULL)
+        if proc.returncode != 0:
+            print(
+                f"ERROR: TabNotes exited with code {proc.returncode}.",
+                file=sys.stderr,
+            )
+            return proc.returncode
     return 0
 
 

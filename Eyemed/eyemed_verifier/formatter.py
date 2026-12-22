@@ -516,6 +516,8 @@ def evaluate_verification(
             appointment_note=None,
             notes_column_note=None,
             flags=flags,
+            appointment_date=patient.appointment_date,
+            appointment_time=patient.appointment_time,
         )
 
     # 2. Pre-check §0 out-of-scope assignment plans (VSP, Spectera, Superior, Davis, MetLife)
@@ -534,6 +536,8 @@ def evaluate_verification(
             appointment_note=None,
             notes_column_note=None,
             flags=flags,
+            appointment_date=patient.appointment_date,
+            appointment_time=patient.appointment_time,
         )
 
     search_meta = {"by_id": search_by_id, "by_name_dob": search_by_name_dob}
@@ -552,6 +556,8 @@ def evaluate_verification(
             appointment_note=None,
             notes_column_note=None,
             flags=flags,
+            appointment_date=patient.appointment_date,
+            appointment_time=patient.appointment_time,
             raw_portal_text=raw_portal_text,
         )
 
@@ -579,6 +585,8 @@ def evaluate_verification(
                 appointment_note=None,
                 notes_column_note=None,
                 flags=flags,
+                appointment_date=patient.appointment_date,
+                appointment_time=patient.appointment_time,
             )
 
         if insurer_route == "cigna_check_eyemed_first":
@@ -596,6 +604,8 @@ def evaluate_verification(
                 notes_column_note=None,
                 flags=flags,
                 carrier_label="Cigna",
+                appointment_date=patient.appointment_date,
+                appointment_time=patient.appointment_time,
             )
 
         return VerificationResult(
@@ -609,6 +619,8 @@ def evaluate_verification(
             appointment_note=format_appointment_note([], verification_date),
             notes_column_note=format_notes_column(patient, []),
             flags=flags,
+            appointment_date=patient.appointment_date,
+            appointment_time=patient.appointment_time,
         )
 
     # 5b. Guard §0 ("Never guess a benefit value"): eligible exam must have a parsed copay
@@ -626,6 +638,8 @@ def evaluate_verification(
             appointment_note=None,
             notes_column_note=None,
             flags=flags,
+            appointment_date=patient.appointment_date,
+            appointment_time=patient.appointment_time,
             raw_portal_text=raw_portal_text,
         )
 
@@ -670,5 +684,7 @@ def evaluate_verification(
         appointment_note=appt_note,
         notes_column_note=notes_col,
         flags=flags,
+        appointment_date=patient.appointment_date,
+        appointment_time=patient.appointment_time,
         raw_portal_text=raw_portal_text if status == "needs_review" else None,
     )

@@ -68,6 +68,8 @@ def _dict_to_patient(raw: dict[str, Any], index: int) -> PatientInput:
         norm.get("existing_note") or norm.get("current_note")
     )
     initials_override = _clean_opt_str(norm.get("initials"))
+    appointment_date = _clean_opt_str(norm.get("appointment_date"))
+    appointment_time = _clean_opt_str(norm.get("appointment_time"))
 
     return PatientInput(
         first_name=first_name,
@@ -79,6 +81,8 @@ def _dict_to_patient(raw: dict[str, Any], index: int) -> PatientInput:
         existing_tab_status=existing_tab_status,
         existing_note=existing_note,
         initials_override=initials_override,
+        appointment_date=appointment_date,
+        appointment_time=appointment_time,
     )
 
 

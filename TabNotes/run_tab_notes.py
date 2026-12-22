@@ -182,6 +182,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Persistent Chromium profile directory so TAB login/session persists across runs (git-ignored).",
     )
     parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run Chromium headless (unattended mode; fails fast if manual sign-in is required).",
+    )
+    parser.add_argument(
         "--fresh-session",
         action="store_true",
         help="Use a clean temporary browser profile instead of --profile-dir (to verify a fresh sign-in per §1.1).",
@@ -211,9 +216,12 @@ def _run_live_once(
 ) -> list[TabNoteOutput]:
     from playwright.sync_api import sync_playwright
 
+    def _unattended_pause(_message: str) -> None:
+        raise SignInStalledError("TAB manual sign-in required in headless mode.")
+
     with sync_playwright() as pw:
         if args.fresh_session:
-            browser = pw.chromium.launch(headless=False)
+            browser = pw.chromium.launch(headless=args.headless)
             context = browser.new_context()
             page = context.new_page()
             closer = browser
@@ -221,7 +229,7 @@ def _run_live_once(
             Path(args.profile_dir).mkdir(parents=True, exist_ok=True)
             context = pw.chromium.launch_persistent_context(
                 user_data_dir=args.profile_dir,
-                headless=False,
+                headless=args.headless,
             )
             page = context.pages[0] if context.pages else context.new_page()
             closer = context
@@ -232,6 +240,7 @@ def _run_live_once(
                 expected_name=args.expected_name,
                 expected_user_id=args.expected_user_id,
                 expected_office=args.expected_office,
+                pause_callback=_unattended_pause if args.headless else None,
                 supervised_pause_before_save=args.supervised,
                 allow_unconfirmed_supervised=args.supervised,
             )
