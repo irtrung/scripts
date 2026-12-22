@@ -222,6 +222,17 @@ _TYPE_CODE_ALTERNATION = "|".join(re.escape(t) for t in _ALL_KNOWN_TYPES_SORTED)
 _TYPE_IN_PARENS_RE = re.compile(rf"\(\s*({_TYPE_CODE_ALTERNATION})\s*\)", re.IGNORECASE)
 _TYPE_PREFIX_RE = re.compile(rf"^({_TYPE_CODE_ALTERNATION})(?:\s*[-–/:,]\s*|\s+)(.+)$", re.IGNORECASE)
 _TYPE_SUFFIX_RE = re.compile(rf"^(.+?)(?:\s*[-–/:,]\s*|\s+)({_TYPE_CODE_ALTERNATION})$", re.IGNORECASE)
+_TYPE_ANYWHERE_RE = re.compile(
+    rf"(?<![A-Za-z])({_TYPE_CODE_ALTERNATION})(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_EXAM_CL_ALTERNATION = "|".join(
+    re.escape(t) for t in sorted(EXAM_TYPES, key=len, reverse=True) if not t.startswith("CL")
+)
+_EXAM_CL_MODIFIER_RE = re.compile(
+    rf"(?<![A-Za-z])({_EXAM_CL_ALTERNATION})(?:\s*[/+&-]\s*|\s+)CL(?![A-Za-z])",
+    re.IGNORECASE,
+)
 
 
 def parse_tab_cell_text(raw_text: str) -> tuple[str | None, str | None]:
@@ -239,6 +250,10 @@ def parse_tab_cell_text(raw_text: str) -> tuple[str | None, str | None]:
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         return None, None
+
+    # Contact-lens modifier on an exam code (e.g. 'NP CL', 'EP/CL', '(EEX CL)'): keep the base
+    # exam code so classification works; the CL suffix is still visible in the raw cell text.
+    cleaned = _EXAM_CL_MODIFIER_RE.sub(lambda m: m.group(1), cleaned)
 
     # 1. Parenthesized code: e.g. 'Rivera, Alex (EP)'
     m_paren = _TYPE_IN_PARENS_RE.search(cleaned)
@@ -263,6 +278,14 @@ def parse_tab_cell_text(raw_text: str) -> tuple[str | None, str | None]:
         name_part = m_pre.group(2).strip(" -–/:,")
         if name_part:
             return name_part, appt_type
+
+    # 4. Fallback: known code anywhere in text (e.g. trailing markers like 'Rivera, Alex EP *' or '(O)')
+    m_any = _TYPE_ANYWHERE_RE.search(cleaned)
+    if m_any:
+        appt_type = re.sub(r"\s+", " ", m_any.group(1).upper())
+        name_part = (cleaned[: m_any.start()] + " " + cleaned[m_any.end() :]).strip(" -–/:,")
+        name_part = re.sub(r"\s+", " ", name_part)
+        return (name_part or None), appt_type
 
     return cleaned, None
 
@@ -310,6 +333,10 @@ def classify_appointment_type(type_code: str | None) -> str | None:
         return "check"
     if norm in EXAM_TYPES:
         return "exam"
+    m_any = _TYPE_ANYWHERE_RE.search(norm)
+    if m_any:
+        matched = re.sub(r"\s+", " ", m_any.group(1).upper())
+        return "check" if matched in CHECK_TYPES else "exam"
     return None
 
 

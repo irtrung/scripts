@@ -44,6 +44,48 @@ from work_schedule.state_store import ScheduleStateStore
 
 
 class TestCalendarAndTypes(unittest.TestCase):
+    def test_exam_type_with_cl_modifier_is_still_an_exam(self) -> None:
+        for raw in (
+            "Rivera, Alex NP CL",
+            "Rivera, Alex (EP CL)",
+            "Rivera, Alex - EEX/CL",
+            "Rivera, Alex EEX\nCL",
+        ):
+            name, appt_type = parse_tab_cell_text(raw)
+            self.assertEqual(name, "Rivera, Alex", raw)
+            self.assertEqual(classify_appointment_type(appt_type), "exam", raw)
+        name, appt_type = parse_tab_cell_text("Rivera, Alex CL CK")
+        self.assertEqual(classify_appointment_type(appt_type), "check")
+
+    def test_trailing_markers_and_descriptive_types_count_as_exams(self) -> None:
+        for raw, expected_type in (
+            ("Rivera, Alex EP *", "EP"),
+            ("Rivera, Alex EP (O)", "EP"),
+            ("Rivera, Alex NP CL (O)", "NP"),
+        ):
+            name, appt_type = parse_tab_cell_text(raw)
+            self.assertIsNotNone(name, raw)
+            self.assertEqual(appt_type, expected_type, raw)
+            self.assertEqual(classify_appointment_type(appt_type), "exam", raw)
+
+        self.assertEqual(classify_appointment_type("EP - Established Patient"), "exam")
+        self.assertEqual(classify_appointment_type("NP CL"), "exam")
+        self.assertEqual(classify_appointment_type("CL CK - Contact Lens Check"), "check")
+
+        cells = [
+            GridCell("10:10 AM", "exam", patient_name="One, Pat", appointment_type="EEX", color_token="a5"),
+            GridCell("10:30 AM", "exam", patient_name="Two, Pat", appointment_type="EEX", color_token="a5"),
+            GridCell("11:00 AM", "exam", patient_name="Three, Pat", appointment_type="EEX", color_token="a5"),
+            GridCell("11:50 AM", "exam", patient_name="Four, Pat", appointment_type="EP - Established Patient", color_token="a5"),
+            GridCell("12:10 PM", "exam", patient_name="Five, Pat", appointment_type="NP CL", color_token="a5"),
+        ]
+        result = build_day_schedule(date(2026, 12, 24), cells)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(len(result.appointments), 5)
+        self.assertEqual(len(result.checks), 0)
+        self.assertEqual(result.first_visit, "10:10 AM")
+        self.assertEqual(result.last_visit, "12:10 PM")
+
     def test_work_days_mon_thu_fri_sat_only(self) -> None:
         # 2026-12-07 is Monday
         self.assertTrue(is_work_day(date(2026, 12, 7)))   # Mon

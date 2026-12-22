@@ -4,6 +4,10 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-22)
+- **WorkSchedule headless redacted screenshot email mode, scheduled tasks & exam counter fix (`WorkSchedule/`):**
+  - Added `--mode redacted-screenshot` in `WorkSchedule/check_work_schedule.py` + `WorkSchedule/work_schedule/redacted_screenshot.py`: runs headless by default (`--headed` opt-in), redacts patient names from the TAB grid while keeping color-coded statuses, exam types (preserving `CL` modifiers like `NP CL`), patient ages from TAB DOB (`birthDate`), and actual `N. Notes` column text (with roster patient names scrubbed), verifies zero patient names before capture, and emails the PNG + zero-PHI summary via Gmail SMTP (`--email-to`, `--screenshot-out`, `--no-email`, `--tomorrow`, `--workdays-only`).
+  - Registered 3 Windows Task Scheduler jobs on the Office PC (`WorkSchedule_RedactedEmail_Nightly10PM` daily 10 PM for tomorrow workdays, `WorkSchedule_RedactedEmail_Weekday9AM` Mon/Thu/Fri 9 AM, `WorkSchedule_RedactedEmail_Saturday8AM` Sat 8 AM).
+  - Fixed exam counting in `WorkSchedule/work_schedule/classifier.py` (`parse_tab_cell_text` + `classify_appointment_type`) to handle `CL` modifiers (`NP CL`, `EP/CL`, etc.), trailing markers, and descriptive appointment type strings; verified `29/29` unit + Playwright DOM tests passing (`WorkSchedule/tests/`) and confirmed live headless `--no-email` count matches all 5 exams on `2026-12-24`.
 - **Schedule Watcher -> Headless EyeMed -> Headless TAB Notes pipeline (`schedule_watcher.py`, `Eyemed/`, `TabNotes/`):**
   - Added `--headless` support to `Eyemed/verify_eyemed.py` and `TabNotes/run_tab_notes.py` (unattended fail-fast `SignInFailedError` / `SignInStalledError` when manual login or 2FA is needed).
   - Preserved `appointment_date` and `appointment_time` through `Eyemed/eyemed_verifier/models.py`, `io_loader.py`, and `formatter.py` onto every `VerificationResult` JSON record so `TabNotes` resolves the exact slot.
