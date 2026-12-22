@@ -93,6 +93,44 @@ class TestScheduleWatcherVcpBridge(unittest.TestCase):
         self.assertIsNone(rec2["subscriber_first_name"])
         self.assertIsNone(rec2["subscriber_last_name"])
 
+    def test_strips_exam_type_markers_and_prefers_form_overrides(self) -> None:
+        cases = [
+            "Jordan Ellis NP",
+            "Ellis, Jordan NP",
+            "NP Jordan Ellis",
+            "Jordan Ellis - NP CL",
+            "Jordan Ellis (EP)",
+            "NP/CL Jordan Ellis",
+            "EP CL Ellis, Jordan",
+        ]
+        for raw_name in cases:
+            cell = GridCell(time_label="10:10 AM", column="exam", patient_name=raw_name)
+            detail = AppointmentDetail(
+                patient_name=raw_name,
+                dob=date(1988, 6, 14),
+                insurance_plan="VSP",
+            )
+            rec = schedule_watcher.build_assignment_patient_from_detail(
+                date(2026, 12, 22), cell, detail
+            )
+            self.assertEqual((rec["first_name"], rec["last_name"]), ("Jordan", "Ellis"), msg=raw_name)
+
+        # Clean TAB form inputs override noisy grid-cell text
+        noisy_cell = GridCell(time_label="10:10 AM", column="exam", patient_name="NP Jordan Ellis")
+        noisy_detail = AppointmentDetail(
+            patient_name="NP Jordan Ellis",
+            dob=date(1988, 6, 14),
+            insurance_plan="VSP",
+        )
+        rec_ov = schedule_watcher.build_assignment_patient_from_detail(
+            date(2026, 12, 22),
+            noisy_cell,
+            noisy_detail,
+            first_name_override="Jordan",
+            last_name_override="Ellis",
+        )
+        self.assertEqual((rec_ov["first_name"], rec_ov["last_name"]), ("Jordan", "Ellis"))
+
     def test_filter_vcp_eligible_patients(self) -> None:
         raw = [
             {"first_name": "A", "last_name": "One", "dob": "1990-01-01", "carrier": "VSP"},

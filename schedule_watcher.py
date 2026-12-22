@@ -319,14 +319,41 @@ def _save_storage_state(context: Any, storage_state_file: Path) -> None:
         raise
 
 
-def _split_person_name(raw_name: str | None) -> tuple[str, str]:
-    """Split 'Last, First' or 'First Last' into (first_name, last_name)."""
+_EXAM_TYPE_PART = r"(?:NP|EP|CL|CK|FU|F/U|RC|R/C|OV|DV|MED)"
+_EXAM_TYPE_COMBO = rf"{_EXAM_TYPE_PART}(?:\s*[/\-]\s*{_EXAM_TYPE_PART})*"
+_LEADING_EXAM_TYPE_RE = re.compile(
+    rf"^\s*(?:\(\s*{_EXAM_TYPE_COMBO}\s*\)|{_EXAM_TYPE_COMBO})\s*(?:[-:/]+\s*|\s+)",
+    re.IGNORECASE,
+)
+_TRAILING_EXAM_TYPE_RE = re.compile(
+    rf"(?:\s+[-:/]+\s*|\s+)(?:\(\s*{_EXAM_TYPE_COMBO}\s*\)|{_EXAM_TYPE_COMBO})\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_exam_type_markers(raw_name: str | None) -> str:
+    """Strip leading or trailing TAB exam-type prefixes/suffixes (NP, EP, CL, CK, etc.) from a patient name."""
     cleaned = " ".join((raw_name or "").strip().split())
+    if not cleaned:
+        return ""
+    while True:
+        updated = _LEADING_EXAM_TYPE_RE.sub("", cleaned)
+        updated = _TRAILING_EXAM_TYPE_RE.sub("", updated)
+        updated = updated.strip(" -:/")
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def _split_person_name(raw_name: str | None) -> tuple[str, str]:
+    """Split 'Last, First' or 'First Last' into (first_name, last_name), stripping exam-type tokens."""
+    cleaned = _strip_exam_type_markers(raw_name)
     if not cleaned:
         return "", ""
     if "," in cleaned:
         last_part, first_part = cleaned.split(",", 1)
-        return first_part.strip(), last_part.strip()
+        return _strip_exam_type_markers(first_part), _strip_exam_type_markers(last_part)
     tokens = cleaned.split(" ")
     if len(tokens) == 1:
         return tokens[0], ""
@@ -351,10 +378,17 @@ def build_assignment_patient_from_detail(
     detail: AppointmentDetail,
     *,
     ins_status: str | None = None,
+    first_name_override: str | None = None,
+    last_name_override: str | None = None,
 ) -> dict[str, Any]:
     """Convert a TAB Update Appointment detail into an Assignment verifier JSON dict."""
-    raw_patient = (detail.patient_name or cell.patient_name or "").strip()
-    first_name, last_name = _split_person_name(raw_patient)
+    ov_first = _strip_exam_type_markers(first_name_override)
+    ov_last = _strip_exam_type_markers(last_name_override)
+    if ov_first and ov_last:
+        first_name, last_name = ov_first, ov_last
+    else:
+        raw_patient = (detail.patient_name or cell.patient_name or "").strip()
+        first_name, last_name = _split_person_name(raw_patient)
 
     primary_ins = (detail.insurance_plan or "").strip() or None
     carrier = primary_ins or _infer_carrier_from_text(detail.symptoms, detail.patient_notes)
@@ -622,12 +656,12 @@ def _read_new_appointment_detail(
     backend: PlaywrightTabBackend,
     workday: date,
     cell: GridCell,
-) -> tuple[AppointmentDetail | None, str | None]:
-    """Open one newly booked appointment detail page and return (detail, ins_status)."""
+) -> tuple[AppointmentDetail | None, str | None, str | None, str | None]:
+    """Open one newly booked appointment detail page and return (detail, ins_status, form_first, form_last)."""
     detail_url = cell.detail_url
     patient_name = cell.patient_name or ""
     if not detail_url:
-        return None, None
+        return None, None, None, None
     page = backend.page
     prev_url = page.url
     try:
@@ -635,7 +669,7 @@ def _read_new_appointment_detail(
             backend._navigate_to_date(workday)
             link = page.locator(f'a[href="{detail_url}"]').first
             if link.count() == 0:
-                return None, None
+                return None, None, None, None
             link.click()
         else:
             page.goto(detail_url, wait_until="domcontentloaded", timeout=backend.grid_timeout_ms)
@@ -644,14 +678,27 @@ def _read_new_appointment_detail(
             state="visible", timeout=backend.grid_timeout_ms
         )
         detail = backend._extract_detail_fields_from_current_page(patient_name)
-        ins_status = None
-        ins_loc = page.locator("select[name='insStatus']").first
-        if ins_loc.count() > 0:
+
+        def _input_val(sel: str) -> str | None:
+            loc = page.locator(sel).first
+            if loc.count() == 0:
+                return None
             try:
-                ins_status = (ins_loc.input_value() or "").strip() or None
+                return (loc.input_value() or "").strip() or None
             except Exception:
-                ins_status = None
-        return detail, ins_status
+                return None
+
+        form_first = _input_val("input[name='firstName']")
+        form_last = _input_val("input[name='lastName']")
+        if not (form_first and form_last):
+            form_full = _input_val("input[name='patientName']")
+            if form_full:
+                ff, fl = _split_person_name(form_full)
+                form_first = form_first or ff or None
+                form_last = form_last or fl or None
+
+        ins_status = _input_val("select[name='insStatus']")
+        return detail, ins_status, form_first, form_last
     finally:
         try:
             navigated_back = False
@@ -766,7 +813,7 @@ def _scan_dates_with_playwright(
                             if target_cell is None or not target_cell.detail_url:
                                 continue
                             try:
-                                detail, ins_status = _read_new_appointment_detail(
+                                detail, ins_status, form_first, form_last = _read_new_appointment_detail(
                                     backend, workday, target_cell
                                 )
                                 if detail is not None:
@@ -776,6 +823,8 @@ def _scan_dates_with_playwright(
                                             target_cell,
                                             detail,
                                             ins_status=ins_status,
+                                            first_name_override=form_first,
+                                            last_name_override=form_last,
                                         )
                                     )
                             except Exception as exc:
