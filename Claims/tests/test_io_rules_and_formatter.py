@@ -45,6 +45,7 @@ from claims_workflow.rules import (
     group_payments_into_batches,
     is_assignment_claim_overdue,
     match_ignore_list,
+    parse_tab_plan_note,
     resolve_metlife_fallback,
     select_rev_invoice_for_auth,
 )
@@ -266,6 +267,74 @@ class TestBusinessRules(unittest.TestCase):
         self.assertEqual(classify_plan_category("Spectera"), "assignment")
         self.assertEqual(classify_plan_category("FEP Blue Cross Blue Shield (Davis)"), "assignment")
         self.assertEqual(resolve_metlife_fallback("MetLife", False, "VSP Choice"), "VSP Choice")
+
+    def test_parse_tab_plan_note_vsp_55_rule_alt_name_and_non_vsp_guard(self) -> None:
+        provider = ProviderInfo()
+        # VSP E10 -> $45 allow / $10 copay (1840328), Auth "1"
+        res_e10 = parse_tab_plan_note(
+            "VSP E10. VCP ineligible, but VSP site eligible. ID 123456789.",
+            patient_name="Doe, Jane",
+            dos=date(2026, 12, 22),
+            dob=date(1990, 5, 10),
+            carrier_hint="VSP",
+        )
+        row_e10 = res_e10["extract_row"]
+        self.assertIsNotNone(row_e10)
+        self.assertEqual(row_e10.plan_id, "1840328")
+        self.assertEqual(row_e10.auth, "1")
+        self.assertTrue(row_e10.vcp_eligible)
+        self.assertEqual(row_e10.dob_source, "tab")
+
+        # VSP E0 -> $0/$55 unavailable, falls back to $0/$50 (1840183), dependent subscriber parsed
+        res_e0 = parse_tab_plan_note(
+            "12/13/26 VSP E0. Primary Subscriber, Fake 4/12/78. VCP ineligible, but VSP site eligible. ID 987654321.",
+            patient_name="Doe, Jane",
+            dos=date(2026, 12, 22),
+            dob=date(2004, 2, 25),
+            carrier_hint="VSP",
+        )
+        row_e0 = res_e0["extract_row"]
+        self.assertIsNotNone(row_e0)
+        self.assertEqual(row_e0.plan_id, "1840183")
+        self.assertEqual(row_e0.plan_name, "VSP EXAM $50 ALLOW $0 CPY TARGET")
+        self.assertEqual(row_e0.subscriber_name, "Subscriber, Fake")
+        self.assertTrue(row_e0.is_dependent)
+        self.assertEqual(row_e0.auth, "1")
+
+        # build_filing_payload succeeds when vcp_detail comes from TAB fallback
+        inv = RevInvoice(
+            "344000999",
+            "Doe, Jane",
+            date(2026, 12, 22),
+            "Pending",
+            payer="VSP",
+            exam_code="92014",
+            gender="Female",
+        )
+        payload, flags = build_filing_payload(inv, None, row_e0, provider=provider)
+        self.assertIsNotNone(payload)
+        self.assertEqual(flags, [])
+        self.assertEqual(payload["group_id"], "1840183")
+        self.assertEqual(payload["dob"], date(2004, 2, 25))
+        self.assertEqual(payload["relation"], "Dependent")
+
+        # VCP alt name extraction
+        res_alt = parse_tab_plan_note(
+            "VCP name: Alternate, Person. ID 555666777.",
+            patient_name="Doe, Jane",
+            dos=date(2026, 12, 22),
+        )
+        self.assertEqual(res_alt["vcp_alt_name"], "Alternate, Person")
+
+        # Non-VSP carrier without explicit Auth MUST NOT invent Auth "1"
+        res_non_vsp = parse_tab_plan_note(
+            "Spectera E10. ID 444555666.",
+            patient_name="Doe, Jane",
+            dos=date(2026, 12, 22),
+            dob=date(1985, 4, 12),
+            carrier_hint="Spectera",
+        )
+        self.assertIsNone(res_non_vsp["extract_row"])
 
     def test_select_rev_invoice_strict_dos_and_exam_tiebreaker(self) -> None:
         inv_a = RevInvoice("100", "Doe, Jane", date(2026, 11, 20), "Pending", exam_code="92004")

@@ -4,6 +4,11 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-23)
+- **Claims read-only TAB fallback & sign-in hardening (`Claims/`):**
+  - Added `VSP_EXAM_GROUP_MAP` and `parse_tab_plan_note()` in `Claims/claims_workflow/rules.py` to fall back to read-only TAB appointment notes and `birthDate` when VCP returns `vcp_not_found`, `vcp_not_eligible`, or `missing_vcp_dob`: extracts `VCP name:` (re-queries VCP), member `ID`, `Auth`, `Primary` subscriber, and VSP exam copay (`$55` total payment rule with `$0/$55` → `$0/$50` `1840183` fallback); never invents `Auth "1"` for non-VSP carriers.
+  - Added confirmed read-only TAB selectors (`appDate`, `go`, `scheduleForm`, `birthDate`, `notes`, `reason`) in `Claims/claims_workflow/selectors.py`, implemented `lookup_tab_plan_detail()` in `Claims/claims_workflow/runner.py` (never clicks `finished`/`save`, scoped to `a[href^="javascript:edit('a',"]`, strips trailing exam markers + suffixes like `EP E`/`NP EEX`, logs `[tab-fallback]` diagnostics), and documented the fallback in `Claims/SPEC.md` (zero PHI).
+  - Hardened `ensure_tab_signed_in()` in `Claims/claims_workflow/runner.py` to wait for `b2clogin.com` redirect, run `_vault_autofill(page, "scripts.tab")`, and handle post-login JWT retry (matching `TabNotes`).
+  - Added `test_parse_tab_plan_note_vsp_55_rule_alt_name_and_non_vsp_guard` in `Claims/tests/test_io_rules_and_formatter.py` (`36/36` unit & Playwright DOM tests passing, zero warnings). Completed live `--mode file` runs (`36` filed on Dec 22; `5` filed on Dec 23).
 - **Headless `TabNotes` login wait, `BCBS` routing & VCP submit hardening (`TabNotes/`, `Assignment/`):**
   - `TabNotes/tab_notes/runner.py`: added post-autofill B2C redirect/schedule poll loop (up to 45s, 500ms interval) in `ensure_signed_in()` so headless EyeMed -> TAB note writes no longer stall on `signin_stalled`; verified live headless `--dry-run-live` (`exit 0`, `<10s`).
   - `Assignment/assignment_verifier/parsers.py`: added `"bluecross"` and `"blueshield"` to `classify_carrier()` so non-FEP/non-Blue-View BCBS variants route to `no_portal` (`verify_by_phone`) instead of VCP dropdown timeout; verified live `--read-only-submitted`.

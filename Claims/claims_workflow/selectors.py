@@ -188,8 +188,14 @@ class ClaimsPortalSelectors:
     rev_invoice_balance_after: str = "#rev-invoice-balance"
     rev_payment_history_tab: str = "#rev-payment-history"
 
-    # TAB / Total Recall (§1.2)
-    tab_home_ready_selector: str = "#tab-schedule"
+    # TAB / Total Recall (§1.2, read-only fallback)
+    tab_home_ready_selector: str = "input[name='appDate'], #tab-schedule"
+    tab_date_input_selector: str = "input[name='appDate']"
+    tab_date_go_btn: str = "input[type='button'][value='go']"
+    tab_update_form_selector: str = "form[name='scheduleForm'][action*='appt/edit']"
+    tab_birth_date_selector: str = "input[name='birthDate']"
+    tab_notes_textarea_selector: str = "textarea[name='notes']"
+    tab_reason_textarea_selector: str = "textarea[name='reason']"
     tab_jwt_error_text: str = "Failed to validate data received"
     tab_back_to_home_selector: str = "a:has-text('< Back To Home'), button:has-text('Back To Home')"
     tab_in_use_text: str = "in use"

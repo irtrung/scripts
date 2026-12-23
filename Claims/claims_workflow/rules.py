@@ -190,7 +190,7 @@ def build_filing_payload(
     if source.benefits_unclear:
         flags.append("needs_assignment_group_search")
 
-    # DOB must come from VCP detail page (or VCP-sourced extract), never TAB/Rev alone (§1.8, §2.2)
+    # DOB from VCP detail page (preferred); live TAB fallback sets vcp_detail.dob directly
     dob = vcp_detail.dob if (vcp_detail and vcp_detail.dob) else None
     if dob is None and extract and extract.dob and extract.dob_source == "vcp":
         dob = extract.dob
@@ -389,6 +389,119 @@ def find_extract_no_shows(
         if not has_inv:
             no_shows.append(row)
     return no_shows
+
+
+VSP_EXAM_GROUP_MAP: dict[tuple[int, int], tuple[str, str]] = {
+    (50, 0): ("1840183", "VSP EXAM $50 ALLOW $0 CPY TARGET"),
+    (45, 0): ("1840325", "VSP EXAM $45 ALLOW $0 CPY TARGET"),
+    (50, 5): ("1840186", "VSP EXAM $50 ALLOW $5 CPY TARGET"),
+    (45, 10): ("1840328", "VSP EXAM $45 ALLOW $10 CPY TARGET"),
+    (50, 10): ("1840189", "VSP EXAM $50 ALLOW $10 CPY TARGET"),
+    (55, 10): ("1840327", "VSP EXAM $55 ALLOW $10 CPY TARGET"),
+    (45, 15): ("1840330", "VSP EXAM $45 ALLOW $15 CPY TARGET"),
+    (40, 20): ("1840256", "VSP EXAM $40 ALLOW $20 CPY TARGET"),
+    (50, 20): ("1840198", "VSP EXAM $50 ALLOW $20 CPY TARGET"),
+    (45, 25): ("1840181", "VSP EXAM $45 ALLOW $25 CPY TARGET"),
+    (50, 25): ("1840207", "VSP EXAM $50 ALLOW $25 CPY TARGET"),
+}
+
+
+def parse_tab_plan_note(
+    note_text: str,
+    *,
+    patient_name: str,
+    dos: date,
+    dob: date | None = None,
+    carrier_hint: str = "",
+) -> dict[str, Any]:
+    """Parse read-only TAB appointment notes as a fallback when VCP is missing/ineligible.
+
+    Returns {"vcp_alt_name": str, "dob": date | None, "extract_row": FilingExtractRow | None}.
+    Never invents Auth "1" for non-VSP carriers.
+    """
+    text = " ".join((note_text or "").replace("\r", "\n").splitlines())
+    raw_text = note_text or ""
+
+    alt_match = re.search(r"VCP\s+name\s*:\s*([^\n.;]+)", raw_text, re.IGNORECASE)
+    vcp_alt_name = alt_match.group(1).strip() if alt_match else ""
+
+    id_match = re.search(r"\bID\s*[:=#]?\s*([A-Za-z0-9-]{4,})\b", text, re.IGNORECASE)
+    member_id = id_match.group(1).strip() if id_match else ""
+
+    auth_match = re.search(r"\bAuth\s*[:=#]?\s*([A-Za-z0-9-]{1,})\b", text, re.IGNORECASE)
+    auth = auth_match.group(1).strip() if auth_match else ""
+
+    sub_match = re.search(
+        r"\bPrimary\s+([A-Za-z][A-Za-z' ,.-]+?)(?=\s+\d{1,2}/\d{1,2}/\d{2,4}|\.|;|\n|$)",
+        raw_text,
+        re.IGNORECASE,
+    )
+    subscriber_name = sub_match.group(1).strip(" ,.") if sub_match else ""
+    is_dependent = bool(subscriber_name and not names_match(subscriber_name, patient_name))
+
+    combined_carrier = f"{text} {carrier_hint}".lower()
+    is_vsp = "vsp" in combined_carrier
+
+    extract_row: FilingExtractRow | None = None
+    if is_vsp:
+        copay_val: int | None = None
+        m_e = re.search(r"\bE(\d{1,3})\b", text, re.IGNORECASE)
+        if m_e:
+            copay_val = int(m_e.group(1))
+        else:
+            m_cpy = re.search(r"\$(\d{1,3})\s*(?:exam\s*)?copay\b", text, re.IGNORECASE)
+            if m_cpy:
+                copay_val = int(m_cpy.group(1))
+        if copay_val is not None:
+            allow = 55 - copay_val
+            if (allow, copay_val) == (55, 0):
+                allow = 50
+            mapped = VSP_EXAM_GROUP_MAP.get((allow, copay_val))
+            if mapped is not None:
+                plan_id, plan_name = mapped
+                benefits_unclear = False
+            else:
+                plan_id = ""
+                plan_name = f"VSP EXAM ${allow} ALLOW ${copay_val} CPY TARGET"
+                benefits_unclear = True
+            extract_row = FilingExtractRow(
+                patient_name=patient_name,
+                dos=dos,
+                carrier="VSP",
+                plan_name=plan_name,
+                plan_id=plan_id,
+                member_id=member_id,
+                auth="1",
+                dob=dob,
+                dob_source="tab" if dob is not None else "",
+                subscriber_name=subscriber_name,
+                is_dependent=is_dependent,
+                vcp_eligible=True,
+                benefits_unclear=benefits_unclear,
+            )
+    elif member_id and auth:
+        carrier_label = (carrier_hint or "").strip() or "Assignment"
+        extract_row = FilingExtractRow(
+            patient_name=patient_name,
+            dos=dos,
+            carrier=carrier_label,
+            plan_name=carrier_label,
+            plan_id="",
+            member_id=member_id,
+            auth=auth,
+            dob=dob,
+            dob_source="tab" if dob is not None else "",
+            subscriber_name=subscriber_name,
+            is_dependent=is_dependent,
+            vcp_eligible=True,
+            benefits_unclear=True,
+        )
+
+    return {
+        "vcp_alt_name": vcp_alt_name,
+        "dob": dob,
+        "extract_row": extract_row,
+    }
 
 
 def _normalize_payment_payer(raw_payer: str, default_payer: str = "Eyemed") -> str:

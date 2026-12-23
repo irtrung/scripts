@@ -47,6 +47,7 @@ from .rules import (
     is_assignment_claim_overdue,
     is_dummy_test_data,
     match_ignore_list,
+    parse_tab_plan_note,
     select_rev_invoice_for_auth,
 )
 from .run_logger import RunLogger
@@ -121,6 +122,10 @@ class ClaimsBackend(Protocol):
     def ensure_tab_signed_in(self, *, is_retry: bool = False) -> dict[str, Any]: ...
 
     def close_tab_session(self) -> None: ...
+
+    def lookup_tab_plan_detail(
+        self, patient_name: str, dos: date, carrier_hint: str = ""
+    ) -> dict[str, Any] | None: ...
 
     def search_eyemed_submitted_and_pending(
         self, patient_name: str, dos: date
@@ -841,6 +846,73 @@ class ClaimsWorkflowRunner:
                 )
             else:
                 vcp_detail = extract_row
+
+            if (
+                hasattr(self.backend, "lookup_tab_plan_detail")
+                and (
+                    vcp_detail is None
+                    or not vcp_detail.vcp_eligible
+                    or vcp_detail.dob is None
+                )
+            ):
+                try:
+                    self.ensure_tab_ready_with_cooldown()
+                    tab_info = self.backend.lookup_tab_plan_detail(
+                        inv.patient_name, inv.dos, inv.payer
+                    )
+                except TabStallError as exc:
+                    self.logger.log_event(
+                        "tab_fallback_skipped_stall",
+                        patient=inv.patient_name,
+                        dos=inv.dos.isoformat(),
+                        error=str(exc),
+                    )
+                    tab_info = None
+
+                if tab_info:
+                    alt_name = str(tab_info.get("vcp_alt_name") or "").strip()
+                    if alt_name and (vcp_detail is None or not vcp_detail.vcp_eligible):
+                        self.ensure_vcp_ready()
+                        requery = self.backend.lookup_vcp_detail(
+                            alt_name,
+                            inv.dos,
+                            extract_row.member_id if extract_row else "",
+                        )
+                        self.logger.log_event(
+                            "tab_vcp_alt_name_requery",
+                            patient=inv.patient_name,
+                            alt_name=alt_name,
+                            found=bool(requery and requery.vcp_eligible),
+                        )
+                        if requery is not None:
+                            vcp_detail = requery
+
+                    if (
+                        (vcp_detail is None or not vcp_detail.vcp_eligible)
+                        and tab_info.get("extract_row") is not None
+                    ):
+                        vcp_detail = tab_info["extract_row"]
+                        self.logger.log_event(
+                            "tab_plan_fallback_used",
+                            patient=inv.patient_name,
+                            dos=inv.dos.isoformat(),
+                            plan_name=vcp_detail.plan_name,
+                            plan_id=vcp_detail.plan_id,
+                        )
+
+                    if (
+                        vcp_detail is not None
+                        and vcp_detail.vcp_eligible
+                        and vcp_detail.dob is None
+                        and tab_info.get("dob") is not None
+                    ):
+                        vcp_detail.dob = tab_info["dob"]
+                        vcp_detail.dob_source = "tab"
+                        self.logger.log_event(
+                            "tab_dob_fallback_used",
+                            patient=inv.patient_name,
+                            dos=inv.dos.isoformat(),
+                        )
 
             if vcp_detail and vcp_detail.benefits_unclear and vcp_detail.plan_name:
                 group_info = self.backend.lookup_assignment_group_search(vcp_detail.plan_name)
@@ -1785,21 +1857,56 @@ class PlaywrightClaimsBackend:
             self._tab_page = self._context.new_page()
         page = self._tab_page
         page.goto(self.selectors.tab_url, wait_until="domcontentloaded")
-        body_text = page.locator("body").inner_text()
+
+        # Wait up to 5s for schedule ready, password form, or b2clogin redirect
+        init_deadline = time.monotonic() + 5.0
+        while time.monotonic() < init_deadline:
+            if page.locator(self.selectors.tab_home_ready_selector).count() > 0:
+                break
+            if page.locator("input[type='password']").count() > 0:
+                break
+            if "b2clogin.com" in (page.url or "").lower():
+                break
+            time.sleep(0.5)
+
+        on_b2c = "b2clogin.com" in (page.url or "").lower()
+        has_pw = page.locator("input[type='password']").count() > 0
+        if on_b2c or has_pw:
+            if on_b2c and not has_pw:
+                pw_deadline = time.monotonic() + 8.0
+                while time.monotonic() < pw_deadline:
+                    if page.locator("input[type='password']").count() > 0:
+                        has_pw = True
+                        break
+                    if page.locator(self.selectors.tab_home_ready_selector).count() > 0:
+                        break
+                    time.sleep(0.5)
+            if has_pw or "b2clogin.com" in (page.url or "").lower():
+                _vault_autofill(page, "scripts.tab")
+            redir_deadline = time.monotonic() + 30.0
+            while time.monotonic() < redir_deadline:
+                if page.locator(self.selectors.tab_home_ready_selector).count() > 0:
+                    break
+                cur_body = page.locator("body").inner_text() if page.locator("body").count() else ""
+                if self.selectors.tab_jwt_error_text in cur_body:
+                    break
+                if "b2clogin.com" not in (page.url or "").lower() and page.locator("input[type='password']").count() == 0:
+                    break
+                time.sleep(0.5)
+
+        body_text = page.locator("body").inner_text() if page.locator("body").count() else ""
         if self.selectors.tab_jwt_error_text in body_text:
             back_btn = page.locator(self.selectors.tab_back_to_home_selector)
             if back_btn.count() > 0:
                 back_btn.first.click()
                 page.wait_for_load_state("domcontentloaded")
-                body_text = page.locator("body").inner_text()
-        if self.selectors.tab_in_use_text in body_text.lower():
+                body_text = page.locator("body").inner_text() if page.locator("body").count() else ""
+        if self.selectors.tab_in_use_text in body_text.lower() and "schedule" not in body_text.lower():
             raise TabStallError("TAB reports site is in use")
-        if page.locator("input[type='password']").count() > 0:
-            _vault_autofill(page, "scripts.tab")
         try:
             page.wait_for_selector(
                 self.selectors.tab_home_ready_selector,
-                timeout=self.manual_signin_timeout_ms,
+                timeout=30_000,
             )
         except Exception as exc:
             raise TabStallError("TAB sign-in stalled or failed") from exc
@@ -1809,6 +1916,115 @@ class PlaywrightClaimsBackend:
         if self._tab_page is not None:
             self._tab_page.close()
             self._tab_page = None
+
+    def lookup_tab_plan_detail(
+        self, patient_name: str, dos: date, carrier_hint: str = ""
+    ) -> dict[str, Any] | None:
+        """Strictly read-only TAB fallback lookup for DOB and plan notes (never clicks finished/save)."""
+        page = self._tab_page
+        s = self.selectors
+        if page is None:
+            return None
+        try:
+            date_input = page.locator(s.tab_date_input_selector)
+            if date_input.count() > 0:
+                date_input.first.fill(dos.strftime("%m/%d/%Y"))
+                go_btn = page.locator(s.tab_date_go_btn)
+                if go_btn.count() > 0:
+                    go_btn.first.click()
+                    page.wait_for_load_state("domcontentloaded")
+                    time.sleep(0.5)
+
+            links = page.evaluate(
+                """() => {
+                    const out = [];
+                    const apptAnchors = document.querySelectorAll("a[href^=\\"javascript:edit('a',\\"]");
+                    const anchors = apptAnchors.length > 0 ? apptAnchors : document.querySelectorAll('table a');
+                    for (let i = 0; i < anchors.length; i++) {
+                        const a = anchors[i];
+                        const txt = (a.innerText || '').trim().replace(/\\s+/g, ' ');
+                        if (!txt) continue;
+                        out.push({idx: i, text: txt, isAppt: apptAnchors.length > 0});
+                    }
+                    return out;
+                }"""
+            )
+            matched_idx: int | None = None
+            use_appt_sel = bool(links and links[0].get("isAppt"))
+            for item in links:
+                cleaned = re.sub(
+                    r"^(?:(?:NP|EP|CL|EE|FU|MED|OPT)\b[\s/\-]*)+",
+                    "",
+                    str(item["text"]),
+                    flags=re.IGNORECASE,
+                )
+                cleaned = re.sub(
+                    r"\s+(?:NP|EP|CL|EE|FU|MED|OPT)\b.*$",
+                    "",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                )
+                cleaned = re.sub(
+                    r"[\s/\-]+(?:EEX|EX|E|C)$",
+                    "",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                ).strip()
+                if names_match(patient_name, cleaned):
+                    matched_idx = int(item["idx"])
+                    break
+            if matched_idx is None:
+                print(
+                    f"[tab-fallback] no matching appointment link for {patient_name!r} "
+                    f"on {dos.isoformat()} (scanned {len(links)} links)",
+                    flush=True,
+                )
+                return None
+
+            sel_to_click = "a[href^=\"javascript:edit('a',\"]" if use_appt_sel else "table a"
+            page.locator(sel_to_click).nth(matched_idx).click()
+            page.wait_for_selector(s.tab_update_form_selector, timeout=10_000)
+
+            dob_raw = ""
+            if page.locator(s.tab_birth_date_selector).count() > 0:
+                dob_raw = page.locator(s.tab_birth_date_selector).first.input_value().strip()
+            dob = parse_flexible_date(dob_raw) if dob_raw else None
+
+            notes_text = ""
+            if page.locator(s.tab_notes_textarea_selector).count() > 0:
+                notes_text = page.locator(s.tab_notes_textarea_selector).first.input_value()
+            reason_text = ""
+            if page.locator(s.tab_reason_textarea_selector).count() > 0:
+                reason_text = page.locator(s.tab_reason_textarea_selector).first.input_value()
+            combined = "\n".join(p for p in (notes_text, reason_text) if p and p.strip())
+
+            # Return to schedule cleanly WITHOUT clicking finished/save
+            page.goto(s.tab_url, wait_until="domcontentloaded")
+            parsed = parse_tab_plan_note(
+                combined,
+                patient_name=patient_name,
+                dos=dos,
+                dob=dob,
+                carrier_hint=carrier_hint,
+            )
+            print(
+                f"[tab-fallback] matched {patient_name!r} ({dos.isoformat()}): "
+                f"has_dob={dob is not None}, alt_name={bool(parsed.get('vcp_alt_name'))}, "
+                f"has_plan={parsed.get('extract_row') is not None}",
+                flush=True,
+            )
+            return parsed
+        except Exception as exc:
+            print(
+                f"[tab-fallback] error for {patient_name!r} ({dos.isoformat()}): "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            try:
+                page.goto(s.tab_url, wait_until="domcontentloaded")
+            except Exception:
+                pass
+            return None
 
     @staticmethod
     def _split_full_name(full_name: str) -> tuple[str, str]:
