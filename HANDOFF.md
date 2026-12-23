@@ -4,6 +4,11 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-23)
+- **Headless `TabNotes` login wait, `BCBS` routing & VCP submit hardening (`TabNotes/`, `Assignment/`):**
+  - `TabNotes/tab_notes/runner.py`: added post-autofill B2C redirect/schedule poll loop (up to 45s, 500ms interval) in `ensure_signed_in()` so headless EyeMed -> TAB note writes no longer stall on `signin_stalled`; verified live headless `--dry-run-live` (`exit 0`, `<10s`).
+  - `Assignment/assignment_verifier/parsers.py`: added `"bluecross"` and `"blueshield"` to `classify_carrier()` so non-FEP/non-Blue-View BCBS variants route to `no_portal` (`verify_by_phone`) instead of VCP dropdown timeout; verified live `--read-only-submitted`.
+  - `Assignment/assignment_verifier/runner.py`: defaulted missing dependent `subscriber_dob` to `"01/01/1900"` in `#SDateOfBirth` and added pre-submit visible-empty name re-fill guard (`#memberLastName`, `#SLastName`, subscriber first name) for carrier-change JS resets; verified live headless VSP dependent submission (`Completed` / `eligible`).
+  - Added synthetic tests in `Assignment/tests/test_formatter_and_parsers.py` and `Assignment/tests/test_runner_and_playwright_dom.py`; verified `Assignment/` (`48/48` OK) and `TabNotes/` (`39/39` OK).
 - **Headless `TabNotes` cookie reuse & EyeMed `"Member not found."` fix (`TabNotes/`, `Eyemed/`):**
   - Updated `TabNotes/run_tab_notes.py`: added `--storage-state-file` (defaulting to root `playwright_state.json`, refreshed every 10 minutes by `schedule_watcher.py`) and `_restore_session_cookies()` so headless `TabNotes` stays signed into TAB automatically instead of stalling at manual sign-in.
   - Updated `Eyemed/eyemed_verifier/selectors.py` and `Eyemed/eyemed_verifier/runner.py`: added `:text('Member not found')` / `:text('No active members were found')` to `results_container_selector` and `no_results_selector` (and matching phrases in `_collect_search_rows()`) so non-EyeMed patients return clean `not_found` / `out_of_scope` instead of timing out as `portal_error`.

@@ -201,11 +201,41 @@ class PlaywrightTabBackend:
             and self.page.locator(self.sel.login_form_selector).count() > 0
         )
         if (on_b2c or has_login) and _vault_autofill(self.page, "scripts.tab"):
-            on_b2c = self.sel.b2c_host_fragment in (self.page.url or "").lower()
-            has_login = bool(
-                self.sel.login_form_selector
-                and self.page.locator(self.sel.login_form_selector).count() > 0
-            )
+            # Wait for B2C redirect / schedule load after vault autofill before pausing
+            deadline = time.monotonic() + min(self.slow_signin_timeout_ms / 1000.0, 45.0)
+            while time.monotonic() < deadline:
+                on_b2c = self.sel.b2c_host_fragment in (self.page.url or "").lower()
+                has_login = bool(
+                    self.sel.login_form_selector
+                    and self.page.locator(self.sel.login_form_selector).count() > 0
+                )
+                if not on_b2c and not has_login:
+                    break
+                if self.sel.schedule_container_selector:
+                    sched_loc = self.page.locator(self.sel.schedule_container_selector)
+                    if sched_loc.count() > 0 and sched_loc.first.is_visible():
+                        on_b2c = False
+                        has_login = False
+                        break
+                cur_body = (
+                    self.page.locator("body").inner_text()
+                    if self.page.locator("body").count()
+                    else ""
+                )
+                if (
+                    self.sel.jwt_error_text.lower() in cur_body.lower()
+                    or self.sel.jwt_token_invalid_text.lower() in cur_body.lower()
+                ):
+                    on_b2c = False
+                    has_login = False
+                    break
+                self.page.wait_for_timeout(500)
+            else:
+                on_b2c = self.sel.b2c_host_fragment in (self.page.url or "").lower()
+                has_login = bool(
+                    self.sel.login_form_selector
+                    and self.page.locator(self.sel.login_form_selector).count() > 0
+                )
         if on_b2c or has_login:
             self.pause_callback(
                 "PAUSE POINT 1 — Complete Total Recall (sjdoc) sign-in in the browser "

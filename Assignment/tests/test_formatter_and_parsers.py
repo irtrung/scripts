@@ -395,7 +395,7 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
 
     def test_cigna_bcbs_no_portal_and_eyemed_humana_out_of_scope(self) -> None:
         """§0, §1.3, §3.9: Non-FEP/non-Blue-View BCBS -> no_portal; Cigna/Aetna/EyeMed/Humana/Blue View -> out_of_scope."""
-        for carrier_nm in ("BCBS", "Blue Cross Blue Shield"):
+        for carrier_nm in ("BCBS", "Blue Cross Blue Shield", "BlueCross BlueShield"):
             p = PatientInput(first_name="Sam", last_name="Patel", dob=date(1984, 2, 19), carrier=carrier_nm)
             res = evaluate_verification(p, [], verification_date=VERIF_DATE)
             self.assertEqual(res.status, "no_portal")

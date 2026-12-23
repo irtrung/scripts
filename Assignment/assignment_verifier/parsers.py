@@ -171,7 +171,7 @@ def classify_carrier(
         )
 
     # §1.3 & §3.9 Non-FEP, non-Blue-View BCBS has no portal -> status: no_portal, flag: verify_by_phone
-    if any(k in low for k in ("bcbs", "blue cross", "blue shield")):
+    if any(k in low for k in ("bcbs", "blue cross", "blue shield", "bluecross", "blueshield")):
         return CarrierRouting(
             route="no_portal",
             canonical_carrier="BCBS",

@@ -1413,6 +1413,87 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
             self.assertEqual(ef_res.exam_copay, 10)
             self.assertEqual(open_tabs, 1)  # Popup tab was closed cleanly!
 
+    def test_playwright_dependent_without_subscriber_dob_defaults_to_1900_and_refills_names(self) -> None:
+        """Dependent missing subscriber_dob submits 01/01/1900 to #SDateOfBirth and keeps last name populated."""
+        from dataclasses import replace
+        from playwright.sync_api import sync_playwright
+        from assignment_verifier.selectors import DEFAULT_VCP_SELECTORS
+
+        html = """<!doctype html><html><body>
+  <header>TARGET OPTICAL - 9669</header>
+  <a href="/luxvisioncare/membersearch.emvc">Home</a>
+  <select id="carrierCombo">
+    <option value="">Select</option>
+    <option value="1">VSP (TARGET OPTICAL)</option>
+  </select>
+  <input id="sameascustomerno" type="radio" name="same" value="N">
+  <input id="sameascustomeryes" type="radio" name="same" value="Y">
+  <input id="memberFirstName" type="text">
+  <input id="memberLastName" type="text">
+  <input id="memberDob" type="text">
+  <input id="insurance" type="text">
+  <input id="lastSsn" type="text">
+  <input name="subscriberFirstName" type="text">
+  <input id="SLastName" type="text">
+  <input id="SDateOfBirth" type="text">
+  <input id="Employer" type="text">
+  <button id="submitRequest" type="button">Submit</button>
+  <div id="result"></div>
+  <script>
+    document.getElementById('submitRequest').addEventListener('click', () => {
+      const sdob = document.getElementById('SDateOfBirth').value;
+      const mln = document.getElementById('memberLastName').value;
+      if (!sdob) {
+        document.getElementById('result').textContent = 'Date of Birth must be a valid date.';
+        return;
+      }
+      if (!mln) {
+        document.getElementById('result').textContent = 'Last Name must be populated when submitting a request.';
+        return;
+      }
+      document.getElementById('result').textContent = 'OK|' + sdob + '|' + mln;
+      window.__submitted = sdob + '|' + mln;
+    });
+  </script>
+</body></html>"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "vcp_dep_dob.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(
+                DEFAULT_VCP_SELECTORS,
+                confirmed_on_live_run=True,
+                start_url=html_path.as_uri(),
+                new_request_nav_selector="",
+                submitted_requests_nav_selector="",
+            )
+            payload = VcpSubmissionPayload(
+                vcp_carrier_option="VSP (TARGET OPTICAL)",
+                canonical_carrier="VSP",
+                patient_first_name="Jordan",
+                patient_last_name="Taylor",
+                patient_dob=date(2015, 5, 10),
+                member_id_or_last4="4321",
+                id_source_field="member_id",
+                is_dependent=True,
+                subscriber_first_name="Casey",
+                subscriber_last_name="Taylor",
+                subscriber_dob=None,
+                subscriber_employer="Unknown",
+                span_start=date(2026, 12, 16),
+                span_end=date(2026, 12, 22),
+            )
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True)
+                page = browser.new_page()
+                try:
+                    page.goto(html_path.as_uri(), wait_until="domcontentloaded")
+                    backend = PlaywrightVcpBackend(page, selectors=sel)
+                    backend.submit_search(payload)
+                    submitted = page.evaluate("() => window.__submitted || ''")
+                finally:
+                    browser.close()
+        self.assertEqual(submitted, "01/01/1900|Taylor")
+
     def test_playwright_submitted_date_filter_fetches_older_six_day_rows(self) -> None:
         """Read-only Submitted Requests filters by the batch's 6-day appointment window (not just last 2 days)."""
         from dataclasses import replace

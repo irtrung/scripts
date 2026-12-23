@@ -1467,7 +1467,7 @@ class PlaywrightVcpBackend:
             )
             self._fill_if_present(
                 self.selectors.subscriber_dob_selector,
-                payload.subscriber_dob.strftime("%m/%d/%Y") if payload.subscriber_dob else "",
+                payload.subscriber_dob.strftime("%m/%d/%Y") if payload.subscriber_dob else "01/01/1900",
             )
             dep_ssn = payload.ssn_last4 or (
                 payload.member_id_or_last4
@@ -1484,6 +1484,25 @@ class PlaywrightVcpBackend:
         self._fill_if_present(
             self.selectors.date_span_end_selector, payload.span_end.strftime("%m/%d/%Y")
         )
+
+        # Guard against carrier-change JS clearing visible name inputs before submit (e.g. Spectera)
+        def _refill_if_visible_empty(selector: str, value: str) -> None:
+            if not selector or not value:
+                return
+            loc = self._find_locator(selector)
+            for i in range(loc.count()):
+                el = loc.nth(i)
+                try:
+                    if el.is_visible() and el.is_enabled() and el.is_editable():
+                        if not (el.input_value() or "").strip():
+                            el.fill(value)
+                except Exception:
+                    continue
+
+        _refill_if_visible_empty(self.selectors.patient_last_name_selector, payload.patient_last_name)
+        if not payload.is_dependent:
+            _refill_if_visible_empty(self.selectors.subscriber_first_name_selector, payload.patient_first_name)
+            _refill_if_visible_empty(self.selectors.subscriber_last_name_selector, payload.patient_last_name)
 
         self._find_locator(self.selectors.submit_request_selector).first.click()
         popup_pairs = (
