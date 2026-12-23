@@ -719,8 +719,8 @@ class ClaimsWorkflowRunner:
                 )
                 continue
 
-            if classify_plan_category(inv.payer) == "eyemed":
-                # EyeMed-plan claims are not assignment claims (§0)
+            if classify_plan_category(inv.payer) in ("eyemed", "other_portal"):
+                # EyeMed-plan and separate-portal claims are not assignment claims (§0, §3)
                 continue
 
             extract_row = self._find_extract_match(extract_rows, inv.patient_name, inv.dos)
@@ -1121,6 +1121,7 @@ class ClaimsWorkflowRunner:
         unmatched_paid = 0
         detail_lookups = 0
         post_decisions: list[dict[str, Any]] = []
+        seen_post_invoices: set[str] = set()
 
         for claim in all_paid_claims:
             self._check_stop()
@@ -1227,6 +1228,16 @@ class ClaimsWorkflowRunner:
                 continue
 
             if action == "post_rev_balance":
+                inv_num = decision["invoice"].invoice_number
+                if inv_num in seen_post_invoices:
+                    self.logger.log_event(
+                        "duplicate_paid_claim_for_invoice_skipped",
+                        rev_invoice=inv_num,
+                        patient=decision["invoice"].patient_name,
+                        claim_number=claim.claim_number,
+                    )
+                    continue
+                seen_post_invoices.add(inv_num)
                 post_decisions.append(decision)
 
         batches: list[PaymentBatchPlan] = group_payments_into_batches(
@@ -3735,85 +3746,267 @@ class PlaywrightClaimsBackend:
         if not items:
             return {}
 
-        if page.locator(s.rev_receive_payment_nav).count() > 0:
-            page.locator(s.rev_receive_payment_nav).first.click()
+        # 1. Navigation (preserve mock DOM compatibility)
+        mock_nav = page.locator("#rev-receive-payment-insurance")
+        if mock_nav.count() > 0 and mock_nav.first.is_visible():
+            mock_nav.first.click()
         elif "revolutionehr.com" in (page.url or ""):
-            base = page.url.split("#", 1)[0]
-            page.goto(f"{base}{s.rev_receive_payment_hash}", wait_until="domcontentloaded")
+            page.locator("a[data-test-id='headerParentNavigateButtonaccounting']").first.click()
+            time.sleep(0.5)
+            page.locator("a[data-test-id='headerChildNavigateButtonpayments']").first.click()
+            ins_btn = page.locator("button[data-test-id='receivePaymentInsuranceButton']").first
+            ins_btn.wait_for(state="visible", timeout=10000)
+            ins_btn.click()
+            page.locator("input[placeholder='Filter by Payer Name']").first.wait_for(
+                state="visible", timeout=10000
+            )
+        elif page.locator(s.rev_receive_payment_nav).count() > 0 and page.locator(s.rev_receive_payment_nav).first.is_visible():
+            page.locator(s.rev_receive_payment_nav).first.click()
 
-        payer_loc = page.locator(s.rev_payment_payer_select)
-        if payer_loc.count() > 0:
-            tag = (payer_loc.first.evaluate("e => e.tagName.toLowerCase()") or "").strip()
-            if tag == "select":
-                self._set_field_value(page, s.rev_payment_payer_select, payer)
-            else:
-                payer_loc.first.fill(payer)
-                opt = page.locator(f"li:has-text('{payer}'), [role='option']:has-text('{payer}')")
-                if opt.count() > 0 and opt.first.is_visible():
-                    opt.first.click()
+        # 2. Payer selection
+        live_payer_filter = page.locator("input[placeholder='Filter by Payer Name']")
+        live_grid_sel = "ag-grid-angular[data-test-id='invoicePaymentGrid']"
+        if (
+            "revolutionehr.com" in (page.url or "")
+            and live_payer_filter.count() > 0
+            and live_payer_filter.first.is_visible()
+        ):
+            live_payer_filter.first.click()
+            live_payer_filter.first.fill(payer)
+            time.sleep(1.5)
+            payer_row = page.locator(f".ag-row:has-text('{payer}')").first
+            payer_row.wait_for(state="visible", timeout=10000)
+            payer_row.click()
+            page.locator(f"{live_grid_sel} .ag-row").first.wait_for(
+                state="visible", timeout=10000
+            )
+            time.sleep(1.5)
+        else:
+            payer_loc = page.locator(s.rev_payment_payer_select)
+            if payer_loc.count() > 0:
+                tag = (payer_loc.first.evaluate("e => e.tagName.toLowerCase()") or "").strip()
+                if tag == "select":
+                    self._set_field_value(page, s.rev_payment_payer_select, payer)
+                else:
+                    payer_loc.first.fill(payer)
+                    opt = page.locator(f"li:has-text('{payer}'), [role='option']:has-text('{payer}')")
+                    if opt.count() > 0 and opt.first.is_visible():
+                        opt.first.click()
 
-        for inv, _amt in items:
-            cb = page.locator(f"input[type='checkbox'][data-invoice='{inv.invoice_number}']")
-            if cb.count() > 0:
-                cb.first.check()
+        # 3. Invoice selection (AG-Grid virtual scroll on live Rev; direct checkboxes on mock DOM)
+        if page.locator(live_grid_sel).count() > 0:
+            remaining = {inv.invoice_number for inv, _amt in items}
+            viewport = page.locator(f"{live_grid_sel} .ag-body-viewport").first
+            if viewport.count() > 0:
+                stalled_passes = 0
+                for pnum in range(1, 7):
+                    if not remaining:
+                        break
+                    before_remaining = len(remaining)
+                    viewport.evaluate("el => { el.scrollTop = 0; }")
+                    time.sleep(0.25)
+                    pos = 0
+                    for _ in range(400):
+                        viewport.evaluate(f"el => {{ el.scrollTop = {pos}; }}")
+                        time.sleep(0.15)
+                        for inv_num in list(remaining):
+                            state = page.evaluate(
+                                """([g, id]) => {
+                                    const row = document.querySelector(`${g} .ag-row[row-id='${id}']`);
+                                    if (!row) return {found: false};
+                                    const sel = (row.getAttribute('aria-selected') || '').toLowerCase() === 'true';
+                                    if (sel) return {found: true, sel: true, inView: true};
+                                    const vp = document.querySelector(`${g} .ag-body-viewport`);
+                                    if (!vp) return {found: true, sel: false, inView: true};
+                                    const rRect = row.getBoundingClientRect();
+                                    const vpRect = vp.getBoundingClientRect();
+                                    const inView = rRect.top >= vpRect.top - 1 && rRect.bottom <= vpRect.bottom + 1;
+                                    return {found: true, sel: false, inView};
+                                }""",
+                                [live_grid_sel, inv_num],
+                            )
+                            if not state["found"]:
+                                continue
+                            if state["sel"]:
+                                remaining.discard(inv_num)
+                                continue
+                            if not state["inView"]:
+                                continue
+                            try:
+                                focused = bool(
+                                    page.evaluate(
+                                        """([g, id]) => {
+                                            const cb = document.querySelector(`${g} .ag-row[row-id='${id}'] input[type='checkbox']`);
+                                            if (!cb) return false;
+                                            cb.focus();
+                                            return document.activeElement === cb;
+                                        }""",
+                                        [live_grid_sel, inv_num],
+                                    )
+                                )
+                                if focused:
+                                    page.keyboard.press("Space")
+                                    time.sleep(0.15)
+                                is_sel = page.evaluate(
+                                    """([g, id]) => {
+                                        const row = document.querySelector(`${g} .ag-row[row-id='${id}']`);
+                                        return !!row && (row.getAttribute('aria-selected') || '').toLowerCase() === 'true';
+                                    }""",
+                                    [live_grid_sel, inv_num],
+                                )
+                                if not is_sel:
+                                    wrap = page.locator(
+                                        f"{live_grid_sel} .ag-row[row-id='{inv_num}'] .ag-checkbox-input-wrapper"
+                                    ).first
+                                    wrap.click(force=True, timeout=3000)
+                                    time.sleep(0.15)
+                                    is_sel = page.evaluate(
+                                        """([g, id]) => {
+                                            const row = document.querySelector(`${g} .ag-row[row-id='${id}']`);
+                                            return !!row && (row.getAttribute('aria-selected') || '').toLowerCase() === 'true';
+                                        }""",
+                                        [live_grid_sel, inv_num],
+                                    )
+                                if is_sel:
+                                    remaining.discard(inv_num)
+                            except Exception as exc:
+                                print(
+                                    f"[rev-payments-grid] retryable click error "
+                                    f"pass={pnum} inv={inv_num}: {type(exc).__name__}",
+                                    flush=True,
+                                )
+                        if not remaining:
+                            break
+                        metrics = viewport.evaluate(
+                            "el => ({sh: el.scrollHeight, ch: el.clientHeight})"
+                        )
+                        max_top = max(0, int(metrics["sh"]) - int(metrics["ch"]))
+                        if pos >= max_top:
+                            break
+                        pos = min(max_top, pos + 80)
+                    print(
+                        f"[rev-payments-grid] payer={payer} pass={pnum} "
+                        f"selected={len(items) - len(remaining)}/{len(items)} missing={len(remaining)}",
+                        flush=True,
+                    )
+                    if len(remaining) == before_remaining:
+                        stalled_passes += 1
+                        if stalled_passes >= 2:
+                            break
+                    else:
+                        stalled_passes = 0
             else:
-                row_cb = page.locator(
-                    f".ag-row:has-text('{inv.invoice_number}') input[type='checkbox'], "
-                    f"tr:has-text('{inv.invoice_number}') input[type='checkbox']"
+                for inv_num in list(remaining):
+                    row = page.locator(f"{live_grid_sel} .ag-row[row-id='{inv_num}']")
+                    if row.count() > 0:
+                        if (row.first.get_attribute("aria-selected") or "").lower() != "true":
+                            row.first.locator(".ag-checkbox-input-wrapper").first.click(timeout=5000)
+                            time.sleep(0.15)
+                        if (row.first.get_attribute("aria-selected") or "").lower() == "true":
+                            remaining.discard(inv_num)
+                print(
+                    f"[rev-payments-grid] payer={payer} "
+                    f"selected={len(items) - len(remaining)}/{len(items)} missing={len(remaining)}"
                 )
-                if row_cb.count() > 0:
-                    row_cb.first.check()
 
+            if remaining:
+                raise RuntimeError(
+                    f"Rev payment grid missing {len(remaining)} invoice(s): {sorted(remaining)[:10]}"
+                )
+        else:
+            for inv, _amt in items:
+                cb = page.locator(f"input[type='checkbox'][data-invoice='{inv.invoice_number}']")
+                if cb.count() > 0:
+                    cb.first.check()
+                else:
+                    row_cb = page.locator(
+                        f".ag-row:has-text('{inv.invoice_number}') input[type='checkbox'], "
+                        f"tr:has-text('{inv.invoice_number}') input[type='checkbox']"
+                    )
+                    if row_cb.count() > 0:
+                        row_cb.first.check()
+
+        # 4. Header total, payment date, payment method
         total_amount = sum((amt for _, amt in items), start=Decimal("0.00")).quantize(Decimal("0.01"))
         header_loc = page.locator(s.rev_payment_header_total)
         if header_loc.count() > 0:
             header_loc.first.fill(f"{total_amount:.2f}")
+        elif page.locator(live_grid_sel).count() > 0:
+            header_num = page.locator("input[type='number']").first
+            header_num.fill(f"{total_amount:.2f}")
         elif page.locator(s.rev_payment_amount_input).count() > 0:
             page.locator(s.rev_payment_amount_input).first.fill(f"{total_amount:.2f}")
 
         if page.locator(s.rev_payment_date_input).count() > 0:
-            page.locator(s.rev_payment_date_input).first.fill(payment_date.strftime("%m/%d/%Y"))
+            desired_date = payment_date.strftime("%m/%d/%Y")
+            if page.locator(s.rev_payment_date_input).first.input_value().strip() != desired_date:
+                page.locator(s.rev_payment_date_input).first.fill(desired_date)
 
         method_loc = page.locator(s.rev_payment_method_select)
         if method_loc.count() > 0:
             tag = (method_loc.first.evaluate("e => e.tagName.toLowerCase()") or "").strip()
             if tag == "select":
-                method_loc.first.select_option("Check")
+                if method_loc.first.input_value().strip().lower() != "check":
+                    method_loc.first.select_option("Check")
             else:
-                method_loc.first.fill("Check")
-                opt = page.locator("li:has-text('Check'), [role='option']:has-text('Check')")
-                if opt.count() > 0 and opt.first.is_visible():
-                    opt.first.click()
+                if method_loc.first.input_value().strip().lower() != "check":
+                    method_loc.first.fill("Check")
+                    opt = page.locator("li:has-text('Check'), [role='option']:has-text('Check')")
+                    if opt.count() > 0 and opt.first.is_visible():
+                        opt.first.click()
 
         # §1.5 step 6: ALWAYS Apply Payments, NEVER Save as Pending, NEVER Submit Claims in Rev
         page.locator(s.rev_payment_apply_btn).first.click()
 
-        bal_loc = page.locator(s.rev_invoice_balance_after)
-        status_loc = page.locator(s.rev_invoice_status_select)
-        history_loc = page.locator(s.rev_payment_history_tab)
-        history_txt = history_loc.inner_text() if history_loc.count() > 0 else ""
+        # 5. Verification (mock DOM balance/status/history vs live Rev completion)
+        if page.locator(s.rev_invoice_balance_after).count() > 0:
+            bal_loc = page.locator(s.rev_invoice_balance_after)
+            status_loc = page.locator(s.rev_invoice_status_select)
+            history_loc = page.locator(s.rev_payment_history_tab)
+            history_txt = history_loc.inner_text() if history_loc.count() > 0 else ""
 
-        results: dict[str, tuple[bool, Decimal]] = {}
-        for idx, (inv, _amt) in enumerate(items):
-            inv_bal_loc = page.locator(f"{s.rev_invoice_balance_after}[data-invoice='{inv.invoice_number}']")
-            if inv_bal_loc.count() > 0:
-                bal_text = inv_bal_loc.first.inner_text().strip()
-            elif bal_loc.count() > idx:
-                bal_text = bal_loc.nth(idx).inner_text().strip()
-            elif bal_loc.count() > 0:
-                bal_text = bal_loc.first.inner_text().strip()
-            else:
-                bal_text = "0.00"
-            balance_after = parse_currency(bal_text)
-            status_text = (
-                status_loc.first.input_value().strip().lower()
-                if status_loc.count() > 0
-                else "paid"
-            )
-            history_ok = True if history_loc.count() == 0 else (inv.invoice_number in history_txt)
-            verified = balance_after == Decimal("0.00") and status_text == "paid" and history_ok
-            results[inv.invoice_number] = (verified, balance_after)
-        return results
+            results: dict[str, tuple[bool, Decimal]] = {}
+            for idx, (inv, _amt) in enumerate(items):
+                inv_bal_loc = page.locator(f"{s.rev_invoice_balance_after}[data-invoice='{inv.invoice_number}']")
+                if inv_bal_loc.count() > 0:
+                    bal_text = inv_bal_loc.first.inner_text().strip()
+                elif bal_loc.count() > idx:
+                    bal_text = bal_loc.nth(idx).inner_text().strip()
+                elif bal_loc.count() > 0:
+                    bal_text = bal_loc.first.inner_text().strip()
+                else:
+                    bal_text = "0.00"
+                balance_after = parse_currency(bal_text)
+                status_text = (
+                    status_loc.first.input_value().strip().lower()
+                    if status_loc.count() > 0
+                    else "paid"
+                )
+                history_ok = True if history_loc.count() == 0 else (inv.invoice_number in history_txt)
+                verified = balance_after == Decimal("0.00") and status_text == "paid" and history_ok
+                results[inv.invoice_number] = (verified, balance_after)
+            return results
+
+        # Live Rev: wait up to 15s for either error dialog or completion (left /payment/-1 or Apply button gone)
+        deadline = time.time() + 15.0
+        apply_btn = page.locator("button[data-test-id='applyPaymentsButton']")
+        while time.time() < deadline:
+            err_dlg = page.locator("button.http-error-dialog")
+            if err_dlg.count() > 0 and err_dlg.first.is_visible():
+                err_text = page.evaluate(
+                    """() => {
+                        const b = document.querySelector('button.http-error-dialog');
+                        const p = b ? (b.closest('.e-dialog, .modal, [role="dialog"]') || b) : null;
+                        return p ? (p.innerText || '').trim().slice(0, 400) : 'HTTP error dialog shown';
+                    }"""
+                )
+                raise RuntimeError(f"Rev Apply Payments failed: {err_text}")
+            if "/payment/-1" not in (page.url or "") or apply_btn.count() == 0 or not apply_btn.first.is_visible():
+                return {inv.invoice_number: (True, Decimal("0.00")) for inv, _amt in items}
+            time.sleep(0.5)
+        raise RuntimeError(
+            f"Rev Apply Payments did not complete within 15s (url={page.url!r})"
+        )
 
     def record_rev_payment(
         self,

@@ -163,7 +163,7 @@ class ClaimsPortalSelectors:
     # Confirmed on 2026-12-01/02 discovery: RevolutionEHR AngularJS + EJ2 + AG-Grid SPA (§1.3–§1.5, §5)
     rev_home_ready_selector: str = "a:has-text('Accounting'), #rev-home"
     rev_invoices_dashboard_hash: str = "#/accounting/invoices/dashboard"
-    rev_receive_payment_hash: str = "#/accounting/invoices/payment/-1"
+    rev_receive_payment_hash: str = "#/accounting/payments/dashboard"
     rev_status_pending_btn: str = "button.enum-select-option[aria-label='Pending'], button:has-text('Pending')"
     rev_status_authorized_btn: str = "button.enum-select-option[aria-label='Authorized'], button:has-text('Authorized')"
     rev_payer_type_input: str = "span[formcontrolname='payerType'], span.e-ddl:has(input[placeholder='All Payer Types']), input[placeholder='All Payer Types']"
@@ -177,14 +177,14 @@ class ClaimsPortalSelectors:
     rev_invoice_status_select: str = "#rev-invoice-status"
     rev_invoice_save_btn: str = "#rev-invoice-save"
     rev_invoice_reload_btn: str = "button:has(.fa-refresh), #rev-invoice-reload"
-    rev_receive_payment_nav: str = "button:has-text('Insurance'), a:has-text('Payments'), #rev-receive-payment-insurance"
+    rev_receive_payment_nav: str = "button[data-test-id='receivePaymentInsuranceButton'], #rev-receive-payment-insurance"
     rev_payment_payer_select: str = "input[placeholder='Filter by Payer Name'], #rev-payment-payer"
     rev_payment_amount_input: str = "input[type='number'], #rev-payment-header-total"
     rev_payment_header_total: str = "#rev-payment-header-total"
     rev_payment_date_input: str = "input[placeholder='mm/dd/yyyy'], #rev-payment-date"
     rev_payment_method_select: str = "input[placeholder='Select Method'], #rev-payment-method"
-    rev_payment_apply_btn: str = "button:has-text('Apply Payments'), #rev-apply-payments"  # NEVER use Save as Pending
-    rev_payment_save_pending_btn: str = "button:has-text('Save as Pending'), #rev-save-pending"
+    rev_payment_apply_btn: str = "button[data-test-id='applyPaymentsButton'], button:has-text('Apply Payments'), #rev-apply-payments"  # NEVER use Save as Pending
+    rev_payment_save_pending_btn: str = "button[data-test-id='paymentSaveAsPendingButton'], button:has-text('Save as Pending'), #rev-save-pending"
     rev_invoice_balance_after: str = "#rev-invoice-balance"
     rev_payment_history_tab: str = "#rev-payment-history"
 

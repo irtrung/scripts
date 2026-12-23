@@ -24,6 +24,7 @@ _DETAIL_CHECK_PREFIXES = ("99",)
 _DETAIL_CHECK_CODES = {"92250", "92310", "92311", "92312", "92313", "CL", "CLFIT"}
 
 _EYEMED_CARRIERS = ("eyemed", "humana", "anthem blue view", "microsoft general")
+_OTHER_PORTAL_CARRIERS = ("always vision", "alwaysvision", "alwayscare")
 _ASSIGNMENT_CARRIERS = (
     "vsp",
     "spectera",
@@ -113,8 +114,10 @@ def match_ignore_list(
 
 
 def classify_plan_category(payer_or_plan: str, *, aetna_id_required: bool = False) -> str:
-    """Classify plan as 'eyemed', 'aetna', or 'assignment' (§0)."""
+    """Classify plan as 'eyemed', 'aetna', 'other_portal', or 'assignment' (§0)."""
     text = (payer_or_plan or "").strip().lower()
+    if any(tok in text for tok in _OTHER_PORTAL_CARRIERS):
+        return "other_portal"
     if "aetna" in text:
         return "aetna" if aetna_id_required else "eyemed"
     if any(tok in text for tok in _EYEMED_CARRIERS):
@@ -392,6 +395,8 @@ def _normalize_payment_payer(raw_payer: str, default_payer: str = "Eyemed") -> s
     cleaned = (raw_payer or "").strip()
     if not cleaned:
         return default_payer
+    if "aetna" in cleaned.lower():
+        return "Aetna"
     if classify_plan_category(cleaned) == "eyemed" or "eyemed" in cleaned.lower():
         return "Eyemed"
     return cleaned

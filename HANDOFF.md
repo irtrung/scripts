@@ -4,6 +4,11 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-22)
+- **Claims live payments recording, `Always Vision` skip & EOD automations (`Claims/`):**
+  - Added `Always Vision` (`Alwaysvision` / `AlwaysCare`) as an `"other_portal"` carrier in `Claims/claims_workflow/rules.py`, `runner.py`, and `SPEC.md` so EyeMed assignment filing skips it cleanly without calling VCP or EyeMed.
+  - Fixed RevolutionEHR live payment batching and posting in `Claims/claims_workflow/rules.py`, `selectors.py`, and `runner.py`: kept `Aetna` in its own payment batch (separate from `Eyemed` in Rev's payer picker), deduplicated `post_decisions` by Rev invoice number, wired real `Accounting -> Payments -> Insurance` navigation and payer-filter modal, implemented multi-pass `cb.focus()` + `Space` virtual-scroll AG-Grid selection (with `.ag-checkbox-input-wrapper` `force=True` fallback and fail-loud missing-invoice guard), and verified live `Apply Payments` completion.
+  - Verified `35/35` unit & Playwright mock-DOM tests passing (`Claims/tests/`, zero warnings) and completed a live `--mode payments --max-provider-location 0` run posting `70` invoices (`$3,168.00` total across `Eyemed` 68, `Davis` 1, `Aetna` 1; `0` errors).
+  - Created two **DISABLED** EOD scheduled automations on the Office PC (`EOD Claims Filing` at 7:00 PM Pacific and `EOD Claims Payments` at 7:20 PM Pacific on Mon/Thu/Fri/Sat).
 - **Assignment VCP `last_name_mismatch` handling (`Assignment/`):**
   - Updated `Assignment/assignment_verifier/formatter.py`, `Assignment/assignment_verifier/runner.py`, `Assignment/SPEC.md`, and `Assignment/tests/test_runner_and_playwright_dom.py` so `last_name_mismatch` no longer halts at `needs_review`, retains `last_name_mismatch` in `flags`, allows VSP Eyefinity fallback if VCP shows exam ineligible, and appends `VCP name: <VCP Name>.` (title-cased) to `appointment_note`.
   - Added synthetic unit test `test_last_name_mismatch_proceeds_and_records_vcp_name` and verified `47/47` tests passing (`Assignment/tests/`).
