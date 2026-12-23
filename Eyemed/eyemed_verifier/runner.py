@@ -953,6 +953,8 @@ class PlaywrightEyeMedBackend:
                 "no matching",
                 "no records found",
                 "no members found",
+                "member not found",
+                "no active members were found",
                 "0 results",
                 "no results found",
             )

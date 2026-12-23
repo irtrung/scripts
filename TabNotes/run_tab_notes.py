@@ -177,6 +177,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Supervised live-run mode: allows unconfirmed selectors and pauses before every save or DIF click.",
     )
     parser.add_argument(
+        "--storage-state-file",
+        default=os.environ.get(
+            "TOTAL_RECALL_STORAGE_STATE_FILE",
+            str(Path(__file__).resolve().parent.parent / "playwright_state.json"),
+        ),
+        help="Optional Playwright storage state JSON (e.g. root playwright_state.json) to restore cookies.",
+    )
+    parser.add_argument(
         "--profile-dir",
         default=str(Path(__file__).resolve().parent / "browser_state" / "tab_profile"),
         help="Persistent Chromium profile directory so TAB login/session persists across runs (git-ignored).",
@@ -209,6 +217,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _restore_session_cookies(context: object, storage_state_file: Path) -> int:
+    """Restore cookies from a Playwright storage-state JSON file (no-op if missing/unreadable)."""
+    if not storage_state_file.exists():
+        return 0
+    try:
+        data = json.loads(storage_state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"WARNING: Could not read storage state {storage_state_file}: {exc}",
+            file=sys.stderr,
+        )
+        return 0
+    cookies = data.get("cookies") if isinstance(data, dict) else None
+    if not isinstance(cookies, list) or not cookies:
+        return 0
+    context.add_cookies(cookies)  # type: ignore[attr-defined]
+    return len(cookies)
+
+
 def _run_live_once(
     patients: list[TabNoteInput],
     logger: RunLogger,
@@ -231,6 +258,8 @@ def _run_live_once(
                 user_data_dir=args.profile_dir,
                 headless=args.headless,
             )
+            if args.storage_state_file:
+                _restore_session_cookies(context, Path(args.storage_state_file))
             page = context.pages[0] if context.pages else context.new_page()
             closer = context
         try:

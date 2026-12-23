@@ -47,8 +47,8 @@ class PortalSelectors:
 
     # Confirmed §2.2 & §3.12: Search results state & rows
     loading_spinner_selector: str = ".spinner, .loading, [aria-busy='true']"
-    results_container_selector: str = "table.rows-table, h1:has-text('Member Details'), .alert, .error, .message"
-    no_results_selector: str = ".no-results, .empty, .dataTables_empty"
+    results_container_selector: str = "table.rows-table, h1:has-text('Member Details'), .alert, .error, .message, :text('Member not found'), :text('No active members were found')"
+    no_results_selector: str = ".no-results, .empty, .dataTables_empty, :text('Member not found'), :text('No active members were found')"
     result_row_selector: str = "table.rows-table tbody tr"
     row_first_name_selector: str = ""
     row_last_name_selector: str = ""

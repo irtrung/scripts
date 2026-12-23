@@ -1,7 +1,13 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-22
+- **Date:** 2026-12-23
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-23)
+- **Headless `TabNotes` cookie reuse & EyeMed `"Member not found."` fix (`TabNotes/`, `Eyemed/`):**
+  - Updated `TabNotes/run_tab_notes.py`: added `--storage-state-file` (defaulting to root `playwright_state.json`, refreshed every 10 minutes by `schedule_watcher.py`) and `_restore_session_cookies()` so headless `TabNotes` stays signed into TAB automatically instead of stalling at manual sign-in.
+  - Updated `Eyemed/eyemed_verifier/selectors.py` and `Eyemed/eyemed_verifier/runner.py`: added `:text('Member not found')` / `:text('No active members were found')` to `results_container_selector` and `no_results_selector` (and matching phrases in `_collect_search_rows()`) so non-EyeMed patients return clean `not_found` / `out_of_scope` instead of timing out as `portal_error`.
+  - Verified `Eyemed` (`30/30` OK), `TabNotes` (`39/39` OK), live headless `--dry-run-live`, and 2 live headless TAB note writes with `read_back_verified=True`.
 
 ## Completed (Office PC, 2026-12-22)
 - **Claims live payments recording, `Always Vision` skip & EOD automations (`Claims/`):**
