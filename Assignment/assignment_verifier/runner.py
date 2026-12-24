@@ -2451,11 +2451,10 @@ class PlaywrightEyefinityBackend:
                         r_fn = " ".join(parts[:-1])
                         r_ln = parts[-1]
             r_dob_txt = self._subtext(r, self.selectors.member_row_dob_selector)
-            r_dob = parse_date(r_dob_txt) if r_dob_txt else None
             if (
                 (not r_ln or _norm_last(r_ln) == _norm_last(request.patient_last_name))
                 and first_name_compatible(request.patient_first_name, r_fn)
-                and (r_dob is None or r_dob == request.patient_dob)
+                and self._dob_matches(r_dob_txt, request.patient_dob)
             ):
                 candidates.append(r)
 
@@ -2493,6 +2492,16 @@ class PlaywrightEyefinityBackend:
         else:
             chosen.click()
         self.page.wait_for_load_state("domcontentloaded")
+        cov_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 10.0)
+        link_sel = getattr(self.selectors, "vsp_plan_summary_link_selector", "")
+        while time.monotonic() < cov_deadline:
+            if "coverage-summary" in (self.page.url or "").lower():
+                break
+            if link_sel and self._any_visible(link_sel):
+                break
+            if self.selectors.exam_eligible_selector and self._any_visible(self.selectors.exam_eligible_selector):
+                break
+            time.sleep(0.2)
         return True
 
     def _extract_exam_copay_from_plan_summary_popup(self) -> int | float | None:
@@ -2501,7 +2510,9 @@ class PlaywrightEyefinityBackend:
         if not link_sel:
             return None
         link_loc = self.page.locator(link_sel)
-        if link_loc.count() == 0 or not link_loc.first.is_visible():
+        try:
+            link_loc.first.wait_for(state="visible", timeout=min(self.settle_timeout_ms, 5000))
+        except Exception:
             return None
 
         popup = None
@@ -2510,10 +2521,24 @@ class PlaywrightEyefinityBackend:
                 link_loc.first.click()
             popup = popup_info.value
             try:
-                popup.wait_for_load_state("domcontentloaded", timeout=self.settle_timeout_ms)
+                popup.wait_for_load_state("networkidle", timeout=self.settle_timeout_ms)
             except Exception:
-                pass
+                try:
+                    popup.wait_for_load_state("domcontentloaded", timeout=self.settle_timeout_ms)
+                except Exception:
+                    pass
             popup_text = popup.locator("body").inner_text()
+            if "$" not in popup_text:
+                acc = popup.locator("a.accordion-section-title:has-text('WellVision'), #accordion-title-1")
+                if acc.count() > 0 and acc.first.is_visible():
+                    try:
+                        acc.first.click()
+                        time.sleep(0.5)
+                        popup_text = popup.locator("body").inner_text()
+                    except Exception:
+                        pass
+            if "$" not in popup_text:
+                popup_text = popup.locator("body").text_content() or ""
         except Exception:
             return None
         finally:
@@ -2599,6 +2624,15 @@ class PlaywrightEyefinityBackend:
         search_btn.click()
         self.page.wait_for_load_state("domcontentloaded")
 
+        # Eyefinity is an Angular SPA: wait for search result rows or no-results banner to render
+        search_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 10.0)
+        while time.monotonic() < search_deadline:
+            if self.selectors.no_results_selector and self._any_visible(self.selectors.no_results_selector):
+                break
+            if self.selectors.member_row_selector and self._any_visible(self.selectors.member_row_selector):
+                break
+            time.sleep(0.2)
+
         if self.selectors.no_results_selector and self._any_visible(self.selectors.no_results_selector):
             return EyefinityExamResult(found=False)
 
@@ -2622,11 +2656,10 @@ class PlaywrightEyefinityBackend:
                         r_fn = " ".join(parts[:-1])
                         r_ln = parts[-1]
             r_dob_txt = self._subtext(r, self.selectors.member_row_dob_selector)
-            r_dob = parse_date(r_dob_txt) if r_dob_txt else None
             if (
                 (not r_ln or _norm_last(r_ln) == _norm_last(request.patient_last_name))
                 and first_name_compatible(request.patient_first_name, r_fn)
-                and (r_dob is None or r_dob == request.patient_dob)
+                and self._dob_matches(r_dob_txt, request.patient_dob)
             ):
                 matched_row = r
                 break
@@ -2639,6 +2672,19 @@ class PlaywrightEyefinityBackend:
         else:
             matched_row.click()
         self.page.wait_for_load_state("domcontentloaded")
+
+        # Wait for coverage summary OR patient-selection rows to render in the Angular SPA
+        nav_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 10.0)
+        while time.monotonic() < nav_deadline:
+            if self.selectors.exam_eligible_selector and self._any_visible(self.selectors.exam_eligible_selector):
+                break
+            if (
+                "patient-selection" in (self.page.url or "").lower()
+                and self.selectors.member_row_selector
+                and self._any_visible(self.selectors.member_row_selector)
+            ):
+                break
+            time.sleep(0.2)
 
         if self.selectors.exam_eligible_selector and not self._any_visible(self.selectors.exam_eligible_selector):
             if self._any_visible(self.selectors.member_row_selector):
@@ -2674,6 +2720,20 @@ class PlaywrightEyefinityBackend:
         loc = self.page.locator(selector)
         if loc.count() > 0:
             loc.first.fill(value)
+
+    @staticmethod
+    def _dob_matches(dob_text: str, target_dob: date | None) -> bool:
+        """Match Eyefinity DOB text, including masked birth years like '10/07/XXXX'."""
+        raw = (dob_text or "").strip()
+        if not raw or target_dob is None:
+            return True
+        masked = re.fullmatch(r"(\d{1,2})/(\d{1,2})/[xX*]{2,4}", raw)
+        if masked:
+            return int(masked.group(1)) == target_dob.month and int(masked.group(2)) == target_dob.day
+        try:
+            return parse_date(raw) == target_dob
+        except ValueError:
+            return True
 
     @staticmethod
     def _subtext(parent: Any, selector: str) -> str:

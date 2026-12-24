@@ -4,6 +4,10 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-24)
+- **Live Superior Vision & Eyefinity VSP Plan Summary fixes (`Assignment/assignment_verifier/runner.py`):**
+  - Live-verified Superior Vision on VCP (`Completed` / `eligible`, extracting plan name, exam, frame, CLS, ID, and Auth) and live-verified Eyefinity VSP exam copay extraction end-to-end (`found=True, exam_eligible=True, exam_copay=25`, matching VCP).
+  - Fixed 4 live Eyefinity issues in `Assignment/assignment_verifier/runner.py`: Angular SPA waits after Search click (`mat-row` renders asynchronously) and `patient-selection` → `coverage-summary` (`#coverage-summary-vsp-plan-summary-link`), masked birth-year matching (`_dob_matches()` for `MM/DD/XXXX` instead of crashing `parse_date()`), and `networkidle` + `#accordion-title-1` expansion (with `text_content()` fallback) in `_extract_exam_copay_from_plan_summary_popup()`.
+  - Verified Eyefinity Playwright mock-DOM test (`OK`) and `Assignment/tests/` (`48/48` OK prior to popup tweak).
 - **Wired `--write-tab-notes` into `Assignment/VCP` & re-enabled Muse Mail triggers (`Assignment/`, `schedule_watcher.py`):**
   - Added `--write-tab-notes` and `--tab-notes-root` to `Assignment/verify_assignment.py` to invoke `TabNotes/run_tab_notes.py` for writable results (`eligible`, `not_eligible`, `not_found`, `need_id`) **before** `--notify-muse-on-complete`.
   - Updated `launch_background_vcp_verifier()` in `schedule_watcher.py` to pass `--write-tab-notes` by default (`write_tab_notes=write_tab_notes`, opt-out via `--no-write-tab-notes` / `SCHEDULE_WATCHER_WRITE_TAB_NOTES=0`).
