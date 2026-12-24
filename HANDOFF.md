@@ -1,7 +1,16 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-23
+- **Date:** 2026-12-24
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-24)
+- **EyeMed `"Member Extended Search"` modal/overlay dismissal & visible-aware waits (`Eyemed/`):**
+  - Root cause: on `"Member not found."`, EyeMed opens a jQuery UI `"Member Extended Search"` dialog with a full-viewport `.ui-widget-overlay` that intercepted subsequent `a[href='membersearch.emvc']` clicks until the 30s timeout (`portal_error`). Additionally, `results_container_selector` used `.first.wait_for(state="visible")`, which timed out if a hidden no-results banner preceded a visible results/details section in DOM order.
+  - `Eyemed/eyemed_verifier/selectors.py`: added `modal_overlay_selector` (`.ui-widget-overlay, .ui-dialog:visible`) and `extended_search_no_selector` targeting visible `"No"` buttons / `.ui-dialog-titlebar-close` inside `.ui-dialog:visible`.
+  - `Eyemed/eyemed_verifier/runner.py`: added `_dismiss_blocking_modals()` (clicks visible `"No"` — never `"Yes"` — waits up to `2000ms` for `.ui-widget-overlay` hidden, falls back to `Escape` with `1500ms` wait), called it on both no-results branches in `_collect_search_rows()` and before clicking `new_search_selector` in `_prepare_clean_search_form()` (with direct `href` `urljoin` `goto` fallback if click is still intercepted), and added `_wait_for_any_visible()` (50ms poll) replacing `.first.wait_for(state="visible")` and `no_res.first.is_visible()` in `_collect_search_rows()`.
+  - `Eyemed/tests/test_runner_and_playwright_dom.py`: added synthetic test `test_extended_search_modal_overlay_dismissed_allows_search_b_and_not_found_retry` asserting `.ui-widget-overlay` / `"Member Extended Search"` dismissal via `"No"` (`yes_clicked == 0`, `no_clicked == 4`), stale-ID Search B recovery to `eligible`, and absent patient completion as `not_found`.
+  - Verified `Eyemed` offline test suite (`31/31` OK) and read-only live re-verification of all 3 previously modal-blocked cases (`0` `portal_error`, `0` `needs_review`: `2` `eligible` via Search B recovery, `1` `not_found` headless via Windows Credential Manager auto-login retry).
+  - Kept `Eyemed/em_scorecard.py` untracked (not bundled into this commit).
 
 ## Completed (Office PC, 2026-12-23)
 - **Claims read-only TAB fallback & sign-in hardening (`Claims/`):**

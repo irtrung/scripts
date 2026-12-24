@@ -30,6 +30,13 @@ class PortalSelectors:
     no_active_associations_text: str = "You currently have no active associations"
     logout_selector: str = "a[href='/claims/logoutConfirmation.emvc'], a:has-text('Log Out'), a:has-text('Logout'), button:has-text('Log Out'), button:has-text('Sign Out')"
     cookie_accept_selector: str = "button:has-text('ACCEPT COOKIES')"
+    modal_overlay_selector: str = ".ui-widget-overlay, .ui-dialog:visible"
+    extended_search_no_selector: str = (
+        ".ui-dialog:visible button:has-text('No'), "
+        ".ui-dialog:visible input[value='No' i], "
+        ".ui-dialog:visible a:has-text('No'), "
+        ".ui-dialog:visible .ui-dialog-titlebar-close"
+    )
 
     # Confirmed §1.3: signing in lands on membersearch.emvc; 'Members' nav link returns to it
     eligibility_nav_selector: str | None = "a[href='membersearch.emvc']"

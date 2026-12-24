@@ -545,15 +545,69 @@ class PlaywrightEyeMedBackend:
             if spinner.count() > 0:
                 spinner.first.wait_for(state="hidden", timeout=self.settle_timeout_ms)
 
+    def _dismiss_blocking_modals(self) -> bool:
+        """Dismiss EyeMed 'Member Extended Search' / jQuery UI dialog overlays blocking clicks."""
+        overlay_sel = self.selectors.modal_overlay_selector
+        if not overlay_sel or not self._any_visible(overlay_sel):
+            return False
+
+        attempted = False
+        no_sel = self.selectors.extended_search_no_selector
+        if no_sel:
+            btns = self.page.locator(no_sel)
+            for idx in range(btns.count()):
+                cand = btns.nth(idx)
+                try:
+                    if cand.is_visible():
+                        cand.click(timeout=2000)
+                        attempted = True
+                        break
+                except Exception:
+                    continue
+
+        if attempted:
+            try:
+                self.page.locator(".ui-widget-overlay").first.wait_for(
+                    state="hidden", timeout=2000
+                )
+            except Exception:
+                pass
+
+        if self._any_visible(".ui-widget-overlay"):
+            try:
+                self.page.keyboard.press("Escape")
+                attempted = True
+                self.page.locator(".ui-widget-overlay").first.wait_for(
+                    state="hidden", timeout=1500
+                )
+            except Exception:
+                pass
+
+        return attempted
+
     def _prepare_clean_search_form(self) -> None:
         self._check_session_still_valid()
         self._dismiss_cookie_banner()
+        self._dismiss_blocking_modals()
         if self.selectors.new_search_selector:
             btn = self.page.locator(self.selectors.new_search_selector)
             if btn.count() > 0 and btn.first.is_visible():
-                btn.first.click()
-                self._wait_for_settle()
-                self._dismiss_cookie_banner()
+                href = btn.first.get_attribute("href")
+                try:
+                    btn.first.click()
+                    self._wait_for_settle()
+                    self._dismiss_cookie_banner()
+                except Exception:
+                    self._dismiss_blocking_modals()
+                    if href and not href.strip().lower().startswith("javascript:"):
+                        self.page.goto(
+                            urljoin(self.page.url, href),
+                            wait_until="domcontentloaded",
+                        )
+                        self._wait_for_settle()
+                        self._dismiss_cookie_banner()
+                    else:
+                        raise
 
     def _fill_optional(self, selector: str, value: str) -> None:
         if not selector:
@@ -836,6 +890,17 @@ class PlaywrightEyeMedBackend:
         pairs = [(r[0], r[1]) for r in extracted.get("benefitRows", [])]
         return pairs, extracted.get("decliningRows", [])
 
+    def _wait_for_any_visible(self, selector: str, timeout_ms: int) -> None:
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while True:
+            if self._any_visible(selector):
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timeout {timeout_ms}ms exceeded waiting for any visible element matching {selector!r}"
+                )
+            self.page.wait_for_timeout(50)
+
     def _collect_search_rows(self) -> list[SearchRowSummary]:
         self._wait_for_settle()
         self._check_session_still_valid()
@@ -843,13 +908,13 @@ class PlaywrightEyeMedBackend:
             raise NoActiveAssociationsError(self.selectors.no_active_associations_text)
 
         if self.selectors.results_container_selector:
-            self.page.locator(self.selectors.results_container_selector).first.wait_for(
-                state="visible", timeout=self.settle_timeout_ms
+            self._wait_for_any_visible(
+                self.selectors.results_container_selector, self.settle_timeout_ms
             )
 
         if self.selectors.no_results_selector:
-            no_res = self.page.locator(self.selectors.no_results_selector)
-            if no_res.count() > 0 and no_res.first.is_visible():
+            if self._any_visible(self.selectors.no_results_selector):
+                self._dismiss_blocking_modals()
                 return []
 
         # Legacy explicit per-cell row selector path (e.g., custom mock DOM)
@@ -959,6 +1024,7 @@ class PlaywrightEyeMedBackend:
                 "no results found",
             )
         ):
+            self._dismiss_blocking_modals()
             return []
 
         return []

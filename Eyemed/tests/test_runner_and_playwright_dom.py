@@ -800,6 +800,159 @@ class TestPlaywrightDomBackendOffline(unittest.TestCase):
             self.assertIsNone(res.appointment_note)
             self.assertIn("Member Details", res.raw_portal_text or "")
 
+    def test_extended_search_modal_overlay_dismissed_allows_search_b_and_not_found_retry(self) -> None:
+        """jQuery UI 'Member Extended Search' overlay must be dismissed with 'No' (never 'Yes') before retry."""
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "extended_search_modal.html"
+            html_path.write_text(
+                """<!DOCTYPE html>
+<html>
+<head>
+<style>
+  .ui-widget-overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 100; display: none;
+  }
+  .ui-dialog {
+    position: fixed; top: 25%; left: 25%; background: #fff; border: 1px solid #333; z-index: 101; display: none; padding: 12px;
+  }
+</style>
+</head>
+<body>
+  <header>Welcome David Nguyen | <a href="membersearch.emvc" id="nav-members" onclick="resetSearch(); return false;">Members</a></header>
+  <nav>
+    <a href="#" id="tab-name" onclick="showTab('name'); return false;">Name Search</a>
+    <a href="membersearch.emvc?searchType=MEMBERID" id="tab-id" onclick="showTab('id'); return false;">Member ID Search</a>
+  </nav>
+  <div id="not-found-banner" style="display:none;">Member not found.</div>
+  <div id="name-pane">
+    <input id="lastName" /><input id="firstName" /><input id="dob" />
+    <input id="dateOfService" name="dateOfService" value="12/24/2026" />
+    <input type="submit" name="_eventId_search" onclick="runNameSearch()" />
+  </div>
+  <div id="id-pane" style="display:none;">
+    <input id="memberId" />
+    <input id="dateOfService" name="dateOfService" value="12/24/2026" />
+    <input type="submit" name="_eventId_search" onclick="runIdSearch()" />
+  </div>
+  <div id="detail-pane" style="display:none;">
+    <h1>Member Details</h1>
+    <table class="info-table">
+      <tr><th>Member Name:</th><td>ROE, JANE</td></tr>
+      <tr><th>Member ID:</th><td>22233344400</td></tr>
+      <tr><th>Date of Birth:</th><td>04/12/1985</td></tr>
+      <tr><th>Group:</th><td>Acme Plan</td></tr>
+    </table>
+    <ul class="ui-tabs-nav">
+      <li role="tab" class="ui-tabs-active">Routine</li>
+    </ul>
+    <table id="facetsElig" class="rows-table">
+      <tbody>
+        <tr><td class="svc-type">Exam</td><td class="svc-eligible">Yes</td><td class="svc-next-date"></td><td class="svc-frequency">every 12 months</td></tr>
+      </tbody>
+    </table>
+    <table class="member-benefits-table">
+      <tbody>
+        <tr><td>Comprehensive Eye Exam</td><td>$10 copay</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="ui-widget-overlay" id="overlay"></div>
+  <div class="ui-dialog" id="ext-dialog" role="dialog">
+    <div>Member Extended Search</div>
+    <div>No active members were found within your network(s).</div>
+    <button type="button" id="btn-yes" onclick="window.__yesClicked++; closeModal();">Yes</button>
+    <button type="button" id="btn-no" onclick="window.__noClicked++; closeModal();">No</button>
+  </div>
+
+  <script>
+    window.__yesClicked = 0;
+    window.__noClicked = 0;
+    function openModal() {
+      document.getElementById('not-found-banner').style.display = 'block';
+      document.getElementById('overlay').style.display = 'block';
+      document.getElementById('ext-dialog').style.display = 'block';
+    }
+    function closeModal() {
+      document.getElementById('overlay').style.display = 'none';
+      document.getElementById('ext-dialog').style.display = 'none';
+    }
+    function resetSearch() {
+      document.getElementById('detail-pane').style.display = 'none';
+      document.getElementById('not-found-banner').style.display = 'none';
+      showTab('name');
+    }
+    function showTab(which) {
+      document.getElementById('name-pane').style.display = which === 'name' ? 'block' : 'none';
+      document.getElementById('id-pane').style.display = which === 'id' ? 'block' : 'none';
+    }
+    function runIdSearch() {
+      openModal();
+    }
+    function runNameSearch() {
+      const fn = document.getElementById('firstName').value.trim().toLowerCase();
+      const ln = document.getElementById('lastName').value.trim().toLowerCase();
+      const dob = document.getElementById('dob').value.trim();
+      if (fn === 'ja' && ln === 'ro' && dob === '04/12/1985') {
+        document.getElementById('not-found-banner').style.display = 'none';
+        document.getElementById('name-pane').style.display = 'none';
+        document.getElementById('detail-pane').style.display = 'block';
+      } else {
+        openModal();
+      }
+    }
+  </script>
+</body>
+</html>""",
+                encoding="utf-8",
+            )
+            sel = PortalSelectors(
+                start_url=html_path.as_uri(),
+                confirmed_on_live_run=True,
+                search_submit_selector="input[name='_eventId_search']:visible",
+                dos_input_selector="input[name='dateOfService']:visible",
+            )
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.launch(headless=True)
+                    page = browser.new_page()
+                    backend = PlaywrightEyeMedBackend(
+                        page,
+                        selectors=sel,
+                        operator_greeting="Welcome David Nguyen",
+                        settle_timeout_ms=1500,
+                    )
+                    runner = VerificationBatchRunner(backend, verification_date=VERIF_DATE)
+                    p1 = PatientInput(
+                        first_name="Jane",
+                        last_name="Roe",
+                        dob=date(1985, 4, 12),
+                        member_id="STALE_999",
+                    )
+                    p2 = PatientInput(
+                        first_name="Sam",
+                        last_name="Nobody",
+                        dob=date(1970, 1, 2),
+                        member_id="NONE_111",
+                    )
+                    results = runner.run_batch([p1, p2], )
+                    yes_clicked = page.evaluate("window.__yesClicked")
+                    no_clicked = page.evaluate("window.__noClicked")
+                    browser.close()
+            except PlaywrightError as exc:
+                if "Executable doesn't exist" in str(exc) or "Operation not permitted" in str(exc):
+                    self.skipTest(f"Chromium launch unavailable in sandbox: {exc}")
+                raise
+
+            self.assertEqual(yes_clicked, 0)
+            self.assertEqual(no_clicked, 4)  # p1 Search A + p2 Search A, B-prefix, B-full
+            self.assertEqual(results[0].status, "eligible")
+            self.assertNotIn("portal_error", results[0].flags)
+            self.assertEqual(results[1].status, "not_found")
+            self.assertNotIn("portal_error", results[1].flags)
+
 
 class TestEyeMedWindowsCredentialVault(unittest.TestCase):
     def test_windows_credential_manager_round_trip(self) -> None:
