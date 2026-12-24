@@ -588,6 +588,7 @@ def launch_background_vcp_verifier(
     dry_run: bool = False,
     assignment_root: Path | None = None,
     notify_muse: bool = True,
+    write_tab_notes: bool = True,
 ) -> Path | None:
     """Write a git-ignored Assignment batch JSON and launch headless verify_assignment.py detached."""
     if not vcp_patients:
@@ -625,6 +626,8 @@ def launch_background_vcp_verifier(
         "--poll-timeout",
         "14400",
     ]
+    if write_tab_notes:
+        cmd.append("--write-tab-notes")
     if notify_muse:
         cmd.append("--notify-muse-on-complete")
 
@@ -1061,7 +1064,12 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"DRY RUN: Muse Mail paused — would skip NEW {workday.strftime('%m/%d')}")
         if pull_vcp and vcp_candidates:
-            launch_background_vcp_verifier(vcp_candidates, dry_run=True, notify_muse=send_email)
+            launch_background_vcp_verifier(
+                vcp_candidates,
+                dry_run=True,
+                notify_muse=send_email,
+                write_tab_notes=write_tab_notes,
+            )
         elif pull_vcp and any_new and not is_first_run and sample_html is None:
             print("DRY RUN: No new VCP-eligible patients found.")
         if pull_eyemed and eyemed_candidates:
@@ -1128,7 +1136,12 @@ def main(argv: list[str] | None = None) -> int:
     save_seen_state(state_file, seen_by_date, today)
     if pull_vcp and vcp_candidates:
         try:
-            launch_background_vcp_verifier(vcp_candidates, dry_run=False, notify_muse=send_email)
+            launch_background_vcp_verifier(
+                vcp_candidates,
+                dry_run=False,
+                notify_muse=send_email,
+                write_tab_notes=write_tab_notes,
+            )
         except Exception as exc:
             print(
                 f"ERROR launching background VCP verification: {exc}",

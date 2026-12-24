@@ -4,6 +4,10 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-24)
+- **Wired `--write-tab-notes` into `Assignment/VCP` & re-enabled Muse Mail triggers (`Assignment/`, `schedule_watcher.py`):**
+  - Added `--write-tab-notes` and `--tab-notes-root` to `Assignment/verify_assignment.py` to invoke `TabNotes/run_tab_notes.py` for writable results (`eligible`, `not_eligible`, `not_found`, `need_id`) **before** `--notify-muse-on-complete`.
+  - Updated `launch_background_vcp_verifier()` in `schedule_watcher.py` to pass `--write-tab-notes` by default (`write_tab_notes=write_tab_notes`, opt-out via `--no-write-tab-notes` / `SCHEDULE_WATCHER_WRITE_TAB_NOTES=0`).
+  - Updated `Assignment/tests/test_schedule_watcher_vcp.py` (`7/7` OK), ran headless `TabNotes` on `12/24` VSP results, sent `NEW 12/24` Muse trigger, and re-enabled automatic Muse Mail triggers (`SCHEDULE_WATCHER_SEND_EMAIL=1` in local `.env`).
 - **EyeMed `"Member Extended Search"` modal/overlay dismissal & visible-aware waits (`Eyemed/`):**
   - Root cause: on `"Member not found."`, EyeMed opens a jQuery UI `"Member Extended Search"` dialog with a full-viewport `.ui-widget-overlay` that intercepted subsequent `a[href='membersearch.emvc']` clicks until the 30s timeout (`portal_error`). Additionally, `results_container_selector` used `.first.wait_for(state="visible")`, which timed out if a hidden no-results banner preceded a visible results/details section in DOM order.
   - `Eyemed/eyemed_verifier/selectors.py`: added `modal_overlay_selector` (`.ui-widget-overlay, .ui-dialog:visible`) and `extended_search_no_selector` targeting visible `"No"` buttons / `.ui-dialog-titlebar-close` inside `.ui-dialog:visible`.

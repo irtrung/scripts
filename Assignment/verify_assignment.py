@@ -8,6 +8,7 @@ import json
 import os
 import smtplib
 import ssl
+import subprocess
 import sys
 from datetime import date, datetime
 from email.message import EmailMessage
@@ -365,6 +366,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run Chromium headless and fail fast instead of pausing interactively if vault auto-login cannot complete.",
     )
     parser.add_argument(
+        "--write-tab-notes",
+        action="store_true",
+        help="After verifying Assignment/VSP benefits, invoke TabNotes/run_tab_notes.py to write verified notes into TAB.",
+    )
+    parser.add_argument(
+        "--tab-notes-root",
+        default=str(Path(__file__).resolve().parent.parent / "TabNotes"),
+        help="Path to TabNotes project directory (used with --write-tab-notes).",
+    )
+    parser.add_argument(
         "--notify-muse-on-complete",
         action="store_true",
         help="Send one zero-PHI Gmail SMTP trigger per distinct completed appointment date (MM/DD) to Muse Mail.",
@@ -495,6 +506,51 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Saved JSON results:   {out_path}")
     print(f"Saved filing extract: {filing_path}")
     print(f"Saved run log:        {log_path}")
+    if args.write_tab_notes:
+        writable = [
+            r
+            for r in results
+            if r.status in {"eligible", "not_eligible", "not_found", "need_id"}
+            and r.appointment_note
+        ]
+        if not writable:
+            print("No writable Assignment/VSP results to pass to TabNotes.")
+        else:
+            tab_root = Path(args.tab_notes_root)
+            tab_inputs = tab_root / "inputs"
+            tab_runs = tab_root / "runs"
+            tab_inputs.mkdir(parents=True, exist_ok=True)
+            tab_runs.mkdir(parents=True, exist_ok=True)
+            tab_input_path = tab_inputs / f"assignment_{ts}.json"
+            tab_out_path = tab_runs / f"tab_results_assignment_{ts}.json"
+            tab_log_path = tab_runs / f"tab_run_assignment_{ts}.jsonl"
+            tab_input_path.write_text(
+                json.dumps([r.to_dict() for r in writable], indent=2),
+                encoding="utf-8",
+            )
+            tab_cmd = [
+                sys.executable,
+                str(tab_root / "run_tab_notes.py"),
+                "--input",
+                str(tab_input_path),
+                "--output",
+                str(tab_out_path),
+                "--log-file",
+                str(tab_log_path),
+            ]
+            if args.headless:
+                tab_cmd.append("--headless")
+            print(
+                f"Writing {len(writable)} verified Assignment/VSP result(s) to TAB via "
+                f"{tab_root.name}/run_tab_notes.py..."
+            )
+            proc = subprocess.run(tab_cmd, cwd=str(tab_root), stdin=subprocess.DEVNULL)
+            if proc.returncode != 0:
+                print(
+                    f"ERROR: TabNotes exited with code {proc.returncode}.",
+                    file=sys.stderr,
+                )
+                return proc.returncode
     if args.notify_muse_on_complete:
         try:
             sent_triggers = notify_muse_completed_dates(

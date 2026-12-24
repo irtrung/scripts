@@ -43,8 +43,10 @@ class TestScheduleWatcherVcpBridge(unittest.TestCase):
         parser = verify_assignment.build_arg_parser()
         args_default = parser.parse_args(["--input", "dummy.json"])
         self.assertFalse(args_default.headless)
-        args_headless = parser.parse_args(["--input", "dummy.json", "--headless"])
+        self.assertFalse(args_default.write_tab_notes)
+        args_headless = parser.parse_args(["--input", "dummy.json", "--headless", "--write-tab-notes"])
         self.assertTrue(args_headless.headless)
+        self.assertTrue(args_headless.write_tab_notes)
 
     def test_build_assignment_patient_from_detail(self) -> None:
         cell = GridCell(
@@ -197,9 +199,16 @@ class TestScheduleWatcherVcpBridge(unittest.TestCase):
             cmd = mock_popen.call_args.args[0]
             self.assertIn("--headless", cmd)
             self.assertIn("--ephemeral", cmd)
+            self.assertIn("--write-tab-notes", cmd)
             self.assertIn("--notify-muse-on-complete", cmd)
             self.assertIn(str(batch_path), cmd)
             self.assertNotIn("Ellis", buf2.getvalue())
+
+            with patch("schedule_watcher.subprocess.Popen") as mock_popen_no_tab, redirect_stdout(io.StringIO()):
+                schedule_watcher.launch_background_vcp_verifier(
+                    sample, dry_run=False, assignment_root=root, write_tab_notes=False
+                )
+            self.assertNotIn("--write-tab-notes", mock_popen_no_tab.call_args.args[0])
 
     def test_notify_muse_completed_dates_dedup_and_skips_pending(self) -> None:
         from unittest.mock import MagicMock
