@@ -688,6 +688,7 @@ class ClaimsWorkflowRunner:
 
         ordered = sorted(pending_invoices, key=lambda inv: (inv.dos, inv.invoice_number))
         filed_in_this_call = 0
+        tab_unavailable = False
         for inv in ordered:
             self._check_stop()
 
@@ -848,7 +849,8 @@ class ClaimsWorkflowRunner:
                 vcp_detail = extract_row
 
             if (
-                hasattr(self.backend, "lookup_tab_plan_detail")
+                not tab_unavailable
+                and hasattr(self.backend, "lookup_tab_plan_detail")
                 and (
                     vcp_detail is None
                     or not vcp_detail.vcp_eligible
@@ -861,6 +863,7 @@ class ClaimsWorkflowRunner:
                         inv.patient_name, inv.dos, inv.payer
                     )
                 except TabStallError as exc:
+                    tab_unavailable = True
                     self.logger.log_event(
                         "tab_fallback_skipped_stall",
                         patient=inv.patient_name,
@@ -891,7 +894,33 @@ class ClaimsWorkflowRunner:
                         (vcp_detail is None or not vcp_detail.vcp_eligible)
                         and tab_info.get("extract_row") is not None
                     ):
-                        vcp_detail = tab_info["extract_row"]
+                        tab_row = tab_info["extract_row"]
+                        if tab_row.is_dependent and tab_row.subscriber_name:
+                            self.ensure_vcp_ready()
+                            sub_vcp = self.backend.lookup_vcp_detail(
+                                tab_row.subscriber_name,
+                                inv.dos,
+                                tab_row.member_id or (extract_row.member_id if extract_row else ""),
+                            )
+                            if (
+                                sub_vcp is not None
+                                and sub_vcp.vcp_eligible
+                                and sub_vcp.plan_id
+                                and sub_vcp.plan_name
+                            ):
+                                tab_row.plan_id = sub_vcp.plan_id
+                                tab_row.plan_name = sub_vcp.plan_name
+                                tab_row.carrier = sub_vcp.carrier or tab_row.carrier
+                                tab_row.benefits_unclear = False
+                                tab_row.member_id = tab_row.member_id or sub_vcp.member_id
+                                self.logger.log_event(
+                                    "tab_subscriber_vcp_plan_inherited",
+                                    patient=inv.patient_name,
+                                    subscriber=tab_row.subscriber_name,
+                                    plan_id=tab_row.plan_id,
+                                    plan_name=tab_row.plan_name,
+                                )
+                        vcp_detail = tab_row
                         self.logger.log_event(
                             "tab_plan_fallback_used",
                             patient=inv.patient_name,
@@ -1856,6 +1885,11 @@ class PlaywrightClaimsBackend:
         if self._tab_page is None:
             self._tab_page = self._context.new_page()
         page = self._tab_page
+        if (
+            self.selectors.tab_home_ready_selector
+            and page.locator(self.selectors.tab_home_ready_selector).count() > 0
+        ):
+            return {"is_retry": is_retry}
         page.goto(self.selectors.tab_url, wait_until="domcontentloaded")
 
         # Wait up to 5s for schedule ready, password form, or b2clogin redirect
@@ -1909,7 +1943,7 @@ class PlaywrightClaimsBackend:
                 timeout=30_000,
             )
         except Exception as exc:
-            raise TabStallError("TAB sign-in stalled or failed") from exc
+            raise TabStallError(f"TAB sign-in stalled or failed (url={page.url!r})") from exc
         return {"is_retry": is_retry}
 
     def close_tab_session(self) -> None:

@@ -469,6 +469,70 @@ class TestRunnerStateMachine(unittest.TestCase):
         self.assertEqual(len(batch_items), 2)
         self.assertEqual(len(pay_report.payments_recorded), 2)
 
+    def test_tab_dependent_inherits_subscriber_vcp_plan(self) -> None:
+        backend = FakeClaimsBackend()
+        vcp_lookups: list[str] = []
+
+        def fake_lookup_vcp(patient_name: str, dos: date, member_id: str = "") -> FilingExtractRow | None:
+            vcp_lookups.append(patient_name)
+            if patient_name == "Subscriber, Fake":
+                return FilingExtractRow(
+                    patient_name="Subscriber, Fake",
+                    dos=dos,
+                    carrier="VSP",
+                    plan_name="VSP EXAM $50 ALLOW $10 CPY TARGET",
+                    plan_id="1840189",
+                    member_id="SUB-MEM-99",
+                    auth="1",
+                    dob=date(1980, 1, 1),
+                    dob_source="vcp",
+                    vcp_eligible=True,
+                )
+            return None
+
+        backend.lookup_vcp_detail = fake_lookup_vcp  # type: ignore[method-assign]
+        backend.lookup_tab_plan_detail = lambda name, dos, carrier="": {  # type: ignore[attr-defined]
+            "vcp_alt_name": "",
+            "dob": date(2012, 6, 15),
+            "extract_row": FilingExtractRow(
+                patient_name=name,
+                dos=dos,
+                carrier="VSP",
+                plan_name="VSP EXAM $45 ALLOW $10 CPY TARGET",
+                plan_id="1840328",
+                member_id="DEP-MEM-12",
+                auth="1",
+                dob=date(2012, 6, 15),
+                dob_source="tab",
+                subscriber_name="Subscriber, Fake",
+                is_dependent=True,
+                vcp_eligible=True,
+            ),
+        }
+
+        inv = RevInvoice(
+            "344000888",
+            "Child, Fake",
+            date(2026, 12, 19),
+            "Pending",
+            payer="VSP",
+            exam_code="92004",
+            gender="Female",
+        )
+        runner = ClaimsWorkflowRunner(backend, is_live_mode=False, as_of_date=date(2026, 12, 23))
+        report = ClaimsRunReport(run_date=date(2026, 12, 23))
+        runner.run_filing([inv], [inv], [], report)
+
+        self.assertEqual(vcp_lookups, ["Child, Fake", "Subscriber, Fake"])
+        self.assertEqual(len(backend.submitted_claims), 1)
+        submitted = backend.submitted_claims[0]
+        self.assertEqual(submitted["group_id"], "1840189")
+        self.assertEqual(submitted["plan_name"], "VSP EXAM $50 ALLOW $10 CPY TARGET")
+        self.assertEqual(submitted["dob"], date(2012, 6, 15))
+        self.assertEqual(submitted["relation"], "Dependent")
+        self.assertEqual(submitted["subscriber_name"], "Subscriber, Fake")
+        self.assertEqual(submitted["member_id"], "DEP-MEM-12")
+
 
 class TestPlaywrightLocalDomIntegration(unittest.TestCase):
     def test_local_mock_portals_end_to_end_dom(self) -> None:
