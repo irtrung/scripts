@@ -1916,7 +1916,11 @@ class PlaywrightClaimsBackend:
                         break
                     time.sleep(0.5)
             if has_pw or "b2clogin.com" in (page.url or "").lower():
-                _vault_autofill(page, "scripts.tab")
+                if not _vault_autofill(page, "scripts.tab"):
+                    if self._wait_for_password_autofill(page, timeout_s=2.5):
+                        submit_btn = page.locator("button[type='submit'], input[type='submit'], #next")
+                        if submit_btn.count() > 0 and submit_btn.first.is_visible():
+                            submit_btn.first.click()
             redir_deadline = time.monotonic() + 30.0
             while time.monotonic() < redir_deadline:
                 if page.locator(self.selectors.tab_home_ready_selector).count() > 0:
