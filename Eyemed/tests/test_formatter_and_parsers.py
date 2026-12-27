@@ -294,7 +294,7 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
     def test_occupational_plan_ignored_and_out_of_state_flagged(self) -> None:
         patient = PatientInput(first_name="Nina", last_name="Shah", dob=date(1991, 7, 19))
         occ_plan = PlanBenefit(
-            plan_name="VDT Computer Vision Occupational Plan",
+            plan_name="Occupational Plan",
             member_id="111000999",
             exam=ExamBenefit(eligible=True, copay=0),
         )
@@ -307,8 +307,17 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
             sv=SvBenefit(copay=0),
             contacts=ContactsBenefit(allowance=200),
         )
+        safety_plan = PlanBenefit(
+            plan_name="Acme SAFETY",
+            member_id="111000777",
+            exam=ExamBenefit(eligible=False, not_covered=True),
+        )
+        from eyemed_verifier.parsers import is_occupational_plan
+
+        self.assertTrue(is_occupational_plan("Acme SAFETY"))
+        self.assertFalse(is_occupational_plan("VDT Computer Vision Plan"))
         res = evaluate_verification(
-            patient, [occ_plan, vision_plan], verification_date=VERIF_DATE
+            patient, [occ_plan, safety_plan, vision_plan], verification_date=VERIF_DATE
         )
         # Occupational plan ignored -> only 1 plan remains, so plan name is NOT printed!
         # Out-of-state address is NOT flagged per Dec 10 rule update.
@@ -733,6 +742,58 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
             PatientInput(first_name="John", last_name="Smith Jr", dob=date(1990, 1, 1)).initials,
             "JS",
         )
+
+    def test_build_name_search_permutations_and_multi_token_row_matching(self) -> None:
+        from eyemed_verifier.parsers import build_name_search_permutations
+
+        # Standard 2-token name returns no extra permutations
+        self.assertEqual(build_name_search_permutations("Jane", "Roe"), [])
+
+        # 5-token synthetic name tries single first/last first, then compound and other permutations
+        perms = build_name_search_permutations("Alpha", "Beta Gamma Delta Epsilon")
+        self.assertTrue(perms)
+        self.assertEqual(perms[0], ("Alpha", "Epsilon"))
+        self.assertEqual(perms[1], ("Alpha", "Beta"))
+        self.assertEqual(perms[2], ("Alpha", "Delta Epsilon"))
+        self.assertLessEqual(len(perms), 12)
+        self.assertEqual(len(perms), len({(f.lower(), l.lower()) for f, l in perms}))
+
+        patient = PatientInput(
+            first_name="Alpha",
+            last_name="Beta Gamma Delta Epsilon",
+            dob=date(1991, 6, 15),
+        )
+        compound_match = SearchRowSummary(
+            row_index=0,
+            first_name="ALPHA BETA",
+            last_name="DELTA EPSILON",
+            dob=date(1991, 6, 15),
+            member_id="90000000001",
+            plan_name="Synthetic Plan",
+        )
+        wrong_dob = SearchRowSummary(
+            row_index=1,
+            first_name="ALPHA BETA",
+            last_name="DELTA EPSILON",
+            dob=date(1990, 1, 1),
+            member_id="90000000002",
+            plan_name="Synthetic Plan",
+        )
+        unrelated_surname = SearchRowSummary(
+            row_index=2,
+            first_name="ALPHA",
+            last_name="ZETA",
+            dob=date(1991, 6, 15),
+            member_id="90000000003",
+            plan_name="Synthetic Plan",
+        )
+        matches, flags = filter_matching_rows(patient, [compound_match, wrong_dob, unrelated_surname])
+        self.assertEqual(matches, [compound_match])
+        self.assertEqual(flags, [])
+
+        # Reject when only wrong-DOB or unrelated surname rows exist
+        self.assertEqual(filter_matching_rows(patient, [wrong_dob])[0], [])
+        self.assertEqual(filter_matching_rows(patient, [unrelated_surname])[0], [])
 
 
 if __name__ == "__main__":

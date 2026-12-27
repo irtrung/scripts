@@ -23,6 +23,7 @@ from .models import (
     VerificationResult,
 )
 from .parsers import (
+    build_name_search_permutations,
     classify_tab_insurer,
     filter_matching_rows,
     is_already_verified,
@@ -295,6 +296,41 @@ class VerificationBatchRunner:
                     rows_returned_count["search_b_full_name"] = len(rows_b_full)
                     matched_b, flags_b_full = filter_matching_rows(patient, rows_b_full)
                     flags_b = flags_b_full if matched_b or flags_b_full else flags_b
+
+            # For multi-token names (3+ tokens), try single-token and compound permutations.
+            if not matched_b and "dob_mismatch" not in flags_b:
+                tried_pairs = {
+                    (patient.first_prefix_2.strip().lower(), patient.last_prefix_2.strip().lower()),
+                    (patient.first_name.strip().lower(), patient.last_name.strip().lower()),
+                }
+                for perm_idx, (cand_first, cand_last) in enumerate(
+                    build_name_search_permutations(patient.first_name, patient.last_name)
+                ):
+                    norm_pair = (cand_first.strip().lower(), cand_last.strip().lower())
+                    if norm_pair in tried_pairs:
+                        continue
+                    tried_pairs.add(norm_pair)
+                    rows_perm = self.backend.search_by_name_dob(
+                        cand_first,
+                        cand_last,
+                        patient.dob,
+                        dos,
+                    )
+                    searches_run.append(
+                        {
+                            "type": "search_b_perm",
+                            "first": cand_first,
+                            "last": cand_last,
+                            "dob": patient.dob_mmddyyyy,
+                        }
+                    )
+                    rows_returned_count[f"search_b_perm_{perm_idx}"] = len(rows_perm)
+                    matched_b, flags_perm = filter_matching_rows(patient, rows_perm)
+                    if matched_b or "dob_mismatch" in flags_perm:
+                        flags_b = flags_perm
+                        break
+                    if flags_perm and not flags_b:
+                        flags_b = flags_perm
 
             # Reconcile row-level mismatch flags across Search A and Search B:
             # Notice (§3.9): if Search A had an outdated/wrong member ID belonging to someone else,
@@ -572,6 +608,27 @@ class PlaywrightEyeMedBackend:
                 )
             except Exception:
                 pass
+
+        if self._any_visible(".ui-widget-overlay") and self.selectors.modal_ok_selector:
+            ok_btns = self.page.locator(self.selectors.modal_ok_selector)
+            ok_clicked = False
+            for idx in range(ok_btns.count()):
+                cand = ok_btns.nth(idx)
+                try:
+                    if cand.is_visible():
+                        cand.click(timeout=2000)
+                        attempted = True
+                        ok_clicked = True
+                        break
+                except Exception:
+                    continue
+            if ok_clicked:
+                try:
+                    self.page.locator(".ui-widget-overlay").first.wait_for(
+                        state="hidden", timeout=2000
+                    )
+                except Exception:
+                    pass
 
         if self._any_visible(".ui-widget-overlay"):
             try:
@@ -1081,6 +1138,7 @@ class PlaywrightEyeMedBackend:
 
         # On EyeMed Spring Web Flow e1s6, Provider / Location dropdown may need selection to load #facetsElig
         self._ensure_provider_and_location_selected()
+        self._dismiss_blocking_modals()
 
         if self.selectors.detail_container_selector:
             self.page.locator(self.selectors.detail_container_selector).first.wait_for(

@@ -37,6 +37,11 @@ class PortalSelectors:
         ".ui-dialog:visible a:has-text('No'), "
         ".ui-dialog:visible .ui-dialog-titlebar-close"
     )
+    modal_ok_selector: str = (
+        ".ui-dialog:visible button:has-text('Ok'), "
+        ".ui-dialog:visible input[value='Ok' i], "
+        ".ui-dialog:visible a:has-text('Ok')"
+    )
 
     # Confirmed §1.3: signing in lands on membersearch.emvc; 'Members' nav link returns to it
     eligibility_nav_selector: str | None = "a[href='membersearch.emvc']"

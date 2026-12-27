@@ -1062,5 +1062,55 @@ class TestWatcherIntegrationAndHeadlessCli(unittest.TestCase):
         self.assertTrue(watcher_ro.no_write_tab_notes)
 
 
+class TestMultiTokenPermutationSearch(unittest.TestCase):
+    def test_permutation_search_recovers_compound_last_name_patient(self) -> None:
+        calls: list[tuple[str, str]] = []
+        row = SearchRowSummary(
+            row_index=0,
+            first_name="ALPHA BETA",
+            last_name="DELTA EPSILON",
+            dob=date(1991, 6, 15),
+            member_id="90000000001",
+            plan_name="Synthetic Plan",
+        )
+        plan = PlanBenefit(
+            plan_name="Synthetic Plan",
+            member_id="90000000001",
+            exam=ExamBenefit(eligible=True, copay=10),
+        )
+
+        class _FakePermBackend:
+            def ensure_signed_in(self, is_retry: bool = False) -> dict[str, str]:
+                return {}
+
+            def search_by_member_id(self, member_id: str, dos: date) -> list[SearchRowSummary]:
+                return []
+
+            def search_by_name_dob(
+                self, first: str, last: str, dob: date, dos: date
+            ) -> list[SearchRowSummary]:
+                calls.append((first, last))
+                if first == "Alpha" and last == "Delta Epsilon":
+                    return [row]
+                return []
+
+            def extract_plan_from_row(self, r: SearchRowSummary) -> PlanBenefit:
+                return plan
+
+        runner = VerificationBatchRunner(_FakePermBackend(), verification_date=VERIF_DATE)
+        patient = PatientInput(
+            first_name="Alpha",
+            last_name="Beta Gamma Delta Epsilon",
+            dob=date(1991, 6, 15),
+        )
+        results = runner.run_batch([patient])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].status, "eligible")
+        self.assertEqual(calls[0], ("Al", "Be"))
+        self.assertEqual(calls[1], ("Alpha", "Beta Gamma Delta Epsilon"))
+        self.assertIn(("Alpha", "Epsilon"), calls)
+        self.assertEqual(calls[-1], ("Alpha", "Delta Epsilon"))
+
+
 if __name__ == "__main__":
     unittest.main()

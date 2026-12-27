@@ -71,7 +71,7 @@ OUT_OF_SCOPE_ASSIGNMENT_INSURERS = (
 )
 
 OCCUPATIONAL_KEYWORDS_RE = re.compile(
-    r"\b(?:occupational|vdt|computer\s+vision|computer\s+glasses|video\s+display)\b",
+    r"\b(?:occupational|safety)\b",
     re.IGNORECASE,
 )
 
@@ -514,6 +514,57 @@ def _last_names_match(target_last: str, row_last: str) -> bool:
     return bool(t_stem and r_stem and t_stem == r_stem)
 
 
+def build_name_search_permutations(
+    first_name: str,
+    last_name: str,
+    max_candidates: int = 12,
+) -> list[tuple[str, str]]:
+    """Build prioritized (first, last) search permutations for 3+ token names.
+
+    Returns [] for standard 2-token (or shorter) names so normal searches stay unchanged.
+    """
+    first_tokens = [t for t in (first_name or "").strip().split() if t]
+    last_tokens = [t for t in (last_name or "").strip().split() if t]
+    all_tokens = first_tokens + last_tokens
+    if len(all_tokens) <= 2 or max_candidates <= 0:
+        return []
+
+    candidates: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(cand_first: str, cand_last: str) -> None:
+        cf = " ".join(cand_first.split()).strip()
+        cl = " ".join(cand_last.split()).strip()
+        if not cf or not cl:
+            return
+        key = (_norm_name(cf), _norm_name(cl))
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append((cf, cl))
+
+    # 1. First single token + last single token (and first token of multi-word last name)
+    _add(all_tokens[0], all_tokens[-1])
+    if len(last_tokens) > 1:
+        _add(all_tokens[0], last_tokens[0])
+
+    # 2. First single token + trailing 2-token last name
+    if len(all_tokens) >= 3:
+        _add(all_tokens[0], f"{all_tokens[-2]} {all_tokens[-1]}")
+
+    # 3. First single token + each other single token from right to left
+    for idx in range(len(all_tokens) - 2, 0, -1):
+        _add(all_tokens[0], all_tokens[idx])
+
+    # 4. Other single tokens as first name paired with trailing 1-token / 2-token last name
+    for idx in range(1, len(all_tokens) - 1):
+        _add(all_tokens[idx], all_tokens[-1])
+        if len(all_tokens) >= 3 and idx < len(all_tokens) - 2:
+            _add(all_tokens[idx], f"{all_tokens[-2]} {all_tokens[-1]}")
+
+    return candidates[:max_candidates]
+
+
 def filter_matching_rows(
     patient: PatientInput,
     rows: list[SearchRowSummary],
@@ -527,6 +578,9 @@ def filter_matching_rows(
         matches TAB DOB -> report 'dob_mismatch' (§3.10).
     """
     target_last = _norm_name(patient.last_name)
+    all_patient_tokens = _norm_name(patient.first_name).split() + target_last.split()
+    multi_token_tail = set(all_patient_tokens[1:]) if len(all_patient_tokens) > 2 else set()
+    multi_token_all = set(all_patient_tokens) if len(all_patient_tokens) > 2 else set()
     exact_matches: list[SearchRowSummary] = []
     dob_mismatch_candidates: list[SearchRowSummary] = []
     last_name_mismatch_seen = False
@@ -534,6 +588,17 @@ def filter_matching_rows(
     for row in rows:
         row_last = _norm_name(row.last_name)
         if not _last_names_match(target_last, row_last):
+            if multi_token_tail and row.dob == patient.dob:
+                row_last_tokens = row_last.split()
+                row_first_tokens = _norm_name(row.first_name).split()
+                if (
+                    row_last_tokens
+                    and all(t in multi_token_tail for t in row_last_tokens)
+                    and any(t in multi_token_all for t in row_first_tokens)
+                    and row_first_tokens != row_last_tokens
+                ):
+                    exact_matches.append(row)
+                    continue
             if (
                 patient.member_id
                 and row.member_id
