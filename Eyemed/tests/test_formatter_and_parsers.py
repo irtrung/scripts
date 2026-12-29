@@ -818,6 +818,60 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertEqual(flags, [])
         self.assertEqual(filter_matching_rows(patient, [swapped_wrong_dob])[0], [])
 
+    def test_single_letter_typo_matching_requires_dob_and_prefix(self) -> None:
+        p_last = PatientInput(first_name="Avery", last_name="Kestrelar", dob=date(1992, 4, 20))
+        last_typo_ok = SearchRowSummary(
+            row_index=0,
+            first_name="AVERY",
+            last_name="KESTRELA",
+            dob=date(1992, 4, 20),
+            member_id="90000000020",
+            plan_name="Synthetic Plan",
+        )
+        last_typo_wrong_dob = SearchRowSummary(
+            row_index=1,
+            first_name="AVERY",
+            last_name="KESTRELA",
+            dob=date(1990, 1, 1),
+            member_id="90000000021",
+            plan_name="Synthetic Plan",
+        )
+        last_two_edits = SearchRowSummary(
+            row_index=2,
+            first_name="AVERY",
+            last_name="KESTREL",
+            dob=date(1992, 4, 20),
+            member_id="90000000022",
+            plan_name="Synthetic Plan",
+        )
+        self.assertEqual(
+            filter_matching_rows(p_last, [last_typo_ok, last_typo_wrong_dob, last_two_edits])[0],
+            [last_typo_ok],
+        )
+
+        p_first = PatientInput(first_name="Aurelia", last_name="Jordan", dob=date(1993, 5, 10))
+        first_typo_ok = SearchRowSummary(
+            row_index=0,
+            first_name="AURELA",
+            last_name="JORDAN",
+            dob=date(1993, 5, 10),
+            member_id="90000000023",
+            plan_name="Synthetic Plan",
+        )
+        self.assertEqual(filter_matching_rows(p_first, [first_typo_ok])[0], [first_typo_ok])
+
+        # Short 3-letter surname must NOT fuzzy-match (e.g. Lin vs Lim)
+        p_short = PatientInput(first_name="Amy", last_name="Lin", dob=date(1993, 5, 10))
+        short_row = SearchRowSummary(
+            row_index=0,
+            first_name="AMY",
+            last_name="LIM",
+            dob=date(1993, 5, 10),
+            member_id="90000000024",
+            plan_name="Synthetic Plan",
+        )
+        self.assertEqual(filter_matching_rows(p_short, [short_row])[0], [])
+
 
 if __name__ == "__main__":
     unittest.main()

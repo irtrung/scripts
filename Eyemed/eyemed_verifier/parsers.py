@@ -565,6 +565,42 @@ def build_name_search_permutations(
     return candidates[:max_candidates]
 
 
+def _edit_distance_le_1(a: str, b: str) -> bool:
+    """Return True iff Levenshtein edit distance between a and b is <= 1."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for x, y in zip(a, b) if x != y) == 1
+    # Ensure a is shorter
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = 0
+    skipped = False
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif skipped:
+            return False
+        else:
+            skipped = True
+            j += 1
+    return True
+
+
+def _fuzzy_typo_match(a: str, b: str) -> bool:
+    """Allow a 1-letter typo when both tokens are >= 4 chars and share their 2-letter prefix."""
+    if min(len(a), len(b)) < 4:
+        return False
+    if a[:2] != b[:2]:
+        return False
+    return _edit_distance_le_1(a, b)
+
+
 def filter_matching_rows(
     patient: PatientInput,
     rows: list[SearchRowSummary],
@@ -593,6 +629,16 @@ def filter_matching_rows(
             ) and _first_name_compatible(patient.last_name, row.first_name):
                 exact_matches.append(row)
                 continue
+            if (
+                row.dob == patient.dob
+                and _first_name_compatible(patient.first_name, row.first_name)
+                and _fuzzy_typo_match(
+                    _strip_last_name_suffix(target_last),
+                    _strip_last_name_suffix(row_last),
+                )
+            ):
+                exact_matches.append(row)
+                continue
             if multi_token_tail and row.dob == patient.dob:
                 row_last_tokens = row_last.split()
                 row_first_tokens = _norm_name(row.first_name).split()
@@ -617,6 +663,11 @@ def filter_matching_rows(
         if row.dob == patient.dob:
             if first_ok:
                 exact_matches.append(row)
+            else:
+                p_first_tok = (_norm_name(patient.first_name).split() or [""])[0]
+                r_first_tok = (_norm_name(row.first_name).split() or [""])[0]
+                if _fuzzy_typo_match(p_first_tok, r_first_tok):
+                    exact_matches.append(row)
         else:
             # Different DOB: if first name ALSO matches (same person, wrong DOB in TAB/portal),
             # record as potential DOB mismatch (§3.10); otherwise it's a family member (§3.7).
