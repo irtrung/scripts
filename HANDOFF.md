@@ -1,7 +1,32 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-28
+- **Date:** 2026-12-29
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-29)
+- **6-rule truncated/incomplete TAB note fixes (`Eyemed/`, `Assignment/`, `TabNotes/`):**
+  - **No bare/incomplete `CLE`:**
+    - `Eyemed/` (`models.py`, `parsers.py`, `formatter.py`): added `premium_uc_allowance` (`CLE 0/UC-$60`); `format_cle_token()` returns `None` instead of emitting bare `CLE` or defaulting missing premium to `/0`.
+    - `Assignment/` (`models.py`, `parsers.py`, `runner.py`, `formatter.py`): added `ClFitBenefit` and `parse_vcp_cle_benefit()` (two-part `CLE std/prem` and flat allowance `CLE 60`), extracted from VCP `table#eligibility` / `table#memberBenefitsDisplayTable`.
+    - `TabNotes/tab_notes/note_engine.py`: rejects bare `CLE.`, trailing-slash `CLE 55/.`, and single-number `CLE` on EyeMed notes.
+  - **Full assignment plan names & allowance-only materials:**
+    - `Assignment/assignment_verifier/formatter.py`: `N. Notes` uses the full normalized plan name (e.g. `2HX AFLAC DAVIS CL 180`, `SPECTERA IM`) + copay + `CLE` token, trimming trailing plan words only if over 50 chars so copay and `CLE` stay intact.
+    - `Assignment/` & `Eyemed/` `parsers.py`: added allowance/copay dollar extraction ignoring `%` discount text (e.g. `"15% discount; $180 allowance"` → `CLS180`).
+    - `TabNotes/tab_notes/note_engine.py`: allows verbatim ALL-CAPS VCP plan headers in the header slot while still rejecting ALL-CAPS prose.
+  - **Complete text-box notes, `$0` kept, trailing order & VSP exam fixes:**
+    - `Assignment/assignment_verifier/formatter.py`: trailing order is `Primary` (if dependent) → `ID` → `Auth` (non-VSP only) → `-D` (normalized to `-A` in `TabNotes`).
+    - `Assignment/assignment_verifier/parsers.py`: future dates in VCP's `Member is Eligible?` column (e.g. `01/01/2027`) parse as `eligible=False, next_eligible=<date>` instead of `eligible=True`.
+    - `Assignment/assignment_verifier/runner.py`: only reads VSP exam reimbursement from `VSP EXAM $<n> ALLOW`, never from `CONTACT` / `FRAME` plan names.
+    - `Assignment/assignment_verifier/formatter.py`: refuses to guess `E0` when `exam.eligible=True` and `copay=None` (`needs_review` + `missing_exam_copay`).
+  - **`N. Notes` cross-check, missing-segment flags & EyeMed table wait:**
+    - `TabNotes/tab_notes/note_engine.py`, `models.py`, `io_loader.py`: rejects `N. Notes` dropping `CLE` present in `appointment_note`; propagates upstream `missing_*`, `assignment_lookup_needed`, and `blank_tab_insurer_check_other_carriers` flags into `flags` and `warnings`.
+    - `Eyemed/eyemed_verifier/runner.py`: waits up to 5s (and clicks `Show Member Benefits` if visible) when `#facetsElig` appears before `.member-benefits-table` finishes rendering.
+  - Updated `Eyemed/SPEC.md`, `Assignment/SPEC.md`, and `TabNotes/SPEC.md`.
+  - **Tests verified:** `Eyemed` **37/37 OK**, `Assignment` **49/49 OK**, `TabNotes` **42/42 OK**.
+- **Wed–Sat catch-up run status (Office PC, 2026-12-29, zero-PHI summary):**
+  - `Assignment` (VCP) `--read-only-submitted --write-tab-notes` for `2026-12-30`–`2027-01-01` (12 records): exit `0` — `3` `eligible` (`TabNotes`: `2` skipped `already_approved`, `1` `needs_review` no schedule match), `3` `portal_error`, `6` `not_submitted_in_vcp`.
+  - `Eyemed` catch-up (`2026_12_30`–`2027_01_02`, `--headless --delay 6`): aborted cleanly on `2026_12_30` with exit code `2` (`AccountLockedError` — temporary EyeMed search-volume lock detected; zero retries; `2026_12_31`–`2027_01_02` not attempted).
+  - Note: EyeMed anti-lockout (`00587a0`) and typo matching (`ba3ae4d`) were already committed on `main`. Unrelated local edits in `Claims/` and untracked `Eyemed/em_scorecard.py` were left unstaged.
 
 ## Completed (Office PC, 2026-12-28)
 - **Not-using-insurance `OOP unconfirmed` & `-D/-A` sign-off guard (`TabNotes/`, `Eyemed/`, `Assignment/`):**
@@ -173,6 +198,7 @@
 - Added `AGENTS.md` and `HANDOFF.md` for Git-based cross-machine handoff (`handoff` / `resume`).
 
 ## Open Items / Next Steps (Office PC)
+0. Once EyeMed's temporary search-volume lock clears, run Wed–Sat EyeMed catch-up (`inputs/eyemed_2026_12_30.json` through `eyemed_2027_01_02.json`) one day at a time with `--delay 6 --write-tab-notes`, and review the `3` `portal_error` + `6` `not_submitted_in_vcp` VCP items from the `2026-12-30`–`2027-01-01` run.
 1. Run and spot-check `Claims` `--mode payments --dry-run-live` and live batched payment recording in RevolutionEHR.
 2. Confirm the Task Scheduler job runs cleanly (Last Run Result 0) and that a real new booking sends `NEW MM/DD`.
 3. `TabNotes` is ready for live use; optional spot-check: run `--supervised` once on an `Incomplete` NP appointment to observe the live `Send Email Reminder` click.

@@ -116,7 +116,7 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
             res.appointment_note,
             "12/01/26 SPECTERA IM E10. F200. SV20. CLS150. ID 987654321. Auth 123456789. -D",
         )
-        self.assertEqual(res.notes_column_note, "PN Spectera 10.")
+        self.assertEqual(res.notes_column_note, "PN SPECTERA IM 10.")
         self.assertEqual(
             res.filing_line,
             "Priya Nair | DOS 12/01/26 | SPECTERA IM | ID 987654321 | Auth 123456789 | DOB 03/15/1992",
@@ -228,7 +228,7 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         res_spec = evaluate_verification(pat_spec, [plan_spec], verification_date=VERIF_DATE)
         self.assertEqual(
             res_spec.appointment_note,
-            "12/01/26 SPECTERA U6 E10. F150. SV15. CLS150. ID 777888999. Auth AUTH42. Primary Park, Hannah 2/9/83. -D",
+            "12/01/26 SPECTERA U6 E10. F150. SV15. CLS150. Primary Park, Hannah 2/9/83. ID 777888999. Auth AUTH42. -D",
         )
 
 
@@ -350,7 +350,7 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
         lines = res.appointment_note.splitlines()
         self.assertEqual(
             lines[0],
-            "12/01/26 SPECTERA 7P E15. F130. SV25. CLS130. ID 333222111. Auth A999. Primary Kim, Min. -D",
+            "12/01/26 SPECTERA 7P E15. F130. SV25. CLS130. Primary Kim, Min. ID 333222111. Auth A999. -D",
         )
         self.assertEqual(lines[1], DEFAULT_1900_OPERATOR_NOTE)
 
@@ -602,6 +602,15 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
         self.assertEqual(ex_vsp_lbl.copay, 10)
         self.assertEqual(ex_vsp_lbl.reimbursement, 45)
 
+        ex_vsp_cross = parse_vcp_exam_fields(
+            eligible_text="Yes",
+            copay_text="$25",
+            reimbursement_text="VSP EXAM $45 ALLOW $25 CPY TARGET",
+            is_vsp=True,
+        )
+        self.assertEqual(ex_vsp_cross.copay, 25)
+        self.assertEqual(ex_vsp_cross.reimbursement, 45)
+
         ex_non_vsp = parse_vcp_exam_fields(
             eligible_text="Yes",
             copay_text="Copay $10 and $45 Allowance",
@@ -617,6 +626,86 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
         self.assertEqual(len(json_pts), 5)
         self.assertEqual(len(csv_pts), 5)
         self.assertEqual([p.tab_display_name for p in json_pts], [p.tab_display_name for p in csv_pts])
+
+    def test_truncation_fixes_future_date_contact_plan_assignment_cle_and_allowance(self) -> None:
+        from assignment_verifier.parsers import (
+            parse_vcp_allowance_benefit,
+            parse_vcp_cle_benefit,
+        )
+
+        # 1. Future date directly in 'Member is Eligible?' column must be eligible=False (never E0/105!)
+        ex_future = parse_vcp_exam_fields(
+            eligible_text="01/01/2027",
+            copay_text=None,
+            reimbursement_text=None,
+            is_vsp=True,
+        )
+        self.assertFalse(ex_future.eligible)
+        self.assertEqual(ex_future.next_eligible, date(2027, 1, 1))
+        self.assertIsNone(ex_future.copay)
+        self.assertIsNone(ex_future.reimbursement)
+
+        # 2. Eligible exam with copay=None MUST return needs_review + missing_exam_copay (never guess E0)
+        p_vsp = PatientInput(first_name="Alex", last_name="Stone", dob=date(1990, 2, 2), carrier="VSP", ssn_last4="1234")
+        plan_missing_copay = PlanBenefit(
+            plan_name="VSP CONTACT $105 ALLOW PLAN TARGET",
+            member_id="1234",
+            exam=ExamBenefit(eligible=True, copay=None, reimbursement=None),
+            verified_via="VCP",
+        )
+        res_mc = evaluate_verification(p_vsp, [plan_missing_copay], verification_date=VERIF_DATE)
+        self.assertEqual(res_mc.status, "needs_review")
+        self.assertIn("missing_exam_copay", res_mc.flags)
+        self.assertIsNone(res_mc.appointment_note)
+
+        # 3. Allowance-only materials ignore '% discount' text ('15% discount; $180 allowance' -> CLS180)
+        cls_ben = parse_vcp_allowance_benefit("contacts", "15% discount; $180 allowance after 15%")
+        self.assertIsNotNone(cls_ben)
+        assert cls_ben is not None
+        self.assertEqual(cls_ben.allowance, 180)
+
+        # 4. Full assignment plan name + flat CLE 60 in both appointment_note and notes_column_note
+        p_davis = PatientInput(first_name="Sam", last_name="Kerr", dob=date(1988, 6, 1), carrier="Davis", member_id="555111222")
+        cle_60 = parse_vcp_cle_benefit("$60 allowance")
+        plan_davis = PlanBenefit(
+            plan_name="2HX AFLAC DAVIS CL 180",
+            member_id="555111222",
+            auth_id="998877",
+            exam=ExamBenefit(eligible=True, copay=0),
+            cl_fit=cle_60,
+            frame=FrameBenefit(allowance=200),
+            sv=SvBenefit(copay=0),
+            contacts=cls_ben,
+            verified_via="VCP",
+            vcp_patient_dob=date(1988, 6, 1),
+        )
+        res_davis = evaluate_verification(p_davis, [plan_davis], verification_date=VERIF_DATE)
+        self.assertEqual(
+            res_davis.appointment_note,
+            "12/01/26 2HX AFLAC DAVIS CL 180 E0. CLE 60. F200. SV0. CLS180. ID 555111222. Auth 998877. -D",
+        )
+        self.assertEqual(res_davis.notes_column_note, "SK 2HX AFLAC DAVIS CL 180 0. CLE 60.")
+        self.assertEqual(res_davis.flags, [])
+
+        # 5. Missing CLE on non-VSP assignment plan flags missing_cle + assignment_lookup_needed
+        plan_no_cle = PlanBenefit(
+            plan_name="FEP BLUE CROSS BLUE SHIELD FEH HIGH CL 150",
+            member_id="555111223",
+            auth_id="998878",
+            exam=ExamBenefit(eligible=True, copay=0),
+            cl_fit=None,
+            frame=FrameBenefit(allowance=200),
+            sv=None,
+            contacts=ContactsBenefit(allowance=150),
+            verified_via="VCP",
+            vcp_patient_dob=date(1988, 6, 1),
+        )
+        res_nc = evaluate_verification(p_davis, [plan_no_cle], verification_date=VERIF_DATE)
+        self.assertIn("missing_cle", res_nc.flags)
+        self.assertIn("assignment_lookup_needed", res_nc.flags)
+        self.assertIn("missing_sv", res_nc.flags)
+        self.assertTrue((res_nc.notes_column_note or "").startswith("SK FEP BLUE CROSS BLUE SHIELD"))
+        self.assertLessEqual(len(res_nc.notes_column_note or ""), 50)
 
 
 if __name__ == "__main__":

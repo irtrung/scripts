@@ -122,9 +122,46 @@ def is_ascii(text: str) -> bool:
         return False
 
 
+BARE_OR_INCOMPLETE_CLE_RE = re.compile(
+    r"\bCLE(?:\s*$|\s*[.,;])"
+    r"|\bCLE\s+(?:[0-9%$A-Za-z-]+/+(?:\s*$|\s*[.,;])|/+[0-9%$A-Za-z-]+)",
+    re.IGNORECASE,
+)
+EM_CLE_TOKEN_RE = re.compile(
+    r"\bCLE\s+([^.,;]+)",
+    re.IGNORECASE,
+)
+
+
+def _strip_plan_header_for_caps_check(text: str) -> str:
+    """Strip verbatim VCP/assignment plan header before checking remaining prose for ALL CAPS."""
+    # Appointment note: '<date> <PLAN HEADER> E10. ...' / 'exam eligible' / 'not eligible' / 'not found' / 'need ID'
+    m_appt = re.match(
+        r"^\s*\d{1,2}/\d{1,2}/\d{2}\s+(.+?)\s+(?=(?:E(?:\d|/)|exam\s+eligible\b|not\s+eligible\b|not\s+found\b|need\s+ID\b|materials\s+only\b))",
+        text,
+        re.IGNORECASE,
+    )
+    if m_appt:
+        return text[m_appt.end():]
+    # Notes column: '<INITIALS> <PLAN HEADER> <copay>.' / 'not eligible' / 'not found' / 'need ID'
+    m_col = re.match(
+        r"^\s*(?:\[DIF\]\s+)?[A-Z]{2,4}\s+(.+?)\s+(?=(?:\d+\.|exam\s+eligible\b|not\s+eligible\b|not\s+found\b|need\s+ID\b|OOP\b))",
+        text,
+        re.IGNORECASE,
+    )
+    if m_col:
+        return text[m_col.end():]
+    return text
+
+
 def has_disallowed_all_caps(text: str) -> bool:
-    """Detect all-caps prose sentences (§2.1: normal sentence case — no all caps)."""
-    words = re.findall(r"[A-Za-z]{3,}", text)
+    """Detect all-caps prose sentences (§2.1: normal sentence case — no all caps).
+
+    Allows verbatim VCP assignment plan names (e.g. '2HX AFLAC DAVIS CL 180') in the header slot.
+    """
+    prose_lines = [_strip_plan_header_for_caps_check(ln) for ln in text.splitlines() if ln.strip()]
+    checked = " ".join(prose_lines)
+    words = re.findall(r"[A-Za-z]{3,}", checked)
     if len(words) < 3:
         return False
     disallowed_caps = [w for w in words if w.isupper() and w not in ALLOWED_UPPER_TOKENS]
@@ -172,6 +209,19 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
             is_vsp_line = bool(re.match(r"^\d{1,2}/\d{1,2}/\d{2}\s+VSP\b", stripped, re.IGNORECASE))
             if (is_vsp_carrier or is_vsp_line) and re.search(r"\bAuth\b", stripped, re.IGNORECASE):
                 errors.append(f"VSP appointment_note line {idx} must not contain 'Auth' (§2.1)")
+            if BARE_OR_INCOMPLETE_CLE_RE.search(stripped):
+                errors.append(f"appointment_note line {idx} has bare/incomplete CLE token (Rule 1)")
+            is_em_line = bool(
+                (verif.carrier or "").strip().upper() in {"EM", "EYEMED"}
+                or re.match(r"^\d{1,2}/\d{1,2}/\d{2}\s+EM\b", stripped, re.IGNORECASE)
+            )
+            if is_em_line:
+                for m_cle in EM_CLE_TOKEN_RE.finditer(stripped):
+                    cle_body = m_cle.group(1).strip()
+                    if "/" not in cle_body or re.match(r"^/|/$", cle_body):
+                        errors.append(
+                            f"EyeMed appointment_note line {idx} CLE token must include both standard and premium figures (got 'CLE {cle_body}')"
+                        )
             if len(stripped) > TEXT_BOX_LINE_CAP:
                 warnings.append(
                     f"appointment_note line {idx} is {len(stripped)} chars (TAB cap {TEXT_BOX_LINE_CAP})"
@@ -184,10 +234,37 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
             errors.append("notes_column_note must never contain '-A' or '-D' (§2.1)")
         if has_disallowed_all_caps(col_note):
             errors.append("notes_column_note contains all-caps prose (§2.1)")
+        if BARE_OR_INCOMPLETE_CLE_RE.search(col_note):
+            errors.append("notes_column_note has bare/incomplete CLE token (Rule 1)")
+        is_em_col = bool(
+            (verif.carrier or "").strip().upper() in {"EM", "EYEMED"}
+            or re.match(r"^(?:\[DIF\]\s+)?[A-Z]{2,4}\s+EM\b", col_note, re.IGNORECASE)
+        )
+        if is_em_col:
+            for m_cle in EM_CLE_TOKEN_RE.finditer(col_note):
+                cle_body = m_cle.group(1).strip()
+                if "/" not in cle_body or re.match(r"^/|/$", cle_body):
+                    errors.append(
+                        f"EyeMed notes_column_note CLE token must include both standard and premium figures (got 'CLE {cle_body}')"
+                    )
         if len(col_note) > NOTES_COLUMN_CAP:
             warnings.append(
                 f"notes_column_note is {len(col_note)} chars (TAB event-name cap {NOTES_COLUMN_CAP})"
             )
+
+    # Rule 4: For eligible notes, N. Notes must not drop CLE figures present in appointment_note
+    if appt_note and col_note and verif.status == "eligible":
+        m_appt_cle = EM_CLE_TOKEN_RE.search(appt_note)
+        if m_appt_cle:
+            appt_cle_val = m_appt_cle.group(1).strip()
+            # Strip trailing 'eligible M/D/YY' when comparing core numeric figures
+            appt_cle_core = re.sub(r"\s+eligible\s+\S+$", "", appt_cle_val, flags=re.IGNORECASE).strip()
+            if not re.search(r"\bCLE\b", col_note, re.IGNORECASE):
+                errors.append("notes_column_note dropped CLE details present in appointment_note (Rule 4)")
+            elif appt_cle_core and appt_cle_core.lower() not in col_note.lower():
+                errors.append(
+                    f"notes_column_note CLE figures do not match appointment_note ('CLE {appt_cle_core}', Rule 4)"
+                )
 
     if verif.status in {"not_eligible", "materials_only"} or verif.materials_only:
         if appt_note and re.search(r"\bOptos\b", appt_note, re.IGNORECASE):
@@ -526,6 +603,12 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
         plan.flags.append("needs_lee_check")
     if flags.needs_exam_oop_confirmation:
         plan.flags.append("needs_exam_oop_confirmation")
+    for extra_flag in flags.extra_flags:
+        if extra_flag not in plan.flags:
+            plan.flags.append(extra_flag)
+        warn_msg = f"Upstream flag: {extra_flag}"
+        if warn_msg not in plan.warnings:
+            plan.warnings.append(warn_msg)
 
     # 5. Same-day patient-initiated cancel / reschedule (§2.2.20 & §3.11)
     if flags.same_day_cancel is not None:

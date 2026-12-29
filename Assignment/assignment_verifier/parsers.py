@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from .models import (
+    ClFitBenefit,
     ContactsBenefit,
     ExamBenefit,
     FrameBenefit,
@@ -601,6 +602,11 @@ def has_extra_portal_first_name(tab_first: str, portal_first: str | None) -> boo
     return bool(pf and tf and pf != tf and len(pf.split()) > len(tf.split()))
 
 
+def _to_num(raw: str) -> int | float:
+    val = float(raw)
+    return int(val) if val.is_integer() else val
+
+
 def _extract_number(text: str | None) -> int | float | None:
     if not text:
         return None
@@ -609,8 +615,50 @@ def _extract_number(text: str | None) -> int | float | None:
     m = re.search(r"\$?\s*(\d+(?:\.\d+)?)", text)
     if not m:
         return None
-    val = float(m.group(1))
-    return int(val) if val.is_integer() else val
+    return _to_num(m.group(1))
+
+
+def _extract_copay_dollar(text: str | None) -> int | float | None:
+    """Extract a dollar copay while ignoring percentage discounts (e.g. '15% off')."""
+    if not text:
+        return None
+    if re.search(r"\bcovered\s+in\s+full\b|\bno\s+copay\b", text, re.IGNORECASE):
+        return 0
+    m_labeled = re.search(
+        r"\$\s*(\d+(?:\.\d+)?)\s*(?:copay|cpy)\b|(?:copay|cpy)\s*:?\s*\$?\s*(\d+(?:\.\d+)?)(?!\s*%)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_labeled:
+        return _to_num(next(g for g in m_labeled.groups() if g is not None))
+    m_dollar = re.search(r"\$\s*(\d+(?:\.\d+)?)(?!\s*%)", text)
+    if m_dollar:
+        return _to_num(m_dollar.group(1))
+    scrubbed = re.sub(r"\b(?:after\s+)?\d+(?:\.\d+)?\s*%(?:\s*(?:off|discount))?", " ", text, flags=re.IGNORECASE)
+    m_bare = re.search(r"\b(\d+(?:\.\d+)?)\b", scrubbed)
+    return _to_num(m_bare.group(1)) if m_bare else None
+
+
+def _extract_allowance_dollar(text: str | None) -> int | float | None:
+    """Extract a dollar allowance ONLY, ignoring '% discount' / 'after 15%' text."""
+    if not text:
+        return None
+    m_allow = re.search(
+        r"\$\s*(\d+(?:\.\d+)?)\s*allow(?:ance)?\b|allow(?:ance)?\s*(?:of\s*)?\$\s*(\d+(?:\.\d+)?)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_allow:
+        return _to_num(next(g for g in m_allow.groups() if g is not None))
+    # Any dollar amount NOT immediately preceded by 'copay'/'cpy' and NOT followed by '%'
+    for m_dollar in re.finditer(r"(?:(copay|cpy)\s*:?\s*)?\$\s*(\d+(?:\.\d+)?)(?!\s*%)", text, re.IGNORECASE):
+        if m_dollar.group(1):
+            continue
+        return _to_num(m_dollar.group(2))
+    scrubbed = re.sub(r"\b(?:after\s+)?\d+(?:\.\d+)?\s*%(?:\s*(?:off|discount))?", " ", text, flags=re.IGNORECASE)
+    scrubbed = re.sub(r"\b(?:copay|cpy)\s*:?\s*\d+(?:\.\d+)?", " ", scrubbed, flags=re.IGNORECASE)
+    m_bare = re.search(r"\b(\d+(?:\.\d+)?)\b", scrubbed)
+    return _to_num(m_bare.group(1)) if m_bare else None
 
 
 def parse_vcp_exam_fields(
@@ -626,14 +674,26 @@ def parse_vcp_exam_fields(
     low = combined.lower()
 
     eligible: bool
+    future_elig_from_col: date | None = None
     if eligible_text and eligible_text.strip():
         el_low = eligible_text.strip().lower()
-        if el_low in {"yes", "eligible", "true", "active", "y", "authorized", "available"}:
+        positive_kw = bool(
+            re.search(r"\b(?:yes|eligible|true|active|y|authorized|available)\b", el_low)
+        )
+        negative_kw = bool(
+            re.search(r"\b(?:no|not\s+eligible|ineligible|false|inactive|n)\b", el_low)
+        )
+        m_el_dt = re.search(r"(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})", el_low)
+        if m_el_dt and not (positive_kw and not negative_kw):
+            # VCP places a future eligibility date directly in the 'Member is Eligible?' column (e.g. '01/01/2027').
+            eligible = False
+            future_elig_from_col = parse_date(m_el_dt.group(1))
+        elif el_low in {"yes", "eligible", "true", "active", "y", "authorized", "available"}:
             eligible = True
         elif el_low in {"no", "not eligible", "ineligible", "false", "inactive", "n"}:
             eligible = False
         else:
-            eligible = not bool(re.search(r"\bnot\s+eligible\b|\bineligible\b|\binactive\b", el_low))
+            eligible = not negative_kw
     else:
         eligible = not bool(re.search(r"\bnot\s+eligible\b|\bineligible\b|\binactive\b", low))
 
@@ -657,29 +717,23 @@ def parse_vcp_exam_fields(
         )
         slash_m = re.search(r"\$?\s*(\d+(?:\.\d+)?)\s*/\s*\$?\s*(\d+(?:\.\d+)?)", copay_text)
         if copay_and_allow_m:
-            c_v = float(copay_and_allow_m.group(1))
-            r_v = float(copay_and_allow_m.group(2))
-            copay = int(c_v) if c_v.is_integer() else c_v
+            copay = _to_num(copay_and_allow_m.group(1))
             if is_vsp:
-                reimbursement = int(r_v) if r_v.is_integer() else r_v
+                reimbursement = _to_num(copay_and_allow_m.group(2))
         elif allow_then_cpy_m:
-            r_v = float(allow_then_cpy_m.group(1))
-            c_v = float(allow_then_cpy_m.group(2))
-            copay = int(c_v) if c_v.is_integer() else c_v
+            copay = _to_num(allow_then_cpy_m.group(2))
             if is_vsp:
-                reimbursement = int(r_v) if r_v.is_integer() else r_v
+                reimbursement = _to_num(allow_then_cpy_m.group(1))
         elif slash_m and is_vsp:
-            c_v = float(slash_m.group(1))
-            r_v = float(slash_m.group(2))
-            copay = int(c_v) if c_v.is_integer() else c_v
-            reimbursement = int(r_v) if r_v.is_integer() else r_v
+            copay = _to_num(slash_m.group(1))
+            reimbursement = _to_num(slash_m.group(2))
         else:
-            copay = _extract_number(copay_text)
+            copay = _extract_copay_dollar(copay_text)
 
     if is_vsp and reimbursement is None and reimbursement_text:
-        reimbursement = _extract_number(reimbursement_text)
+        reimbursement = _extract_allowance_dollar(reimbursement_text)
 
-    next_dt = parse_date(next_eligible_text)
+    next_dt = parse_date(next_eligible_text) or future_elig_from_col
     if next_dt is None and not eligible and combined:
         m_dt = re.search(r"(\d{1,2}/\d{1,2}/\d{2,4})", combined)
         if m_dt:
@@ -699,15 +753,24 @@ def parse_vcp_allowance_benefit(
     eligible_text: str | None = None,
     next_eligible_text: str | date | None = None,
 ) -> FrameBenefit | ContactsBenefit | None:
-    """Parse VCP Frame or Contacts allowance + per-benefit eligibility/date (§2.5 & §3.17)."""
+    """Parse VCP Frame or Contacts allowance + per-benefit eligibility/date (§2.5 & §3.17).
+
+    Always extracts dollar allowance ONLY and ignores '% discount' text.
+    """
     if not any((amount_text, eligible_text, next_eligible_text)):
         return None
-    amt = _extract_number(amount_text)
+    amt = _extract_allowance_dollar(amount_text)
     next_dt = parse_date(next_eligible_text)
     elig = True
-    if eligible_text and eligible_text.strip().lower() in {"no", "not eligible", "ineligible", "false", "n"}:
-        elig = False
-    elif next_dt is not None and not eligible_text:
+    if eligible_text and eligible_text.strip():
+        el_low = eligible_text.strip().lower()
+        m_el_dt = re.search(r"(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})", el_low)
+        if el_low in {"no", "not eligible", "ineligible", "false", "n"}:
+            elig = False
+        elif m_el_dt and not re.search(r"\b(?:yes|eligible|true|active|y|authorized|available)\b", el_low):
+            elig = False
+            next_dt = next_dt or parse_date(m_el_dt.group(1))
+    elif next_dt is not None:
         elig = False
 
     if kind == "frame":
@@ -723,11 +786,122 @@ def parse_vcp_sv_benefit(
     """Parse VCP Single Vision (SV) lens copay + per-benefit eligibility/date (§2.5 & §3.17)."""
     if not any((copay_text, eligible_text, next_eligible_text)):
         return None
-    copay = _extract_number(copay_text)
+    copay = _extract_copay_dollar(copay_text)
     next_dt = parse_date(next_eligible_text)
     elig = True
-    if eligible_text and eligible_text.strip().lower() in {"no", "not eligible", "ineligible", "false", "n"}:
-        elig = False
-    elif next_dt is not None and not eligible_text:
+    if eligible_text and eligible_text.strip():
+        el_low = eligible_text.strip().lower()
+        m_el_dt = re.search(r"(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})", el_low)
+        if el_low in {"no", "not eligible", "ineligible", "false", "n"}:
+            elig = False
+        elif m_el_dt and not re.search(r"\b(?:yes|eligible|true|active|y|authorized|available)\b", el_low):
+            elig = False
+            next_dt = next_dt or parse_date(m_el_dt.group(1))
+    elif next_dt is not None:
         elig = False
     return SvBenefit(copay=copay, eligible=elig, next_eligible=next_dt)
+
+
+def parse_vcp_cle_benefit(
+    value_text: str | None,
+    eligible_text: str | None = None,
+    next_eligible_text: str | date | None = None,
+) -> ClFitBenefit | None:
+    """Parse VCP / assignment Contact Lens Fit & Follow-up (CLE) benefit.
+
+    Handles:
+      - Two-part standard/premium: '$55 / 10% off retail' -> 55/90%, '$0 / UC-$60', '$40 / $0'
+      - Flat fit allowance on assignment plans: '$60 allowance' / 'Up to $60' -> flat_allowance=60
+    Returns None when no numeric figure can be parsed (never emit bare 'CLE').
+    """
+    if not any((value_text, eligible_text, next_eligible_text)):
+        return None
+
+    next_dt = parse_date(next_eligible_text)
+    elig = True
+    if eligible_text and eligible_text.strip():
+        el_low = eligible_text.strip().lower()
+        m_el_dt = re.search(r"(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})", el_low)
+        if el_low in {"no", "not eligible", "ineligible", "false", "n"}:
+            elig = False
+        elif m_el_dt and not re.search(r"\b(?:yes|eligible|true|active|y|authorized|available)\b", el_low):
+            elig = False
+            next_dt = next_dt or parse_date(m_el_dt.group(1))
+    elif next_dt is not None:
+        elig = False
+
+    raw = " ".join((value_text or "").strip().split())
+    if not raw:
+        return None
+
+    # Two-part slash format: e.g. "$55 / 10% off retail", "$0 / UC-$60", "$40 / $0"
+    if "/" in raw:
+        std_part, prem_part = [p.strip() for p in raw.split("/", 1)]
+        std_copay = _extract_copay_dollar(std_part)
+        std_is_pct = False
+        if std_copay is None:
+            m_std_off = re.search(r"(\d+(?:\.\d+)?)\s*%\s*off\b", std_part, re.IGNORECASE)
+            m_std_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", std_part)
+            if re.search(r"\b(?:not\s+covered|no\s+coverage)\b|\bn/a\b", std_part, re.IGNORECASE):
+                std_copay = 100
+                std_is_pct = True
+            elif m_std_off:
+                std_copay = _to_num(str(100.0 - float(m_std_off.group(1))))
+                std_is_pct = True
+            elif m_std_pct:
+                std_copay = _to_num(m_std_pct.group(1))
+                std_is_pct = True
+
+        prem_pct: int | float | None = None
+        prem_allowance: int | float | None = None
+        prem_copay: int | float | None = None
+        prem_uc_allowance: int | float | None = None
+
+        m_off = re.search(r"(\d+(?:\.\d+)?)\s*%\s*off\b", prem_part, re.IGNORECASE)
+        m_of_ret = re.search(r"(\d+(?:\.\d+)?)\s*%\s*of\s+(?:retail|balance)", prem_part, re.IGNORECASE)
+        m_uc = re.search(
+            r"(?:uc|u\s*&\s*c|usual\s*(?:&|and)\s*customary)\s*-\s*\$?\s*(\d+(?:\.\d+)?)"
+            r"|(?:usual\s*(?:&|and)\s*customary|u\s*&\s*c)\s*(?:less|minus)\s*\$?\s*(\d+(?:\.\d+)?)"
+            r"|balance\s+over\s*\$?\s*(\d+(?:\.\d+)?)",
+            prem_part,
+            re.IGNORECASE,
+        )
+        if m_off:
+            prem_pct = _to_num(str(100.0 - float(m_off.group(1))))
+            m_less = re.search(r"(?:less|minus|-)\s*\$\s*(\d+(?:\.\d+)?)|\$\s*(\d+(?:\.\d+)?)\s*allow", prem_part, re.IGNORECASE)
+            if m_less:
+                prem_allowance = _to_num(next(g for g in m_less.groups() if g is not None))
+        elif m_of_ret:
+            prem_pct = _to_num(m_of_ret.group(1))
+            m_less = re.search(r"(?:less|minus|-)\s*\$\s*(\d+(?:\.\d+)?)", prem_part, re.IGNORECASE)
+            if m_less:
+                prem_allowance = _to_num(m_less.group(1))
+        elif m_uc:
+            prem_uc_allowance = _to_num(next(g for g in m_uc.groups() if g is not None))
+        else:
+            prem_copay = _extract_copay_dollar(prem_part)
+
+        if std_copay is not None and (
+            prem_pct is not None or prem_uc_allowance is not None or prem_copay is not None
+        ):
+            return ClFitBenefit(
+                standard_copay=std_copay,
+                premium_pct=prem_pct,
+                premium_allowance=prem_allowance,
+                premium_copay=prem_copay,
+                premium_uc_allowance=prem_uc_allowance,
+                standard_is_pct=std_is_pct,
+                eligible=elig,
+                next_eligible=next_dt,
+            )
+        return None
+
+    # Flat allowance on assignment plans (e.g. "$60 allowance" / "Up to $60")
+    flat_amt = _extract_allowance_dollar(raw)
+    if flat_amt is not None:
+        return ClFitBenefit(
+            flat_allowance=flat_amt,
+            eligible=elig,
+            next_eligible=next_dt,
+        )
+    return None

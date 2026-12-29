@@ -779,6 +779,86 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertEqual(parsed.verification.status, "need_id")
         self.assertEqual(parsed.verification.source, "assignment")
 
+    def test_validator_rejects_bare_or_incomplete_cle_and_notes_col_drop(self) -> None:
+        # Bare CLE in notes_column_note
+        bare_col = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. CLE 55/90%. F150. SV20. CLS150. ID 55500112233. -D",
+            notes_column_note="JR EM 10. CLE.",
+        )
+        errs, _ = validate_verification_notes(bare_col)
+        self.assertTrue(any("bare/incomplete CLE" in e for e in errs))
+
+        # Single-number CLE on EyeMed note (missing premium %)
+        single_em = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. CLE 55. F150. SV20. CLS150. ID 55500112233. -D",
+            notes_column_note="JR EM 10. CLE 55.",
+        )
+        errs_s, _ = validate_verification_notes(single_em)
+        self.assertTrue(any("both standard and premium" in e for e in errs_s))
+
+        # N. Notes dropped CLE present in appointment_note
+        dropped_col = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. CLE 55/90%. F150. SV20. CLS150. ID 55500112233. -D",
+            notes_column_note="JR EM 10.",
+        )
+        errs_d, _ = validate_verification_notes(dropped_col)
+        self.assertTrue(any("dropped CLE" in e for e in errs_d))
+
+        # Trailing slash CLE 55/ rejected
+        slash_em = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. CLE 55/. F150. SV20. CLS150. ID 55500112233. -D",
+            notes_column_note="JR EM 10. CLE 55/.",
+        )
+        errs_sl, _ = validate_verification_notes(slash_em)
+        self.assertTrue(any("CLE" in e for e in errs_sl))
+
+    def test_validator_allows_verbatim_vcp_plan_header_but_rejects_all_caps_prose(self) -> None:
+        vcp_ok = VerificationRecord(
+            status="eligible",
+            carrier="Davis",
+            appointment_note="12/01/26 FEP BLUE CROSS BLUE SHIELD FEH HIGH CL 150 E0. CLE 60. F200. SV0. CLS150. ID 555111222. Auth 998877. -D",
+            notes_column_note="SK FEP BLUE CROSS BLUE SHIELD 0. CLE 60.",
+        )
+        errs_ok, _ = validate_verification_notes(vcp_ok)
+        self.assertEqual(errs_ok, [])
+
+        bad_prose = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. PATIENT IS ELIGIBLE TODAY FOR EVERYTHING. ID 555111222. -D",
+            notes_column_note="JR EM 10.",
+        )
+        errs_bad, _ = validate_verification_notes(bad_prose)
+        self.assertTrue(any("all-caps prose" in e for e in errs_bad))
+
+    def test_missing_segment_flags_propagate_to_plan_warnings(self) -> None:
+        raw = {
+            "patient": "Reyes, Jordan",
+            "dob": "1988-04-12",
+            "date_of_service": "2026-12-01",
+            "appointment_time": "10:10 AM",
+            "exam_type": "EP",
+            "carrier": "Davis",
+            "status": "eligible",
+            "tab_status": "Approved",
+            "appointment_note": "12/01/26 2HX AFLAC DAVIS CL 180 E20. F180. CLS180. ID 555111222. Auth 998877. -D",
+            "notes_column_note": "JR 2HX AFLAC DAVIS CL 180 20.",
+            "flags": ["missing_cle", "missing_sv", "assignment_lookup_needed"],
+        }
+        inp = parse_input_record(raw)
+        plan = build_note_plan(inp, live_tab=TabState(appointment_status="Confirmed"))
+        for fl in ("missing_cle", "missing_sv", "assignment_lookup_needed"):
+            self.assertIn(fl, plan.flags)
+            self.assertIn(f"Upstream flag: {fl}", plan.warnings)
+
 
 if __name__ == "__main__":
     unittest.main()

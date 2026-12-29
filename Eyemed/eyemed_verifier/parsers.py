@@ -309,6 +309,7 @@ def parse_cle_text(standard_text: str, premium_text: str) -> ClFitBenefit:
     prem_pct: int | float | None = None
     prem_allowance: int | float | None = None
     prem_copay: int | float | None = None
+    prem_uc_allowance: int | float | None = None
 
     # Check '<X>% off retail' -> patient pays (100 - X)%
     m_off = re.search(r"(\d+(?:\.\d+)?)\s*%\s*off\b", premium_text, re.IGNORECASE)
@@ -340,13 +341,37 @@ def parse_cle_text(standard_text: str, premium_text: str) -> ClFitBenefit:
             allow_v = float(m_less.group(1))
             prem_allowance = int(allow_v) if allow_v.is_integer() else allow_v
     else:
-        prem_copay = _extract_first_dollar(premium_text)
+        m_uc = re.search(
+            r"(?:usual\s*(?:&|and)\s*customary|u\s*&\s*c)\s*(?:less|minus|-)\s*\$\s*(\d+(?:\.\d+)?)"
+            r"|balance\s+over\s*\$\s*(\d+(?:\.\d+)?)"
+            r"|up\s+to\s*\$\s*(\d+(?:\.\d+)?)\s*(?:allowance)?",
+            premium_text,
+            re.IGNORECASE,
+        )
+        m_allow_only = None
+        if not m_uc and not re.search(r"\bcopay\b", premium_text, re.IGNORECASE):
+            m_allow_only = re.search(
+                r"\$\s*(\d+(?:\.\d+)?)\s*allowance|allowance\s*(?:of\s*)?\$\s*(\d+(?:\.\d+)?)",
+                premium_text,
+                re.IGNORECASE,
+            )
+        if m_uc:
+            uc_raw = next(g for g in m_uc.groups() if g is not None)
+            uc_v = float(uc_raw)
+            prem_uc_allowance = int(uc_v) if uc_v.is_integer() else uc_v
+        elif m_allow_only:
+            uc_raw = next(g for g in m_allow_only.groups() if g is not None)
+            uc_v = float(uc_raw)
+            prem_uc_allowance = int(uc_v) if uc_v.is_integer() else uc_v
+        else:
+            prem_copay = _extract_first_dollar(premium_text)
 
     return ClFitBenefit(
         standard_copay=std_copay,
         premium_pct=prem_pct,
         premium_allowance=prem_allowance,
         premium_copay=prem_copay,
+        premium_uc_allowance=prem_uc_allowance,
         standard_is_pct=std_is_pct,
     )
 
@@ -358,7 +383,11 @@ def parse_frame_text(
 ) -> FrameBenefit:
     """Parse Frame benefit text (§2.3 & §2.4)."""
     next_dt = parse_date(next_eligible)
-    m_allow = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*allowance", text, re.IGNORECASE)
+    m_allow = re.search(
+        r"\$\s*(\d+(?:\.\d+)?)\s*allowance|allowance\s*(?:of\s*)?\$\s*(\d+(?:\.\d+)?)|up\s+to\s*\$\s*(\d+(?:\.\d+)?)",
+        text,
+        re.IGNORECASE,
+    )
     m_copay = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*copay", text, re.IGNORECASE)
     m_over = re.search(
         r"(\d+(?:\.\d+)?)\s*%\s*off\s+balance", text, re.IGNORECASE
@@ -366,7 +395,7 @@ def parse_frame_text(
 
     allowance: int | float | None = None
     if m_allow:
-        v = float(m_allow.group(1))
+        v = float(next(g for g in m_allow.groups() if g is not None))
         allowance = int(v) if v.is_integer() else v
 
     copay: int | float | None = 0
@@ -434,10 +463,14 @@ def parse_contacts_text(
             re.IGNORECASE,
         )
     )
-    m_allow = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*allowance", combined, re.IGNORECASE)
+    m_allow = re.search(
+        r"\$\s*(\d+(?:\.\d+)?)\s*allowance|allowance\s*(?:of\s*)?\$\s*(\d+(?:\.\d+)?)|up\s+to\s*\$\s*(\d+(?:\.\d+)?)",
+        combined,
+        re.IGNORECASE,
+    )
     allowance: int | float | None = None
     if m_allow:
-        v = float(m_allow.group(1))
+        v = float(next(g for g in m_allow.groups() if g is not None))
         allowance = int(v) if v.is_integer() else v
 
     m_copay = re.search(r"\$\s*(\d+(?:\.\d+)?)\s*copay", combined, re.IGNORECASE)

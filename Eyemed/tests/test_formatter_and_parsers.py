@@ -872,6 +872,56 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         )
         self.assertEqual(filter_matching_rows(p_short, [short_row])[0], [])
 
+    def test_truncation_fixes_cle_uc_incomplete_zero_and_missing_flags(self) -> None:
+        patient = PatientInput(first_name="Alex", last_name="Kim", dob=date(1990, 5, 10))
+
+        # 1. UC-allowance CLE format ('CLE 0/UC-$60') + allowance-only ignoring % discount
+        cle_uc = parse_cle_text("$0 copay", "Usual & Customary less $60")
+        self.assertEqual(cle_uc.standard_copay, 0)
+        self.assertEqual(cle_uc.premium_uc_allowance, 60)
+        self.assertIsNone(cle_uc.premium_copay)
+
+        plan_uc = PlanBenefit(
+            plan_name="Synthetic UC Plan",
+            member_id="900000001",
+            exam=ExamBenefit(eligible=True, copay=0),
+            cl_fit=cle_uc,
+            frame=parse_frame_text("Allowance of $180; 20% off balance"),
+            sv=SvBenefit(copay=0),
+            contacts=parse_contacts_text("$150 allowance; 15% off balance over allowance"),
+        )
+        res_uc = evaluate_verification(patient, [plan_uc], verification_date=VERIF_DATE)
+        self.assertEqual(res_uc.status, "eligible")
+        self.assertEqual(
+            res_uc.appointment_note,
+            "12/01/26 EM E0. CLE 0/UC-$60. F180. SV0. CLS150. ID 900000001. -D",
+        )
+        self.assertEqual(res_uc.notes_column_note, "AK EM 0. CLE 0/UC-$60.")
+        self.assertEqual(res_uc.flags, [])
+
+        # 2. Incomplete CLE (missing premium) omits CLE token and emits missing_cle (never bare 'CLE.' or fake '/0')
+        incomplete_cle = ClFitBenefit(standard_copay=55, premium_pct=None, premium_copay=None)
+        plan_inc = PlanBenefit(
+            plan_name="Synthetic Incomplete Plan",
+            member_id="900000002",
+            exam=ExamBenefit(eligible=True, copay=10),
+            cl_fit=incomplete_cle,
+            frame=None,
+            sv=None,
+            contacts=None,
+        )
+        res_inc = evaluate_verification(patient, [plan_inc], verification_date=VERIF_DATE)
+        self.assertNotIn("CLE", res_inc.appointment_note or "")
+        self.assertNotIn("CLE", res_inc.notes_column_note or "")
+        for f in ("missing_cle", "missing_frame", "missing_sv", "missing_cls"):
+            self.assertIn(f, res_inc.flags)
+
+        # 3. Blank TAB insurer + not_found flags blank_tab_insurer_check_other_carriers
+        p_blank = PatientInput(first_name="Sam", last_name="Lee", dob=date(1992, 1, 1), tab_insurer=None)
+        res_nf = evaluate_verification(p_blank, [], verification_date=VERIF_DATE)
+        self.assertEqual(res_nf.status, "not_found")
+        self.assertIn("blank_tab_insurer_check_other_carriers", res_nf.flags)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,19 +61,26 @@ class _MaterialItem:
     next_eligible: date | None
 
 
-def format_cle_token(cl_fit: ClFitBenefit) -> str:
-    """Format CLE segment token, e.g. 'CLE 0/90%-55', 'CLE 40/90%', 'CLE 100%/90%', or 'CLE 0/0'."""
-    std = _num_str(cl_fit.standard_copay, default=0)
+def format_cle_token(cl_fit: ClFitBenefit) -> str | None:
+    """Format CLE segment token, e.g. 'CLE 0/90%-55', 'CLE 40/90%', 'CLE 0/UC-$60', or 'CLE 0/0'.
+
+    Returns None if either standard or premium figure is missing (never emit bare 'CLE' or fake '/0').
+    """
+    if cl_fit.standard_copay is None:
+        return None
+    std = _num_str(cl_fit.standard_copay)
     if cl_fit.standard_is_pct:
         std = f"{std}%"
     if cl_fit.premium_pct is not None:
         prem = f"{_num_str(cl_fit.premium_pct)}%"
         if cl_fit.premium_allowance is not None and cl_fit.premium_allowance > 0:
             prem = f"{prem}-{_num_str(cl_fit.premium_allowance)}"
+    elif cl_fit.premium_uc_allowance is not None:
+        prem = f"UC-${_num_str(cl_fit.premium_uc_allowance)}"
     elif cl_fit.premium_copay is not None:
         prem = _num_str(cl_fit.premium_copay)
     else:
-        prem = "0"
+        return None
 
     token = f"CLE {std}/{prem}"
     if not cl_fit.eligible and cl_fit.next_eligible is not None:
@@ -334,9 +341,11 @@ def format_plan_segments(
     if optos_tok is not None:
         segs.append(optos_tok)
 
-    # 3. CLE (only if present; note that if exam + all materials have no dates & not eligible, omit unless dated/eligible)
+    # 3. CLE (only if complete with both standard and premium figures; never emit bare 'CLE')
     if effective_plan.cl_fit is not None and has_benefit_or_date:
-        segs.append(format_cle_token(effective_plan.cl_fit))
+        cle_tok = format_cle_token(effective_plan.cl_fit)
+        if cle_tok is not None:
+            segs.append(cle_tok)
 
     # 4. Materials (F, SV, CLS) + Microsoft General / declining balance
     db = effective_plan.declining_balance
@@ -484,7 +493,9 @@ def format_notes_column(patient: PatientInput, plans: list[PlanBenefit]) -> str:
     if optos_tok is not None:
         parts.append(optos_tok)
     if chosen.cl_fit is not None:
-        parts.append(format_cle_token(chosen.cl_fit))
+        cle_tok = format_cle_token(chosen.cl_fit)
+        if cle_tok is not None:
+            parts.append(cle_tok)
     return ". ".join(parts) + "."
 
 
@@ -608,6 +619,9 @@ def evaluate_verification(
                 appointment_time=patient.appointment_time,
             )
 
+        if not (patient.tab_insurer or "").strip():
+            if "blank_tab_insurer_check_other_carriers" not in flags:
+                flags.append("blank_tab_insurer_check_other_carriers")
         return VerificationResult(
             patient=patient.tab_display_name,
             dob=patient.dob_iso,
@@ -665,6 +679,37 @@ def evaluate_verification(
         tab_status = "Declined"
         if patient.is_returning_patient and "needs_lee_check" not in flags:
             flags.append("needs_lee_check")
+
+    # Rule 5: Flag genuinely missing/unknown segments on eligible non-inactive plans
+    for p in vision_plans:
+        if p.plan_inactive or not p.exam.eligible:
+            continue
+        if p.cl_fit is None or format_cle_token(p.cl_fit) is None:
+            if "missing_cle" not in flags:
+                flags.append("missing_cle")
+        if p.declining_balance is None:
+            has_frame = p.frame is not None and (
+                p.frame.allowance is not None or bool(p.frame.discount_only_text)
+            )
+            has_sv = p.sv is not None and (
+                p.sv.copay is not None or bool(p.sv.discount_only_text)
+            )
+            has_cls = p.contacts is not None and (
+                p.contacts.allowance is not None
+                or p.contacts.jnj_covered
+                or bool(
+                    p.contacts.conventional
+                    and re.search(r"\d+\s*%\s*off\s*retail", p.contacts.conventional, re.IGNORECASE)
+                )
+            )
+            if not has_frame and "missing_frame" not in flags:
+                flags.append("missing_frame")
+            if not has_sv and "missing_sv" not in flags:
+                flags.append("missing_sv")
+            if not has_cls and "missing_cls" not in flags:
+                flags.append("missing_cls")
+        if not (p.member_id or "").strip() and "missing_member_id" not in flags:
+            flags.append("missing_member_id")
 
     appt_note = format_appointment_note(
         vision_plans,

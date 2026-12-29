@@ -114,6 +114,7 @@ class PatientFlags:
     portal_first_name_note: str | None = None
     is_medi_cal: bool = False
     is_recheck: bool = False
+    extra_flags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

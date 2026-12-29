@@ -139,6 +139,44 @@ class ExamBenefit:
 
 
 @dataclass(slots=True)
+class ClFitBenefit:
+    """Contact lens evaluation (CLE) benefit for VCP / assignment plans."""
+
+    standard_copay: int | float | None = None
+    premium_pct: int | float | None = None
+    premium_allowance: int | float | None = None
+    premium_copay: int | float | None = None
+    premium_uc_allowance: int | float | None = None
+    flat_allowance: int | float | None = None
+    standard_is_pct: bool = False
+    eligible: bool = True
+    next_eligible: date | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "standard_copay": _fmt_num(self.standard_copay),
+            "premium_pct": _fmt_num(self.premium_pct),
+            "premium_allowance": _fmt_num(self.premium_allowance),
+        }
+        if self.standard_is_pct:
+            data["standard_is_pct"] = True
+        if self.premium_uc_allowance is not None and self.premium_pct is None:
+            data["premium_uc_allowance"] = _fmt_num(self.premium_uc_allowance)
+        if (
+            self.premium_copay is not None
+            and self.premium_pct is None
+            and self.premium_uc_allowance is None
+        ):
+            data["premium_copay"] = _fmt_num(self.premium_copay)
+        if self.flat_allowance is not None:
+            data["flat_allowance"] = _fmt_num(self.flat_allowance)
+        if not self.eligible or self.next_eligible is not None:
+            data["eligible"] = self.eligible
+            data["next_eligible"] = self.next_eligible.isoformat() if self.next_eligible else None
+        return data
+
+
+@dataclass(slots=True)
 class FrameBenefit:
     allowance: int | float | None = None
     eligible: bool = True
@@ -214,6 +252,7 @@ class PlanBenefit:
     subscriber: str | None = None
     subscriber_dob: date | None = None
     subscriber_dob_is_default_1900: bool = False
+    cl_fit: ClFitBenefit | None = None
     frame: FrameBenefit | None = None
     sv: SvBenefit | None = None
     contacts: ContactsBenefit | None = None
@@ -263,6 +302,7 @@ class PlanBenefit:
             "subscriber": self.subscriber,
             "subscriber_dob": self.effective_subscriber_dob_iso(),
             "exam": self.exam.to_dict(),
+            "cl_fit": self.cl_fit.to_dict() if self.cl_fit else None,
             "frame": self.frame.to_dict() if self.frame else None,
             "sv": self.sv.to_dict() if self.sv else None,
             "contacts": self.contacts.to_dict() if self.contacts else None,

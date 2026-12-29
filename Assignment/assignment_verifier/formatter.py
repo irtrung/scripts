@@ -7,6 +7,7 @@ from datetime import date
 from typing import Any
 
 from .models import (
+    ClFitBenefit,
     PatientInput,
     PlanBenefit,
     VcpSubmissionInfo,
@@ -38,6 +39,47 @@ def _num_str(val: int | float | None, default: int = 0) -> str:
     if isinstance(val, float) and val.is_integer():
         return str(int(val))
     return str(val)
+
+
+def format_cle_token(cl_fit: ClFitBenefit) -> str | None:
+    """Format CLE token for VCP/assignment plans. Never emits bare 'CLE' without figures."""
+    if cl_fit.standard_copay is not None:
+        std = _num_str(cl_fit.standard_copay)
+        if cl_fit.standard_is_pct:
+            std = f"{std}%"
+        if cl_fit.premium_pct is not None:
+            prem = f"{_num_str(cl_fit.premium_pct)}%"
+            if cl_fit.premium_allowance is not None and cl_fit.premium_allowance > 0:
+                prem = f"{prem}-{_num_str(cl_fit.premium_allowance)}"
+        elif cl_fit.premium_uc_allowance is not None:
+            prem = f"UC-${_num_str(cl_fit.premium_uc_allowance)}"
+        elif cl_fit.premium_copay is not None:
+            prem = _num_str(cl_fit.premium_copay)
+        else:
+            return None
+        tok = f"CLE {std}/{prem}"
+    elif cl_fit.flat_allowance is not None:
+        tok = f"CLE {_num_str(cl_fit.flat_allowance)}"
+    else:
+        return None
+
+    if not cl_fit.eligible and cl_fit.next_eligible is not None:
+        tok = f"{tok} eligible {format_future_eligible_date(cl_fit.next_eligible)}"
+    return tok
+
+
+def _trim_plan_for_notes_col(initials: str, plan_label: str, tail: str, max_len: int = 50) -> str:
+    """Format '<initials> <plan_label> <tail>', trimming ONLY trailing plan words if > max_len."""
+    full = f"{initials} {plan_label} {tail}"
+    if len(full) <= max_len:
+        return full
+    words = plan_label.split()
+    while len(words) > 1:
+        words.pop()
+        cand = f"{initials} {' '.join(words)} {tail}"
+        if len(cand) <= max_len:
+            return cand
+    return f"{initials} {words[0]} {tail}"
 
 
 @dataclass(slots=True)
@@ -180,7 +222,13 @@ def format_single_plan_appointment_line(
     else:
         segs.append("not eligible")
 
-    # 2. Materials segments (F, SV, CLS) — ALWAYS included for VCP plans when present (§4.2)
+    # 2. CLE (only when complete figures exist — never emit bare 'CLE')
+    if plan.verified_via != "Eyefinity" and plan.cl_fit is not None:
+        cle_tok = format_cle_token(plan.cl_fit)
+        if cle_tok is not None:
+            segs.append(cle_tok)
+
+    # 3. Materials segments (F, SV, CLS) — ALWAYS included for VCP plans when present (§4.2)
     if plan.verified_via != "Eyefinity":
         segs.extend(_build_material_segments(plan))
 
@@ -188,21 +236,13 @@ def format_single_plan_appointment_line(
         patient, plan, primary_dob_four_digit_year=primary_dob_four_digit_year
     )
 
-    # 3. Trailing Primary / ID / Auth ordering differs between VSP and Non-VSP (§4.2!):
-    #    - VSP: [Primary <Last>, <First> <DOB>.] ID <member ID>. (NO Auth ever!)
-    #    - Non-VSP assignment: ID <member ID>. Auth <auth ID>. [Primary <Last>, <First> <DOB>.]
-    if is_vsp_plan:
-        if primary_seg:
-            segs.append(primary_seg)
-        if plan.member_id and plan.member_id.strip():
-            segs.append(f"ID {plan.member_id.strip()}")
-    else:
-        if plan.member_id and plan.member_id.strip():
-            segs.append(f"ID {plan.member_id.strip()}")
-        if plan.auth_id and plan.auth_id.strip():
-            segs.append(f"Auth {plan.auth_id.strip()}")
-        if primary_seg:
-            segs.append(primary_seg)
+    # 4. Trailing order (Rule 3): Primary (if dependent), then ID, then Auth (non-VSP only).
+    if primary_seg:
+        segs.append(primary_seg)
+    if plan.member_id and plan.member_id.strip():
+        segs.append(f"ID {plan.member_id.strip()}")
+    if not is_vsp_plan and plan.auth_id and plan.auth_id.strip():
+        segs.append(f"Auth {plan.auth_id.strip()}")
 
     return f"{prefix_date}{plan_header} {'. '.join(segs)}. -D"
 
@@ -293,12 +333,14 @@ def format_notes_column(
             eligible_plans,
             key=lambda p: float(p.exam.copay if p.exam.copay is not None else 0),
         )
-        chosen_lbl = (
-            "VSP"
-            if (routing.is_vsp or chosen.plan_name.strip().upper().startswith("VSP"))
-            else routing.notes_col_label
-        )
-        return f"{initials} {chosen_lbl} {_num_str(chosen.exam.copay, default=0)}."
+        copay_str = _num_str(chosen.exam.copay, default=0)
+        cle_tok = format_cle_token(chosen.cl_fit) if (chosen.verified_via != "Eyefinity" and chosen.cl_fit is not None) else None
+        tail = f"{copay_str}. {cle_tok}." if cle_tok is not None else f"{copay_str}."
+        is_vsp_chosen = routing.is_vsp or chosen.plan_name.strip().upper().startswith("VSP")
+        if is_vsp_chosen:
+            return f"{initials} VSP {tail}"
+        chosen_lbl = normalize_assignment_plan_name(chosen.plan_name, routing)
+        return _trim_plan_for_notes_col(initials, chosen_lbl, tail, max_len=50)
 
     # Exam not eligible: include future eligibility date when present (§4.2)
     dated_plans = [p for p in plans if p.exam.next_eligible is not None]
@@ -656,6 +698,25 @@ def evaluate_verification(
             raw_portal_text=raw_portal_text,
         )
 
+    # Guard: never silently guess E0 when an eligible exam is missing its copay
+    if any(p.exam.eligible and p.exam.copay is None for p in vision_plans):
+        if "missing_exam_copay" not in flags:
+            flags.append("missing_exam_copay")
+        return VerificationResult(
+            patient=patient.tab_display_name,
+            dob=patient.dob_iso,
+            date_of_service=dos_iso,
+            carrier=effective_carrier,
+            vcp_submission=vcp_submission,
+            plans=vision_plans,
+            status="needs_review",
+            tab_status=None,
+            appointment_note=None,
+            notes_column_note=None,
+            flags=flags,
+            raw_portal_text=raw_portal_text,
+        )
+
     # Remove internal bookkeeping marker from external output flags if present
     flags = [f for f in flags if f != "eyefinity_checked"]
 
@@ -664,6 +725,31 @@ def evaluate_verification(
     tab_status = "Approved" if any_exam_eligible else "Declined"
     if status == "not_eligible" and "eyemed_check_before_text" not in flags:
         flags.append("eyemed_check_before_text")
+
+    # Rule 5: Flag genuinely missing/unknown segments on eligible VCP plans
+    if status == "eligible":
+        for p in vision_plans:
+            if not p.exam.eligible or p.verified_via != "VCP":
+                continue
+            is_vsp_plan = effective_routing.is_vsp or p.plan_name.strip().upper().startswith("VSP")
+            if is_vsp_plan and p.exam.reimbursement is None and "missing_exam_reimbursement" not in flags:
+                flags.append("missing_exam_reimbursement")
+            if (p.frame is None or (p.frame.allowance is None and p.frame.next_eligible is None)) and "missing_frame" not in flags:
+                flags.append("missing_frame")
+            if (p.sv is None or (p.sv.copay is None and p.sv.next_eligible is None)) and "missing_sv" not in flags:
+                flags.append("missing_sv")
+            if (p.contacts is None or (p.contacts.allowance is None and p.contacts.next_eligible is None)) and "missing_cls" not in flags:
+                flags.append("missing_cls")
+            if not is_vsp_plan:
+                if p.cl_fit is None or format_cle_token(p.cl_fit) is None:
+                    if "missing_cle" not in flags:
+                        flags.append("missing_cle")
+                    if "assignment_lookup_needed" not in flags:
+                        flags.append("assignment_lookup_needed")
+                if not (p.auth_id or "").strip() and "missing_auth_id" not in flags:
+                    flags.append("missing_auth_id")
+            if not (p.member_id or "").strip() and "missing_member_id" not in flags:
+                flags.append("missing_member_id")
 
     # Use VCP submission date if available, else verification_date (§4.2: "verification date (the VCP submission date)")
     note_verif_date = verification_date

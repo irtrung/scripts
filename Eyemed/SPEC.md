@@ -78,7 +78,7 @@ Open the patient's eligibility detail. The page has three tabs: **Routine, Medic
 ### 2.4 Interpretation rules (apply exactly)
 
 - **"10% off retail" on a premium fit means the patient pays 90%.** Write `/90%`, never `/10%`.
-- **CLE:** both numbers are what the patient pays — standard $ copay (or `%` if not covered / percentage) first, premium % of retail (or `$` copay) second. `"Not covered"` / `"100% of retail"` on standard fit → `100%` (`CLE 100%/90%.`). Keep a trailing allowance after the percent when the portal shows one (e.g. `0/90%-55`, `0/90%-40`, `40/90%`).
+- **CLE:** both numbers are what the patient pays — standard $ copay (or `%` if not covered / percentage) first, premium % of retail (or `$` copay / `UC-$<amt>` allowance) second. Never emit bare `CLE` without both figures; if either figure is missing, omit the token and emit `missing_cle`. `"Not covered"` / `"100% of retail"` on standard fit → `100%` (`CLE 100%/90%.`). Keep a trailing allowance after the percent when the portal shows one (e.g. `0/90%-55`, `0/90%-40`, `40/90%`).
 - **Exam copay:** supports dollar copays (`E10`) and percentage copays (`E10%` in Appointment note, `10%` in Notes column).
 - **Materials-only plans (exam not covered):** write `EM materials only.` followed by materials segments + Medical + ID + `-D` (Notes column: `<INITIALS> EM materials only.`, flag `needs_exam_oop_confirmation`).
 - **Frame / CLS:** when there is an allowance and no copay, write the **allowance amount** (`F200`, `CLS150`). Never write the percent off balance over the allowance as the benefit. When a plan has no dollar allowance and only a retail discount, write the discount segment (e.g. `F35% off retail.`, `CLS15% off retail.`).

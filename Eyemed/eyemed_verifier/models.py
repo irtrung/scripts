@@ -106,6 +106,7 @@ class ClFitBenefit:
     premium_pct: int | float | None = None
     premium_allowance: int | float | None = None
     premium_copay: int | float | None = None
+    premium_uc_allowance: int | float | None = None
     standard_is_pct: bool = False
     eligible: bool = True
     next_eligible: date | None = None
@@ -118,7 +119,13 @@ class ClFitBenefit:
         }
         if self.standard_is_pct:
             data["standard_is_pct"] = True
-        if self.premium_copay is not None and self.premium_pct is None:
+        if self.premium_uc_allowance is not None and self.premium_pct is None:
+            data["premium_uc_allowance"] = _fmt_num(self.premium_uc_allowance)
+        if (
+            self.premium_copay is not None
+            and self.premium_pct is None
+            and self.premium_uc_allowance is None
+        ):
             data["premium_copay"] = _fmt_num(self.premium_copay)
         if not self.eligible or self.next_eligible is not None:
             data["eligible"] = self.eligible

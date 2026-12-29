@@ -994,7 +994,7 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
                 results[0].appointment_note,
                 "12/01/26 SPECTERA IM E10. F200. SV20. CLS150. ID 987654321. Auth 123456789. -D",
             )
-            self.assertEqual(results[0].notes_column_note, "PN Spectera 10.")
+            self.assertEqual(results[0].notes_column_note, "PN SPECTERA IM 10.")
             self.assertEqual(
                 results[1].appointment_note,
                 "12/01/26 VSP E0. VCP ineligible, but VSP site eligible. Primary Chen, Maria 5/4/80. ID 4321. -D",

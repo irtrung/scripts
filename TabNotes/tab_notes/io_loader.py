@@ -117,6 +117,26 @@ def _parse_flags(raw: dict[str, Any] | list[str] | None) -> PatientFlags:
         else None
     )
 
+    known_flag_keys = {
+        "rev_duplicate", "duplicate_file_names", "id_mismatch", "tab_member_id",
+        "portal_member_id", "check_dob_copay", "out_of_state_address",
+        "eyemed_checked", "materials_only", "needs_exam_oop_confirmation",
+        "lee", "needs_lee_check", "together_group", "with_patient", "texts_sent",
+        "same_day_cancel", "ns_rs", "oop_confirmed_by_text",
+        "subscriber_dob_default_1900", "portal_first_name_note", "is_medi_cal",
+        "is_recheck", "extra_flags",
+    }
+    propagated_extra: list[str] = [str(x) for x in (raw.get("extra_flags") or [])]
+    for k, v in raw.items():
+        if k in known_flag_keys or not v:
+            continue
+        if k.startswith("missing_") or k in {
+            "assignment_lookup_needed",
+            "blank_tab_insurer_check_other_carriers",
+        }:
+            if k not in propagated_extra:
+                propagated_extra.append(k)
+
     return PatientFlags(
         rev_duplicate=bool(raw.get("rev_duplicate", False)),
         duplicate_file_names=[str(x) for x in (raw.get("duplicate_file_names") or [])],
@@ -140,6 +160,7 @@ def _parse_flags(raw: dict[str, Any] | list[str] | None) -> PatientFlags:
         portal_first_name_note=raw.get("portal_first_name_note"),
         is_medi_cal=bool(raw.get("is_medi_cal", False)),
         is_recheck=bool(raw.get("is_recheck", False)),
+        extra_flags=propagated_extra,
     )
 
 

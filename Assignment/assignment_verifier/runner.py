@@ -35,6 +35,7 @@ from .parsers import (
     parse_date,
     parse_subscriber_dob,
     parse_vcp_allowance_benefit,
+    parse_vcp_cle_benefit,
     parse_vcp_exam_fields,
     parse_vcp_sv_benefit,
     resolve_subscriber_employer,
@@ -1834,12 +1835,13 @@ class PlaywrightVcpBackend:
                 sub_dob, is_def_1900 = parse_subscriber_dob(sub_dob_raw)
                 ben_level = self._subtext(scope, self.selectors.detail_benefit_level_selector) or None
 
+                plan_is_vsp = routing.is_vsp or (plan_name or "").strip().upper().startswith("VSP")
                 exam = parse_vcp_exam_fields(
                     eligible_text=self._subtext(scope, self.selectors.detail_exam_eligible_selector) or None,
                     copay_text=self._subtext(scope, self.selectors.detail_exam_copay_selector) or None,
                     reimbursement_text=self._subtext(scope, self.selectors.detail_exam_reimbursement_selector) or None,
                     next_eligible_text=self._subtext(scope, self.selectors.detail_exam_next_eligible_selector) or None,
-                    is_vsp=routing.is_vsp,
+                    is_vsp=plan_is_vsp,
                 )
 
                 frame_ben = parse_vcp_allowance_benefit(
@@ -2077,11 +2079,13 @@ class PlaywrightVcpBackend:
         frame_elig_txt, frame_rem = _find_elig(("frame",))
         lens_elig_txt, _ = _find_elig(("lens", "lenses"))
         cls_elig_txt, cls_rem = None, None
+        cle_elig_txt = None
         # Distinguish "contact lenses" from "contact lens fit & follow-up"
         for k, val in elig_map.items():
-            if "contact" in k and "fit" not in k:
+            if "contact" in k and ("fit" in k or "follow" in k):
+                cle_elig_txt = val.get("eligible")
+            elif "contact" in k and "fit" not in k:
                 cls_elig_txt, cls_rem = val.get("eligible"), val.get("remaining")
-                break
 
         def _extract_next_date(txt: str | None) -> str | None:
             if not txt:
@@ -2090,6 +2094,7 @@ class PlaywrightVcpBackend:
             return m_dt.group(1) if m_dt else None
 
         exam_val_txt = ""
+        cle_val_txt = ""
         frame_val_txt = ""
         cls_val_txt = ""
         sv_val_txt = raw.get("svMemberPays") or ""
@@ -2099,6 +2104,8 @@ class PlaywrightVcpBackend:
             val = brow.get("value") or ""
             if "exam" in lbl and not exam_val_txt:
                 exam_val_txt = val
+            elif ("fit" in lbl or "follow" in lbl or re.search(r"\bcle\b", lbl)) and not cle_val_txt:
+                cle_val_txt = val
             elif "frame" in lbl and not frame_val_txt:
                 frame_val_txt = val
             elif "contact" in lbl and "fit" not in lbl and not cls_val_txt:
@@ -2129,11 +2136,27 @@ class PlaywrightVcpBackend:
             elif cls_rem and "$" in cls_rem:
                 cls_val_txt = cls_rem
 
+        plan_is_vsp = routing.is_vsp or (plan_name or "").strip().upper().startswith("VSP")
+        reimb_hint: str | None = None
+        if plan_is_vsp:
+            # NEVER read CONTACT/FRAME plan allowance as exam reimbursement (e.g. 'VSP CONTACT $105 ALLOW PLAN TARGET').
+            m_exam_allow = re.search(
+                r"VSP\s+EXAM\s+\$?\s*(\d+(?:\.\d+)?)\s*ALLOW(?:ANCE)?\b",
+                f"{plan_name} {joined_summary}",
+                re.IGNORECASE,
+            )
+            reimb_hint = f"${m_exam_allow.group(1)} allowance" if m_exam_allow else None
         exam = parse_vcp_exam_fields(
             eligible_text=exam_elig_txt,
             copay_text=exam_val_txt or None,
+            reimbursement_text=reimb_hint,
             next_eligible_text=_extract_next_date(exam_elig_txt),
-            is_vsp=routing.is_vsp,
+            is_vsp=plan_is_vsp,
+        )
+        cle_ben = parse_vcp_cle_benefit(
+            cle_val_txt or None,
+            cle_elig_txt,
+            _extract_next_date(cle_elig_txt),
         )
         frame_ben = parse_vcp_allowance_benefit(
             "frame",
@@ -2145,7 +2168,13 @@ class PlaywrightVcpBackend:
         sv_next = _extract_next_date(lens_elig_txt)
         sv_inelig = bool(
             lens_elig_txt
-            and lens_elig_txt.strip().lower() in {"no", "not eligible", "ineligible", "false", "inactive", "n"}
+            and (
+                lens_elig_txt.strip().lower() in {"no", "not eligible", "ineligible", "false", "inactive", "n"}
+                or (
+                    sv_next is not None
+                    and not re.search(r"\b(?:yes|eligible|true|active|y|authorized|available)\b", lens_elig_txt, re.IGNORECASE)
+                )
+            )
         )
         sv_ben = (
             parse_vcp_sv_benefit(sv_val_txt or None, lens_elig_txt, sv_next)
@@ -2169,6 +2198,7 @@ class PlaywrightVcpBackend:
                 subscriber_dob=sub_dob,
                 subscriber_dob_is_default_1900=is_def_1900,
                 exam=exam,
+                cl_fit=cle_ben,
                 frame=frame_ben,
                 sv=sv_ben,
                 contacts=cls_ben,

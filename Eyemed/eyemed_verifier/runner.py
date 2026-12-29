@@ -1257,6 +1257,27 @@ class PlaywrightEyeMedBackend:
                     )
                 except Exception:
                     pass
+            # If #facetsElig appeared before .member-benefits-table finished rendering, wait or click Show Member Benefits
+            if (
+                self.selectors.benefits_table_selector
+                and not self._any_visible(self.selectors.benefits_table_selector)
+            ):
+                if (
+                    self.selectors.show_benefits_link_selector
+                    and self._any_visible(self.selectors.show_benefits_link_selector)
+                ):
+                    self.page.locator(self.selectors.show_benefits_link_selector).first.click()
+                    try:
+                        self.page.wait_for_load_state("networkidle", timeout=3000)
+                    except Exception:
+                        pass
+                    self._wait_for_settle()
+                try:
+                    self.page.locator(self.selectors.benefits_table_selector).first.wait_for(
+                        state="visible", timeout=min(self.settle_timeout_ms, 5000)
+                    )
+                except Exception:
+                    pass
             if self.selectors.routine_tab_selector and self._any_visible(
                 self.selectors.service_elig_table_selector
             ):

@@ -175,14 +175,15 @@ General rules, all notes:
 - `E` = exam copay, `F` = frame allowance, `SV` = single-vision lens copay, `CLS` = contact lens allowance.
 - The date on the note is the **verification date** (the VCP submission date), format `M/D/YY`.
 - **Appointment text boxes** (Symptoms AND Patient Notes, new note on the top line): every note ends with ` -D`. No patient initials. Order: E, F, SV, CLS, then (VSP dependents only) Primary, then `ID ...` at the very end. This script produces the base benefit notes; `[DIF]` prefix, `With ...` fragment, `Together:` lines, note-scan dedup, Rev duplicate, and OOP handling are applied by the TAB-writing orchestrator (`TabNotes`).
-- **Notes column** (third column, at the appointment time): **exam copay only** — no reimbursement, no frame/CLS, no ID, no Auth, no `-D`. Start with all patient initials (multi-word last names take all initials, e.g., `ARG`). Eligible: date is MM/DD only, no year. Future eligibility date: include the year.
+- **Notes column** (third column, at the appointment time): full plan name (for non-VSP assignment plans; `VSP` for VSP), exam copay, and `CLE` token when present — no reimbursement, no frame/CLS, no ID, no Auth, no `-D`. If longer than 50 chars, trim trailing words from the plan name only so copay and CLE figures are never truncated. Start with all patient initials (multi-word last names take all initials, e.g., `ARG`). Eligible: date is MM/DD only, no year. Future eligibility date: include the year.
 - **TAB status:** exam eligible → Approved. Found but exam not eligible → Declined/Rejected.
 - **Eligible-date wording:** when a benefit has a future eligibility date, write `eligible M/D/YY`, never "not eligible until...". If several benefits share the same eligibility date, combine them into one segment (e.g. `SV0, CLS150 eligible 7/28/27.`).
 - **Assignment notes include the FULL materials benefits** from the VCP detail (frame, SV, CLS), not just the exam copay. Never write an exam-only note when the detail shows materials figures.
 - **VSP:** member ID at the END, labelled `ID ...`. **NO Auth for VSP note lines** (and `Auth 1` in filing extract), even though VCP shows an auth ID. VSP text-box notes DO include the reimbursement (`E10/45`); only the Notes-column note drops it.
-- **Non-VSP assignment plans:** `ID <member ID>. Auth <auth ID>.` at the END, after the copay/allowance info. A dependent adds `Primary <Last>, <First> <M/D/YY>.` (title-cased name, 2-digit year) after the Auth.
+- **Non-VSP assignment plans:** full plan name in both Appointment and Notes column (e.g. `SPECTERA IM`, `2HX AFLAC DAVIS CL 180`), `CLE <std>/<prem>` or `CLE <allowance>` right after `E` when available (never bare `CLE`), allowance-only materials (ignore `%` discount), and trailing order `Primary <Last>, <First> <M/D/YY>.` (if dependent) → `ID <member ID>.` → `Auth <auth ID>.`
 - **VSP dependents:** the appointment note lists the primary's info — `Primary <Last>, <First> <M/D/YY>.` (title-cased name, 2-digit year) — after the benefits, before the ID. (This is the VSP exception; on EyeMed notes the Primary clause never appears.)
 - **Specific plan name for ALL assignment plans** — e.g. `SPECTERA IM`, not just `SPECTERA`. Spectera is labelled `SPECTERA` only, never `UHC/SPECTERA`.
+- **Missing segments:** if any expected segment is genuinely absent from the portal (e.g. CLE/SV/F/CLS/Auth/reimbursement), write what is present and emit `missing_*` (plus `assignment_lookup_needed` for missing non-VSP CLE) — never guess `E0` or bare `CLE`.
 
 Templates:
 
@@ -248,7 +249,7 @@ Portal (fake): SPECTERA IM, member 987654321, Auth 123456789, subscriber Priya N
 
 ```
 Appointment: 12/01/26 SPECTERA IM E10. F200. SV20. CLS150. ID 987654321. Auth 123456789. -D
-Notes col:   PN Spectera 10.
+Notes col:   PN SPECTERA IM 10.
 Tab status:  Approved
 Filing:      Priya Nair | DOS 12/01/26 | SPECTERA IM | ID 987654321 | Auth 123456789 | DOB (from VCP detail)
 ```
