@@ -97,6 +97,7 @@ The script receives, per patient, a verification output record (EyeMed spec §4.
 
 - **Dropped/deprecated flags (Dec 4–10):** `out_of_state_address` produces no note or flag anywhere; `id_mismatch` produces no note or flag anywhere (`Check DOB, copay.` in `N. Notes` is emitted only for `check_dob_copay`).
 - **EM materials-only (Dec 17):** Places notes as given, sets `insStatus = Approved`, leaves `cashPatient` untouched (staff set it after exam-OOP confirmation), and emits `needs_exam_oop_confirmation`. Optos is rejected on `not_eligible` and `materials_only` notes.
+- **Not using ins + blank ins fields (unconfirmed OOP, Dec 28):** Writes `<M/D/YY> EM not found. -A` in both appointment text boxes (or keeps the incoming `EM not found.` note) and `<initials> OOP unconfirmed` in `N. Notes`.
 - **Dec 14 EyeMed gate:** Non-EyeMed `need_id` / `not_found` (including `VSP need ID`) requires `eyemed_checked=True` (or `EM not found` in the note) unless OOP is confirmed; otherwise `needs_review`.
 
 (See full decision table rules 2.2.1–2.2.25 in original prompt; implemented in `tab_notes/note_engine.py`.)

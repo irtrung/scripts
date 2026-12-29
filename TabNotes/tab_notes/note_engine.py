@@ -661,8 +661,14 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
                 # LEE goes in the Notes-column note only, never in appointment_note
                 base_col_note = f"{base_col_note.rstrip('.')} . {flags.lee.rstrip('.')}.".replace(" . ", ". ")
         elif verif.status == "not_found":
-            # §2.2.8: Leave status as-is
-            pass
+            # §2.2.8: Leave status as-is; if marked not using ins with all ins fields blank (and unconfirmed OOP),
+            # write '<initials> OOP unconfirmed' in N. Notes while keeping the 'EM not found.' appointment note.
+            if (
+                (tab.will_use_insurance or "").strip().lower() == "no"
+                and _all_insurance_fields_blank(tab)
+                and not _is_oop_confirmed(tab, flags)
+            ):
+                base_col_note = f"{inp.initials} OOP unconfirmed"
 
     # 7d. No verification record: check VSP Need ID (§2.2.9, §3.7, §3.8) vs Leave Alone (§2.2.12)
     else:
@@ -697,10 +703,11 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
             (tab.will_use_insurance or "").strip().lower() == "no"
             and _all_insurance_fields_blank(tab)
         ):
-            # §2.2.12: Appointment says not using insurance AND all insurance fields blank -> leave alone
-            plan.should_edit_tab = False
-            plan.skip_reason = "leave_alone"
-            return plan
+            # Dec 28 rule: not using insurance + blank ins fields (unconfirmed OOP) ->
+            # write 'EM not found. -A' in appointment notes and '<initials> OOP unconfirmed' in N. Notes.
+            base_appt_lines = [f"{verif_date_str} EM not found. -A"]
+            base_col_note = f"{inp.initials} OOP unconfirmed"
+            is_benefits_update = True
         else:
             plan.needs_review_reason = "Missing verification record and unclassifiable TAB insurance state"
             plan.should_edit_tab = False

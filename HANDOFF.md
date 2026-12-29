@@ -1,7 +1,12 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-24
+- **Date:** 2026-12-28
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-28)
+- **Not-using-insurance `OOP unconfirmed` & `-D/-A` sign-off guard (`TabNotes/`, `Eyemed/`, `Assignment/`):**
+  - Updated `TabNotes/tab_notes/note_engine.py`, `TabNotes/SPEC.md`, and `TabNotes/tests/test_note_engine.py`: patients marked `cashPatient = No` with all insurance fields blank (and unconfirmed OOP) now write `<M/D/YY> EM not found. -A` in both appointment text boxes (or keep the incoming `EM not found.` note) and `<initials> OOP unconfirmed` in `N. Notes` (`30/30` unit tests passing).
+  - Updated `Eyemed/eyemed_verifier/parsers.py` (`ALREADY_VERIFIED_NOTE_RE`) and `Assignment/assignment_verifier/parsers.py` (`PRACTICE_VERIFIED_NOTE_RE`) to require `-D` or `-A` sign-off (`-[AD]`) so staff-written `EM`/assignment notes marked `Approved` are not skipped (`18/18` EyeMed, `14/14` Assignment tests passing).
 
 ## Completed (Office PC, 2026-12-24)
 - **Live Superior Vision & Eyefinity VSP Plan Summary fixes (`Assignment/assignment_verifier/runner.py`):**

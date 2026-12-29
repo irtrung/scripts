@@ -19,9 +19,9 @@ OCCUPATIONAL_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Practice-format dated note ending in -D (§3.18 & §4.2)
+# Practice-format dated note ending in -D or -A (§3.18 & §4.2)
 PRACTICE_VERIFIED_NOTE_RE = re.compile(
-    r"(?:^|\n)\s*\d{1,2}/\d{1,2}/\d{2,4}\s+.+?-D\s*(?:$|\n)",
+    r"(?:^|\n)\s*\d{1,2}/\d{1,2}/\d{2,4}\s+.+?-[AD]\s*(?:$|\n)",
     re.IGNORECASE,
 )
 

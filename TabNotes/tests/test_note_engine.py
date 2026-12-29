@@ -123,19 +123,45 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertIsNotNone(plan.needs_review_reason)
         self.assertIsNone(plan.target_symptoms)
 
-    def test_leave_alone_when_not_using_insurance_and_all_fields_blank(self) -> None:
+    def test_not_using_insurance_blank_fields_writes_oop_unconfirmed_and_em_not_found(self) -> None:
+        # Case 1: no verification record
         inp = TabNoteInput(
             patient="Chen, Sam",
             dob="1985-03-10",
             appointment_date="2026-12-02",
             appointment_time="2:00 PM",
             exam_type="NP",
+            verification_date="2026-12-02",
             verification=None,
             tab_state=TabState(will_use_insurance="No"),
         )
         plan = build_note_plan(inp)
-        self.assertFalse(plan.should_edit_tab)
-        self.assertEqual(plan.skip_reason, "leave_alone")
+        self.assertTrue(plan.should_edit_tab)
+        self.assertEqual(plan.target_symptoms, "12/02/26 EM not found. -A")
+        self.assertEqual(plan.target_patient_notes, "12/02/26 EM not found. -A")
+        self.assertEqual(plan.target_notes_column, "SC OOP unconfirmed")
+
+        # Case 2: verification status == not_found
+        inp2 = TabNoteInput(
+            patient="Chen, Sam",
+            dob="1985-03-10",
+            appointment_date="2026-12-02",
+            appointment_time="2:00 PM",
+            exam_type="EP",
+            verification=VerificationRecord(
+                status="not_found",
+                carrier="EM",
+                appointment_note="12/02/26 EM not found. -D",
+                notes_column_note="SC EM not found.",
+                source="eyemed",
+            ),
+            tab_state=TabState(will_use_insurance="No"),
+        )
+        plan2 = build_note_plan(inp2)
+        self.assertTrue(plan2.should_edit_tab)
+        self.assertEqual(plan2.target_symptoms, "12/02/26 EM not found. -A")
+        self.assertEqual(plan2.target_patient_notes, "12/02/26 EM not found. -A")
+        self.assertEqual(plan2.target_notes_column, "SC OOP unconfirmed")
 
     def test_oop_confirmed_by_staff_dated_note(self) -> None:
         inp = TabNoteInput(

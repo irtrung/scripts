@@ -76,7 +76,7 @@ OCCUPATIONAL_KEYWORDS_RE = re.compile(
 )
 
 ALREADY_VERIFIED_NOTE_RE = re.compile(
-    r"^\s*\d{1,2}/\d{1,2}/\d{2,4}\s+EM\b",
+    r"(?:^|\n)\s*\d{1,2}/\d{1,2}/\d{2,4}\s+EM\b.+?-[AD]\s*(?:$|\n)",
     re.IGNORECASE,
 )
 
