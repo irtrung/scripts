@@ -27,6 +27,7 @@ from eyemed_verifier.models import (
 from eyemed_verifier.parsers import parse_date
 from eyemed_verifier.run_logger import RunLogger
 from eyemed_verifier.runner import (
+    AccountLockedError,
     PlaywrightEyeMedBackend,
     SignInFailedError,
     VerificationBatchRunner,
@@ -216,8 +217,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--delay",
         type=float,
-        default=1.5,
-        help="Human-pace pause in seconds between patients (default: 1.5s).",
+        default=6.0,
+        help="Human-pace pause in seconds between patients (default: 6.0s to avoid EyeMed volume lock).",
     )
     parser.add_argument(
         "--discover",
@@ -348,40 +349,76 @@ def main(argv: list[str] | None = None) -> int:
             "run verify_eyemed.py interactively to refresh login."
         )
 
-    with sync_playwright() as pw:
-        # Browser with persistent profile + OS credential vault autofill (§0 & §1.2)
-        if args.no_persistent_profile:
-            browser = pw.chromium.launch(headless=args.headless)
-            context = browser.new_context()
-            page = context.new_page()
-            close_target = browser
-        else:
-            profile_path = Path(args.profile_dir)
-            profile_path.mkdir(parents=True, exist_ok=True)
-            context = pw.chromium.launch_persistent_context(
-                user_data_dir=str(profile_path),
-                headless=args.headless,
-            )
-            page = context.pages[0] if context.pages else context.new_page()
-            close_target = context
-
+    lock_path = Path(__file__).resolve().parent / "runs" / ".eyemed.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.exists():
         try:
-            backend = PlaywrightEyeMedBackend(
-                page,
-                selectors=DEFAULT_LIVE_SELECTORS,
-                operator_greeting=args.operator_greeting,
-                provider_name=args.provider,
-                credential_provider=load_keychain_credentials,
-                pause_prompt_fn=_unattended_pause if args.headless else None,
+            old_pid = int((lock_path.read_text(encoding="utf-8") or "").strip())
+            os.kill(old_pid, 0)
+            print(
+                f"[STOP] Another EyeMed session (PID {old_pid}) is already running; "
+                "skipping to avoid rate-limit lockout."
             )
-            runner = VerificationBatchRunner(
-                backend,
-                logger=logger,
-                human_delay_sec=args.delay,
-            )
-            results = runner.run_batch(patients)
-        finally:
-            close_target.close()
+            return 0
+        except (ValueError, OSError):
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+    except FileExistsError:
+        print("[STOP] Another EyeMed session is already running; skipping to avoid rate-limit lockout.")
+        return 0
+
+    try:
+        with sync_playwright() as pw:
+            # Browser with persistent profile + OS credential vault autofill (§0 & §1.2)
+            if args.no_persistent_profile:
+                browser = pw.chromium.launch(headless=args.headless)
+                context = browser.new_context()
+                page = context.new_page()
+                close_target = browser
+            else:
+                profile_path = Path(args.profile_dir)
+                profile_path.mkdir(parents=True, exist_ok=True)
+                context = pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_path),
+                    headless=args.headless,
+                )
+                page = context.pages[0] if context.pages else context.new_page()
+                close_target = context
+
+            try:
+                backend = PlaywrightEyeMedBackend(
+                    page,
+                    selectors=DEFAULT_LIVE_SELECTORS,
+                    operator_greeting=args.operator_greeting,
+                    provider_name=args.provider,
+                    credential_provider=load_keychain_credentials,
+                    pause_prompt_fn=_unattended_pause if args.headless else None,
+                )
+                runner = VerificationBatchRunner(
+                    backend,
+                    logger=logger,
+                    human_delay_sec=args.delay,
+                )
+                try:
+                    results = runner.run_batch(patients)
+                except AccountLockedError as exc:
+                    logger.log_session_event("account_locked", detail=str(exc))
+                    print(f"\n[STOP] {exc}")
+                    print("Wait for the temporary lock to clear before retrying.")
+                    return 2
+            finally:
+                close_target.close()
+    finally:
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
 
     write_results_json(results, out_path)
     _print_human_summary(results)

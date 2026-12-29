@@ -795,6 +795,29 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         self.assertEqual(filter_matching_rows(patient, [wrong_dob])[0], [])
         self.assertEqual(filter_matching_rows(patient, [unrelated_surname])[0], [])
 
+    def test_reversed_name_row_matching_requires_dob_match(self) -> None:
+        patient = PatientInput(first_name="Avery", last_name="Jordan", dob=date(1992, 4, 20))
+        swapped_ok = SearchRowSummary(
+            row_index=0,
+            first_name="JORDAN",
+            last_name="AVERY",
+            dob=date(1992, 4, 20),
+            member_id="90000000010",
+            plan_name="Synthetic Plan",
+        )
+        swapped_wrong_dob = SearchRowSummary(
+            row_index=1,
+            first_name="JORDAN",
+            last_name="AVERY",
+            dob=date(1990, 1, 1),
+            member_id="90000000011",
+            plan_name="Synthetic Plan",
+        )
+        matches, flags = filter_matching_rows(patient, [swapped_ok, swapped_wrong_dob])
+        self.assertEqual(matches, [swapped_ok])
+        self.assertEqual(flags, [])
+        self.assertEqual(filter_matching_rows(patient, [swapped_wrong_dob])[0], [])
+
 
 if __name__ == "__main__":
     unittest.main()

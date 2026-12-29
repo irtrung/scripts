@@ -257,8 +257,8 @@ class TestBatchRunnerEdgeCases(unittest.TestCase):
         p1 = PatientInput(first_name="First", last_name="Pat", dob=date(1981, 2, 2))
         p2 = PatientInput(first_name="Second", last_name="Pat", dob=date(1982, 3, 3))
 
-        # Expire right when p2 starts its first search (after p1 finished 2 searches: prefix + full)
-        backend.expire_on_search_call = 2
+        # Expire right when p2 starts its first search (after p1 finished 4 searches: prefix, full, rev-prefix, rev-full)
+        backend.expire_on_search_call = 4
         logger = RunLogger()
         runner = VerificationBatchRunner(backend, logger=logger, verification_date=VERIF_DATE)
         results = runner.run_batch([p_skip, p1, p2])
@@ -267,7 +267,10 @@ class TestBatchRunnerEdgeCases(unittest.TestCase):
         self.assertEqual(backend.sign_in_calls, 2)
         # Verify p1 was NOT re-queried after session expiry
         queried_first_names = [c[1][0] for c in backend.search_calls if c[0] == "name_dob"]
-        self.assertEqual(queried_first_names, ["Fi", "First", "Se", "Second"])
+        self.assertEqual(
+            queried_first_names,
+            ["Fi", "First", "Pa", "Pat", "Se", "Second", "Pa", "Pat"],
+        )
 
 
 class TestPlaywrightDomBackendOffline(unittest.TestCase):
@@ -947,7 +950,7 @@ class TestPlaywrightDomBackendOffline(unittest.TestCase):
                 raise
 
             self.assertEqual(yes_clicked, 0)
-            self.assertEqual(no_clicked, 4)  # p1 Search A + p2 Search A, B-prefix, B-full
+            self.assertEqual(no_clicked, 6)  # p1 Search A + p2 Search A, B-prefix, B-full, B-rev-prefix, B-rev-full
             self.assertEqual(results[0].status, "eligible")
             self.assertNotIn("portal_error", results[0].flags)
             self.assertEqual(results[1].status, "not_found")
@@ -1110,6 +1113,64 @@ class TestMultiTokenPermutationSearch(unittest.TestCase):
         self.assertEqual(calls[1], ("Alpha", "Beta Gamma Delta Epsilon"))
         self.assertIn(("Alpha", "Epsilon"), calls)
         self.assertEqual(calls[-1], ("Alpha", "Delta Epsilon"))
+
+    def test_reversed_prefix_fallback_recovers_swapped_name_patient(self) -> None:
+        calls: list[tuple[str, str]] = []
+        row = SearchRowSummary(
+            row_index=0,
+            first_name="JORDAN",
+            last_name="AVERY",
+            dob=date(1992, 4, 20),
+            member_id="90000000010",
+            plan_name="Synthetic Plan",
+        )
+        plan = PlanBenefit(
+            plan_name="Synthetic Plan",
+            member_id="90000000010",
+            exam=ExamBenefit(eligible=True, copay=10),
+        )
+
+        class _FakeRevBackend:
+            def ensure_signed_in(self, is_retry: bool = False) -> dict[str, str]:
+                return {}
+
+            def search_by_member_id(self, member_id: str, dos: date) -> list[SearchRowSummary]:
+                return []
+
+            def search_by_name_dob(
+                self, first: str, last: str, dob: date, dos: date
+            ) -> list[SearchRowSummary]:
+                calls.append((first, last))
+                if first == "Jo" and last == "Av":
+                    return [row]
+                return []
+
+            def extract_plan_from_row(self, r: SearchRowSummary) -> PlanBenefit:
+                return plan
+
+        runner = VerificationBatchRunner(_FakeRevBackend(), verification_date=VERIF_DATE)
+        patient = PatientInput(first_name="Avery", last_name="Jordan", dob=date(1992, 4, 20))
+        results = runner.run_batch([patient])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].status, "eligible")
+        self.assertEqual(calls, [("Av", "Jo"), ("Avery", "Jordan"), ("Jo", "Av")])
+
+    def test_account_locked_error_aborts_immediately_without_retry(self) -> None:
+        from eyemed_verifier.runner import AccountLockedError
+
+        attempts = 0
+
+        class _LockedBackend:
+            def ensure_signed_in(self, is_retry: bool = False) -> dict[str, str]:
+                nonlocal attempts
+                attempts += 1
+                raise AccountLockedError("abnormal volume of search activity")
+
+        runner = VerificationBatchRunner(_LockedBackend(), verification_date=VERIF_DATE)
+        patient = PatientInput(first_name="Jane", last_name="Roe", dob=date(1985, 4, 12))
+        with self.assertRaises(AccountLockedError):
+            runner.run_batch([patient])
+        self.assertEqual(attempts, 1)
 
 
 if __name__ == "__main__":

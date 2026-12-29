@@ -53,6 +53,10 @@ class SessionExpiredError(RuntimeError):
     """Raised mid-batch when portal redirects to sign-in or returns an auth challenge (§1.2, §3.13)."""
 
 
+class AccountLockedError(RuntimeError):
+    """Raised immediately when EyeMed displays a temporary search-volume lockout banner."""
+
+
 class UnconfirmedSelectorsError(RuntimeError):
     """Raised if live portal verification is attempted before [TO CONFIRM] selectors are recorded (§1.3, §5)."""
 
@@ -139,6 +143,8 @@ class VerificationBatchRunner:
                     **auth_info,
                 )
                 return
+            except AccountLockedError:
+                raise
             except NoActiveAssociationsError as exc:
                 self.logger.log_session_event(
                     "no_active_associations",
@@ -332,6 +338,49 @@ class VerificationBatchRunner:
                     if flags_perm and not flags_b:
                         flags_b = flags_perm
 
+                # Fallback for swapped first/last names on portal (2-letter prefix first, then full).
+                if not matched_b and "dob_mismatch" not in flags_b:
+                    reversed_candidates = [
+                        (
+                            "search_b_reversed_prefix_2",
+                            patient.last_prefix_2.strip(),
+                            patient.first_prefix_2.strip(),
+                        ),
+                        (
+                            "search_b_reversed_full_name",
+                            patient.last_name.strip(),
+                            patient.first_name.strip(),
+                        ),
+                    ]
+                    for stype, rev_first, rev_last in reversed_candidates:
+                        if not rev_first or not rev_last:
+                            continue
+                        norm_pair = (rev_first.lower(), rev_last.lower())
+                        if norm_pair in tried_pairs:
+                            continue
+                        tried_pairs.add(norm_pair)
+                        rows_rev = self.backend.search_by_name_dob(
+                            rev_first,
+                            rev_last,
+                            patient.dob,
+                            dos,
+                        )
+                        searches_run.append(
+                            {
+                                "type": stype,
+                                "first": rev_first,
+                                "last": rev_last,
+                                "dob": patient.dob_mmddyyyy,
+                            }
+                        )
+                        rows_returned_count[stype] = len(rows_rev)
+                        matched_b, flags_rev = filter_matching_rows(patient, rows_rev)
+                        if matched_b or "dob_mismatch" in flags_rev:
+                            flags_b = flags_rev
+                            break
+                        if flags_rev and not flags_b:
+                            flags_b = flags_rev
+
             # Reconcile row-level mismatch flags across Search A and Search B:
             # Notice (§3.9): if Search A had an outdated/wrong member ID belonging to someone else,
             # or returned nothing, while Search B cleanly found the patient, only keep dob_mismatch
@@ -351,7 +400,7 @@ class VerificationBatchRunner:
             if any(f in {"dob_mismatch", "last_name_mismatch"} for f in pre_flags) and not collected_plans:
                 raw_portal_text = self.backend.capture_raw_page_text()
 
-        except (SessionExpiredError, NoActiveAssociationsError, SignInFailedError):
+        except (AccountLockedError, SessionExpiredError, NoActiveAssociationsError, SignInFailedError):
             raise
         except PortalParseError as exc:
             if "unclassifiable_portal_result" not in pre_flags:
@@ -499,6 +548,16 @@ class PlaywrightEyeMedBackend:
         self._wait_for_settle()
         return True
 
+    def _page_is_account_locked(self) -> bool:
+        try:
+            body = (self.page.locator("body").inner_text(timeout=2000) or "").lower()
+        except Exception:
+            return False
+        return (
+            "abnormal volume of search activity" in body
+            or "account has been temporarily locked" in body
+        )
+
     def ensure_signed_in(self, *, is_retry: bool = False) -> dict[str, Any]:
         if not self.selectors.confirmed_on_live_run:
             raise UnconfirmedSelectorsError(
@@ -508,6 +567,10 @@ class PlaywrightEyeMedBackend:
             )
 
         self.page.goto(self.selectors.start_url, wait_until="domcontentloaded")
+        if self._page_is_account_locked():
+            raise AccountLockedError(
+                "EyeMed account temporarily locked due to abnormal search volume. Stopping immediately."
+            )
         two_factor_seen = False
         vault_autofill_attempted = False
 
@@ -516,6 +579,11 @@ class PlaywrightEyeMedBackend:
             creds = self.credential_provider()
             if creds is not None:
                 vault_autofill_attempted = self._attempt_vault_login(creds[0], creds[1])
+
+        if self._page_is_account_locked():
+            raise AccountLockedError(
+                "EyeMed account temporarily locked due to abnormal search volume. Stopping immediately."
+            )
 
         # PAUSE POINT 1 (§1.2): Manual sign-in / password-manager autofill / 2FA challenge
         if self._page_needs_auth() or (
@@ -570,6 +638,10 @@ class PlaywrightEyeMedBackend:
         self.page.context.clear_cookies()
 
     def _check_session_still_valid(self) -> None:
+        if self._page_is_account_locked():
+            raise AccountLockedError(
+                "EyeMed account temporarily locked due to abnormal search volume. Stopping immediately."
+            )
         if self._page_needs_auth():
             raise SessionExpiredError("Redirected to login form during eligibility lookup.")
 

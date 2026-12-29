@@ -588,6 +588,11 @@ def filter_matching_rows(
     for row in rows:
         row_last = _norm_name(row.last_name)
         if not _last_names_match(target_last, row_last):
+            if row.dob == patient.dob and _last_names_match(
+                _norm_name(patient.first_name), row_last
+            ) and _first_name_compatible(patient.last_name, row.first_name):
+                exact_matches.append(row)
+                continue
             if multi_token_tail and row.dob == patient.dob:
                 row_last_tokens = row_last.split()
                 row_first_tokens = _norm_name(row.first_name).split()
