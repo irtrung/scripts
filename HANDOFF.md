@@ -22,7 +22,10 @@
     - `TabNotes/tab_notes/note_engine.py`, `models.py`, `io_loader.py`: rejects `N. Notes` dropping `CLE` present in `appointment_note`; propagates upstream `missing_*`, `assignment_lookup_needed`, and `blank_tab_insurer_check_other_carriers` flags into `flags` and `warnings`.
     - `Eyemed/eyemed_verifier/runner.py`: waits up to 5s (and clicks `Show Member Benefits` if visible) when `#facetsElig` appears before `.member-benefits-table` finishes rendering.
   - Updated `Eyemed/SPEC.md`, `Assignment/SPEC.md`, and `TabNotes/SPEC.md`.
-  - **Tests verified:** `Eyemed` **37/37 OK**, `Assignment` **49/49 OK**, `TabNotes` **42/42 OK**.
+  - **Tests verified:** `Eyemed` **37/37 OK**, `Assignment` **49/49 OK**, `TabNotes` **42/42 OK** (updated to **43/43 OK** below).
+- **`TabNotes` jammed-line splitter & new RevolutionEHR login check (`TabNotes/`, OS vault):**
+  - Added `_split_jammed_note_lines()` (`JAMMED_SIGNOFF_SPLIT_RE`) in `TabNotes/tab_notes/note_engine.py` and used it in `_apply_note_lifecycle()` and `_already_has_practice_note()` so existing `-A`/`-D` sign-offs jammed against `Together:`, `2D text`, `1/2D text`, `SD text`, `Ins text`, or a leading date (`MM/DD/YY`) are split onto separate lines and replaced instead of duplicated. Added regression test in `TabNotes/tests/test_note_engine.py` (**43/43 OK**).
+  - Verified the new `scripts.revolution` login in Windows Credential Manager via a read-only fresh headless Chromium check (`signed_in: True`, no 2FA or live-session prompt). `Claims/browser_state/chromium_profile` was not wiped since it is shared with EyeMed/VCP/TAB.
 - **Wed–Sat catch-up run status (Office PC, 2026-12-29, zero-PHI summary):**
   - `Assignment` (VCP) `--read-only-submitted --write-tab-notes` for `2026-12-30`–`2027-01-01` (12 records): exit `0` — `3` `eligible` (`TabNotes`: `2` skipped `already_approved`, `1` `needs_review` no schedule match), `3` `portal_error`, `6` `not_submitted_in_vcp`.
   - `Eyemed` catch-up (`2026_12_30`–`2027_01_02`, `--headless --delay 6`): aborted cleanly on `2026_12_30` with exit code `2` (`AccountLockedError` — temporary EyeMed search-volume lock detected; zero retries; `2026_12_31`–`2027_01_02` not attempted).

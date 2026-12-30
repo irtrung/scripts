@@ -458,6 +458,25 @@ def _append_rev_duplicate(text: str) -> str:
     return f"{base} Rev duplicate?"
 
 
+JAMMED_SIGNOFF_SPLIT_RE = re.compile(
+    r"(?<=\s-[AD])(?=(?:Together:|(?:2D|1/2D|SD|Ins)\s+text\b|\d{1,2}/\d{1,2}/\d{2}\s+))",
+    re.IGNORECASE,
+)
+
+
+def _split_jammed_note_lines(text: str) -> list[str]:
+    """Split text on newlines and separate any '-A'/'-D' sign-off jammed against a following note."""
+    lines: list[str] = []
+    for raw in text.splitlines():
+        stripped = raw.rstrip()
+        if not stripped.strip():
+            continue
+        for part in JAMMED_SIGNOFF_SPLIT_RE.split(stripped):
+            if part.strip():
+                lines.append(part.rstrip())
+    return lines
+
+
 def _apply_note_lifecycle(
     existing_text: str,
     new_top_lines: list[str],
@@ -474,7 +493,7 @@ def _apply_note_lifecycle(
 
     Returns (updated_text, replaced_old, removed_old).
     """
-    existing_lines = [ln.rstrip() for ln in existing_text.splitlines() if ln.strip()]
+    existing_lines = _split_jammed_note_lines(existing_text)
     kept_lines: list[str] = []
     replaced_old = False
     removed_old = False
@@ -558,7 +577,7 @@ def _canonical_note_for_muse_eq(text: str) -> str:
 
 
 def _already_has_practice_note(text: str) -> bool:
-    for line in text.splitlines():
+    for line in _split_jammed_note_lines(text):
         if DATED_BENEFITS_LINE_RE.match(line.strip()):
             return True
     return False

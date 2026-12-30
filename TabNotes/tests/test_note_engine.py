@@ -859,6 +859,63 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             self.assertIn(fl, plan.flags)
             self.assertIn(f"Upstream flag: {fl}", plan.warnings)
 
+    def test_jammed_signoff_lines_are_split_onto_separate_lines(self) -> None:
+        # Case 1: Prepending a new EM not found line above an existing Together line keeps newline separation
+        inp_separate = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-29",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            verification=VerificationRecord(
+                status="not_found",
+                carrier="EM",
+                appointment_note="12/29/26 EM not found. -D",
+                notes_column_note="JR EM not found.",
+                source="eyemed",
+            ),
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                symptoms_text="Together: Jordan Reyes and Alex Reyes.",
+                patient_notes_text="Together: Jordan Reyes and Alex Reyes.",
+            ),
+        )
+        plan_sep = build_note_plan(inp_separate)
+        self.assertEqual(
+            plan_sep.target_symptoms,
+            "12/29/26 EM not found. -A\nTogether: Jordan Reyes and Alex Reyes.",
+        )
+
+        # Case 2: Existing jammed '-ATogether:' line is automatically split onto separate lines
+        inp_jammed = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-29",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            verification=VerificationRecord(
+                status="not_found",
+                carrier="EM",
+                appointment_note="12/29/26 EM not found. -D",
+                notes_column_note="JR EM not found.",
+                source="eyemed",
+            ),
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                symptoms_text="12/29/26 EM not found. -ATogether: Jane Doe and John Doe.",
+                patient_notes_text="12/29/26 EM not found. -D2D text 12/28 9:00 AM.",
+            ),
+        )
+        plan_jam = build_note_plan(inp_jammed)
+        self.assertEqual(
+            plan_jam.target_symptoms,
+            "12/29/26 EM not found. -A\nTogether: Jane Doe and John Doe.",
+        )
+        self.assertEqual(
+            plan_jam.target_patient_notes,
+            "12/29/26 EM not found. -A\n2D text 12/28 9:00 AM.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
