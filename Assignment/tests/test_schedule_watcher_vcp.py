@@ -158,9 +158,41 @@ class TestScheduleWatcherVcpBridge(unittest.TestCase):
                 "existing_tab_status": "Approved",
                 "existing_note": "12/16/26 VSP E10/45. F70. SV50. CLS105. ID 5678. -D",
             },
+            # Unspecified carrier + using insurance + missing ID + unverified -> route as VSP
+            {
+                "first_name": "P",
+                "last_name": "Sixteen",
+                "dob": "1990-01-16",
+                "carrier": "",
+                "primary_insurance_name": None,
+                "member_id": None,
+                "will_use_insurance": "Yes",
+            },
+            # Excluded: unspecified carrier + already verified, or not using insurance
+            {
+                "first_name": "Q",
+                "last_name": "Seventeen",
+                "dob": "1990-01-17",
+                "carrier": "",
+                "primary_insurance_name": None,
+                "member_id": None,
+                "will_use_insurance": "Yes",
+                "existing_tab_status": "Approved",
+                "existing_note": "12/16/26 VSP E10/45. F70. SV50. CLS105. ID 5678. -D",
+            },
+            {
+                "first_name": "R",
+                "last_name": "Eighteen",
+                "dob": "1990-01-18",
+                "carrier": "",
+                "primary_insurance_name": None,
+                "member_id": None,
+                "will_use_insurance": "No",
+            },
         ]
         filtered = schedule_watcher.filter_vcp_eligible_patients(raw)
-        self.assertEqual([r["first_name"] for r in filtered], ["A", "B", "C", "D", "E", "F"])
+        self.assertEqual([r["first_name"] for r in filtered], ["A", "B", "C", "D", "E", "F", "P"])
+        self.assertEqual(filtered[-1]["carrier"], "VSP")
 
     def test_launch_background_vcp_verifier_dry_run_and_spawn(self) -> None:
         sample = [

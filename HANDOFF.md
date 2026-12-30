@@ -4,6 +4,9 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-29)
+- **Unspecified-carrier insured patients routed to VSP (`schedule_watcher.py`):**
+  - `_read_new_appointment_detail()` now reads `will_use_insurance` from `select[name='cashPatient']` and passes it into `build_assignment_patient_from_detail()`; `filter_vcp_eligible_patients()` routes unverified future patients with no carrier specified, `will_use_insurance=Yes`, and missing `member_id` to VCP as `VSP` (using the `vsp_fallback_0000` path).
+  - Updated `Assignment/tests/test_schedule_watcher_vcp.py` (`7/7` OK).
 - **VSP `0000` fallback tracking, tail-4 SSN fallback & not-found ID retries (`Assignment/`):**
   - `Assignment/assignment_verifier/runner.py`:
     - Added VSP full-ID `#lastSsn` tail-4 fallback in `submit_search()` (prevents VCP `"SSN must be populated"` error when TAB has a >4-digit VSP member ID and no separate SSN last 4).

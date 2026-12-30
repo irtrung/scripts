@@ -380,6 +380,7 @@ def build_assignment_patient_from_detail(
     ins_status: str | None = None,
     first_name_override: str | None = None,
     last_name_override: str | None = None,
+    will_use_insurance: str | None = None,
 ) -> dict[str, Any]:
     """Convert a TAB Update Appointment detail into an Assignment verifier JSON dict."""
     ov_first = _strip_exam_type_markers(first_name_override)
@@ -417,6 +418,7 @@ def build_assignment_patient_from_detail(
         "patient_notes": detail.patient_notes or "",
         "existing_tab_status": (ins_status or "").strip() or None,
         "existing_note": (detail.patient_notes or "").strip() or None,
+        "will_use_insurance": (will_use_insurance or "").strip() or None,
     }
 
 
@@ -434,7 +436,19 @@ def filter_vcp_eligible_patients(raw_patients: list[dict[str, Any]]) -> list[dic
         carrier = str(rec.get("carrier") or "").strip()
         primary_ins = rec.get("primary_insurance_name")
         if not carrier and not primary_ins:
-            continue
+            using_ins = str(rec.get("will_use_insurance") or "").strip().lower() in {
+                "yes",
+                "y",
+                "true",
+                "1",
+            }
+            missing_id = not str(rec.get("member_id") or "").strip()
+            if using_ins and missing_id:
+                rec = dict(rec)
+                rec["carrier"] = "VSP"
+                carrier = "VSP"
+            else:
+                continue
 
         routing = classify_carrier(carrier, str(primary_ins) if primary_ins else None)
         if routing.route != "vcp":
@@ -659,12 +673,12 @@ def _read_new_appointment_detail(
     backend: PlaywrightTabBackend,
     workday: date,
     cell: GridCell,
-) -> tuple[AppointmentDetail | None, str | None, str | None, str | None]:
-    """Open one newly booked appointment detail page and return (detail, ins_status, form_first, form_last)."""
+) -> tuple[AppointmentDetail | None, str | None, str | None, str | None, str | None]:
+    """Open one newly booked appointment detail page and return (detail, ins_status, form_first, form_last, will_use_ins)."""
     detail_url = cell.detail_url
     patient_name = cell.patient_name or ""
     if not detail_url:
-        return None, None, None, None
+        return None, None, None, None, None
     page = backend.page
     prev_url = page.url
     try:
@@ -672,7 +686,7 @@ def _read_new_appointment_detail(
             backend._navigate_to_date(workday)
             link = page.locator(f'a[href="{detail_url}"]').first
             if link.count() == 0:
-                return None, None, None, None
+                return None, None, None, None, None
             link.click()
         else:
             page.goto(detail_url, wait_until="domcontentloaded", timeout=backend.grid_timeout_ms)
@@ -701,7 +715,8 @@ def _read_new_appointment_detail(
                 form_last = form_last or fl or None
 
         ins_status = _input_val("select[name='insStatus']")
-        return detail, ins_status, form_first, form_last
+        will_use_ins = _input_val("select[name='cashPatient']")
+        return detail, ins_status, form_first, form_last, will_use_ins
     finally:
         try:
             navigated_back = False
@@ -816,7 +831,7 @@ def _scan_dates_with_playwright(
                             if target_cell is None or not target_cell.detail_url:
                                 continue
                             try:
-                                detail, ins_status, form_first, form_last = _read_new_appointment_detail(
+                                detail, ins_status, form_first, form_last, will_use_ins = _read_new_appointment_detail(
                                     backend, workday, target_cell
                                 )
                                 if detail is not None:
@@ -828,6 +843,7 @@ def _scan_dates_with_playwright(
                                             ins_status=ins_status,
                                             first_name_override=form_first,
                                             last_name_override=form_last,
+                                            will_use_insurance=will_use_ins,
                                         )
                                     )
                             except Exception as exc:
