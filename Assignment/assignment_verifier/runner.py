@@ -75,6 +75,10 @@ class VersantDownError(RuntimeError):
     """Raised when Versant systems (Davis / Superior) are down or unreachable in VCP (§1.3 & §3.10)."""
 
 
+class VcpMemberNotFoundError(RuntimeError):
+    """Raised when VCP synchronously rejects a submit with 'No Member found'."""
+
+
 class PortalParseError(RuntimeError):
     """Raised when a portal result page cannot be classified with confidence (§0)."""
 
@@ -536,6 +540,19 @@ class AssignmentBatchRunner:
 
             except (SignInFailedError, WrongStoreLocationError):
                 raise
+            except VcpMemberNotFoundError as exc:
+                item.raw_portal_text = str(exc) or self.vcp_backend.capture_raw_page_text()
+                item.final_result = evaluate_verification(
+                    item.patient,
+                    [],
+                    verification_date=self.verification_date,
+                    routing=item.routing,
+                    pre_flags=item.flags,
+                    raw_portal_text=item.raw_portal_text,
+                    primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                    tried_ids=item.tried_ids,
+                )
+                self._finalize_and_log_item(item)
             except VersantDownError as exc:
                 item.flags.append("versant_down")
                 item.raw_portal_text = str(exc) or self.vcp_backend.capture_raw_page_text()
@@ -568,6 +585,8 @@ class AssignmentBatchRunner:
         # Phase 2: Poll Submitted Requests until Completed / Incomplete or timeout (§2.4)
         poll_deadline = self.clock_fn() + self.poll_timeout_sec
         detail_extracted_indices: set[int] = set()
+        missing_row_polls: dict[int, int] = {}
+        resubmit_counts: dict[int, int] = {}
         poll_attempts = 0
 
         while True:
@@ -583,13 +602,23 @@ class AssignmentBatchRunner:
                 break
 
             poll_attempts += 1
-            rows: list[SubmittedRequestSummary] = call_vcp_with_expiry_recovery(
-                self.vcp_backend.refresh_submitted_requests,
-                "poll_submitted_requests",
-            )
+            rows: list[SubmittedRequestSummary] | None = None
+            try:
+                rows = call_vcp_with_expiry_recovery(
+                    self.vcp_backend.refresh_submitted_requests,
+                    "poll_submitted_requests",
+                )
+            except (SignInFailedError, WrongStoreLocationError):
+                raise
+            except Exception as exc:
+                self.logger.log_session_event(
+                    "poll_refresh_error",
+                    attempt=poll_attempts,
+                    error=str(exc),
+                )
             now_iso = datetime.now(timezone.utc).isoformat()
 
-            for item in unresolved:
+            for item in (unresolved if rows is not None else []):
                 assert item.submission is not None
                 assert item.flags is not None
                 if not item.submission.patient_first_name:
@@ -598,10 +627,64 @@ class AssignmentBatchRunner:
                     item.submission.patient_last_name = item.patient.last_name
                 matched_row = self._match_submitted_row(item, rows)
                 if matched_row is not None:
+                    missing_row_polls[item.index] = 0
                     if not item.submission.submission_id and matched_row.submission_id:
                         item.submission.submission_id = matched_row.submission_id
                     norm_status = self._normalize_request_status(matched_row.status)
                     item.submission.record_status(norm_status, now_iso)
+                elif (
+                    self.allow_submit
+                    and item.submission.status == "Pending"
+                    and item.hunted_id
+                ):
+                    missing_row_polls[item.index] = missing_row_polls.get(item.index, 0) + 1
+                    if missing_row_polls[item.index] >= 2 and resubmit_counts.get(item.index, 0) < 1:
+                        resubmit_counts[item.index] = resubmit_counts.get(item.index, 0) + 1
+                        missing_row_polls[item.index] = 0
+                        payload = self._build_submission_payload(
+                            item.patient,
+                            item.routing,
+                            item.hunted_id,
+                            item.id_source or "resubmit",
+                        )
+                        try:
+                            item.submission = call_vcp_with_expiry_recovery(
+                                lambda pl=payload: self.vcp_backend.submit_search(pl),
+                                f"resubmit_{item.index}",
+                            )
+                            item.submission.patient_first_name = item.patient.first_name
+                            item.submission.patient_last_name = item.patient.last_name
+                            self.logger.log_session_event(
+                                "vcp_resubmitted_missing_row",
+                                attempt=poll_attempts,
+                                item_index=item.index,
+                            )
+                        except (SignInFailedError, WrongStoreLocationError):
+                            raise
+                        except VcpMemberNotFoundError as exc:
+                            item.raw_portal_text = str(exc) or self.vcp_backend.capture_raw_page_text()
+                            item.final_result = evaluate_verification(
+                                item.patient,
+                                [],
+                                verification_date=self.verification_date,
+                                routing=item.routing,
+                                pre_flags=item.flags,
+                                raw_portal_text=item.raw_portal_text,
+                                primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                                tried_ids=item.tried_ids,
+                            )
+                            self._finalize_and_log_item(item)
+                            detail_extracted_indices.add(item.index)
+                            continue
+                        except Exception as exc:
+                            if "portal_error" not in item.flags:
+                                item.flags.append("portal_error")
+                            item.raw_portal_text = (
+                                f"Resubmit error: {exc}\n\n"
+                                f"{self.vcp_backend.capture_raw_page_text()}"
+                            )
+                            detail_extracted_indices.add(item.index)
+                            continue
 
                 if item.submission.status == "Completed":
                     try:
@@ -1573,10 +1656,36 @@ class PlaywrightVcpBackend:
             if err_loc.nth(ei).is_visible():
                 err_txt = err_loc.nth(ei).inner_text().strip()
                 if err_txt:
+                    err_low = err_txt.lower()
+                    if "no member found" in err_low or "member was not found" in err_low:
+                        raise VcpMemberNotFoundError(err_txt)
                     raise PortalParseError(
                         f"VCP submit validation error: {err_txt}",
                         raw_text=self.capture_raw_page_text(),
                     )
+
+        # Catch synchronous inline 'No Member found' banners outside #errorDiv/.errorHome (e.g. UHC/Spectera)
+        broad_err_loc = self._find_locator(
+            ".error, .alert, [id*='error' i], [class*='error' i], [id*='msg' i], [class*='msg' i]"
+        )
+        for ei in range(broad_err_loc.count()):
+            try:
+                el = broad_err_loc.nth(ei)
+                if not el.is_visible():
+                    continue
+                err_txt = el.inner_text().strip()
+                err_low = err_txt.lower()
+                if "no member found" in err_low or "member was not found" in err_low:
+                    raise VcpMemberNotFoundError(err_txt)
+            except VcpMemberNotFoundError:
+                raise
+            except Exception:
+                continue
+
+        body_txt = self.capture_raw_page_text()
+        body_low = body_txt.lower()
+        if "no member found matching this criteria" in body_low or "no member found" in body_low or "member was not found" in body_low:
+            raise VcpMemberNotFoundError("No Member found matching this criteria.")
 
         sub_id: str | None = None
         if self.selectors.submission_confirmation_id_selector:

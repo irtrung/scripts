@@ -34,6 +34,7 @@ from assignment_verifier.runner import (
     SessionExpiredError,
     SignInFailedError,
     UnconfirmedSelectorsError,
+    VcpMemberNotFoundError,
     VcpSubmissionPayload,
     VersantDownError,
     WrongStoreLocationError,
@@ -564,6 +565,91 @@ class TestBatchRunnerAsyncAndGotchas(unittest.TestCase):
         self.assertIn("last_name_mismatch", res.flags)
         assert res.appointment_note is not None
         self.assertIn("VCP name: Casey Alvarez.", res.appointment_note)
+
+    def test_missing_submitted_row_resubmits_once_and_completes(self) -> None:
+        """If a Pending request is missing from Submitted Request for 2 polls, re-submit once and extract."""
+        vcp = FakeVcpBackend()
+        orig_refresh = vcp.refresh_submitted_requests
+        refresh_calls = 0
+
+        def flaky_refresh() -> list[SubmittedRequestSummary]:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            if refresh_calls <= 2:
+                return []  # Simulate submission never appearing on VCP Submitted Request
+            return [
+                r
+                for r in orig_refresh()
+                if r.submission_id == "REQ-2"
+            ]
+
+        vcp.refresh_submitted_requests = flaky_refresh  # type: ignore[method-assign]
+        vcp.status_schedule_by_id["REQ-1"] = ["Pending"]
+        vcp.status_schedule_by_id["REQ-2"] = ["Completed"]
+        vcp.plans_by_id["REQ-2"] = [
+            PlanBenefit(
+                plan_name="SPECTERA 4R",
+                member_id="900112233",
+                auth_id="AUTH99",
+                exam=ExamBenefit(eligible=True, copay=10),
+                frame=FrameBenefit(allowance=130),
+                vcp_patient_dob=date(1985, 7, 20),
+            )
+        ]
+        p = PatientInput(
+            first_name="Maya",
+            last_name="Rao",
+            dob=date(1985, 7, 20),
+            carrier="SPECTERA",
+            member_id="900112233",
+        )
+        runner = AssignmentBatchRunner(
+            vcp,
+            verification_date=VERIF_DATE,
+            sleep_fn=lambda _: None,
+            max_poll_attempts=5,
+        )
+        res = runner.run_batch([p])[0]
+        self.assertEqual(len(vcp.submitted_payloads), 2)
+        self.assertEqual(res.status, "eligible")
+        self.assertEqual(res.notes_column_note, "MR SPECTERA 4R 10.")
+
+    def test_sync_member_not_found_on_submit_resolves_without_polling(self) -> None:
+        """Synchronous VCP 'No Member found' resolves immediately to not_found with Tried ID and EM gate."""
+        vcp = FakeVcpBackend()
+        submit_called = False
+        poll_after_submit = False
+
+        def raise_not_found(_payload: VcpSubmissionPayload) -> VcpSubmissionInfo:
+            nonlocal submit_called
+            submit_called = True
+            raise VcpMemberNotFoundError(
+                "No Member found matching this criteria. Please check the information entered."
+            )
+
+        def track_refresh() -> list[SubmittedRequestSummary]:
+            nonlocal poll_after_submit
+            if submit_called:
+                poll_after_submit = True
+            return []
+
+        vcp.submit_search = raise_not_found  # type: ignore[method-assign]
+        vcp.refresh_submitted_requests = track_refresh  # type: ignore[method-assign]
+        p = PatientInput(
+            first_name="Kiran",
+            last_name="Mehta",
+            dob=date(1982, 4, 10),
+            carrier="SPECTERA",
+            member_id="123456789012",
+        )
+        runner = AssignmentBatchRunner(vcp, verification_date=VERIF_DATE, sleep_fn=lambda _: None)
+        res = runner.run_batch([p])[0]
+        self.assertTrue(submit_called)
+        self.assertFalse(poll_after_submit)
+        self.assertEqual(res.status, "not_found")
+        self.assertIn("eyemed_check_before_text", res.flags)
+        assert res.appointment_note is not None
+        self.assertIn("Tried ID = 123456789012.", res.appointment_note)
 
     def test_metlife_substitutes_vsp_and_versant_down_flags_needs_review(self) -> None:
         """§1.3, §3.10, §3.16: MetLife with no plan uses VSP; Davis/Superior Versant outage -> needs_review."""

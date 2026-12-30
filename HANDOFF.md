@@ -4,6 +4,10 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-29)
+- **VCP synchronous `"No Member found"` detection, transient poll retry & missing-row auto-resubmit (`Assignment/`):**
+  - `Assignment/assignment_verifier/runner.py`: added `VcpMemberNotFoundError` and broadened post-submit checks in `submit_search()` (`.error`, `.alert`, `[id*='error' i]`, `[class*='error' i]`, `[id*='msg' i]`, `[class*='msg' i]`, and body text) to catch synchronous VCP `"No Member found matching this criteria."` rejections (e.g. UHC/Spectera) immediately as `status=not_found` (`Tried ID = ...` + `eyemed_check_before_text`) instead of polling 4 hours for a never-created row.
+  - Added transient `refresh_submitted_requests()` timeout retry (`poll_refresh_error`) and 2-poll missing-row verification + single auto-resubmit (`vcp_resubmitted_missing_row`) in `run_batch()`.
+  - Added synthetic tests `test_missing_submitted_row_resubmits_once_and_completes` and `test_sync_member_not_found_on_submit_resolves_without_polling` in `Assignment/tests/test_runner_and_playwright_dom.py` (`11/11` `TestBatchRunnerAsyncAndGotchas` OK).
 - **6-rule truncated/incomplete TAB note fixes (`Eyemed/`, `Assignment/`, `TabNotes/`):**
   - **No bare/incomplete `CLE`:**
     - `Eyemed/` (`models.py`, `parsers.py`, `formatter.py`): added `premium_uc_allowance` (`CLE 0/UC-$60`); `format_cle_token()` returns `None` instead of emitting bare `CLE` or defaulting missing premium to `/0`.
