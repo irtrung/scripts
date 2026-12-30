@@ -651,6 +651,36 @@ class TestBatchRunnerAsyncAndGotchas(unittest.TestCase):
         assert res.appointment_note is not None
         self.assertIn("Tried ID = 123456789012.", res.appointment_note)
 
+    def test_vsp_missing_id_falls_back_to_0000_and_tracks_flag(self) -> None:
+        """VSP patient with no member_id/ssn_last4 submits 0000 and tags vsp_fallback_0000 for tracking."""
+        vcp = FakeVcpBackend()
+        vcp.status_schedule_by_id["REQ-1"] = ["Completed"]
+        vcp.plans_by_id["REQ-1"] = [
+            PlanBenefit(
+                plan_name="VSP Choice",
+                member_id="0000",
+                exam=ExamBenefit(eligible=True, copay=10, reimbursement=45),
+                frame=FrameBenefit(allowance=70),
+                sv=SvBenefit(copay=50),
+                contacts=ContactsBenefit(allowance=105),
+                vcp_patient_dob=date(1991, 8, 22),
+            )
+        ]
+        p = PatientInput(
+            first_name="Nolan",
+            last_name="Brooks",
+            dob=date(1991, 8, 22),
+            carrier="VSP",
+        )
+        runner = AssignmentBatchRunner(vcp, verification_date=VERIF_DATE, sleep_fn=lambda _: None)
+        res = runner.run_batch([p])[0]
+        self.assertEqual(len(vcp.submitted_payloads), 1)
+        self.assertEqual(vcp.submitted_payloads[0].member_id_or_last4, "0000")
+        self.assertEqual(vcp.submitted_payloads[0].id_source_field, "vsp_fallback_0000")
+        self.assertIn("vsp_fallback_0000", res.flags)
+        self.assertEqual(res.status, "eligible")
+        self.assertEqual(res.tab_status, "Approved")
+
     def test_metlife_substitutes_vsp_and_versant_down_flags_needs_review(self) -> None:
         """§1.3, §3.10, §3.16: MetLife with no plan uses VSP; Davis/Superior Versant outage -> needs_review."""
         vcp = FakeVcpBackend()

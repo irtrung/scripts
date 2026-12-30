@@ -342,6 +342,13 @@ class AssignmentBatchRunner:
                 continue
 
             hunted_id, id_source = hunt_member_id(patient, routing)
+            if hunted_id is None and routing.is_vsp and self.allow_submit:
+                hunted_id = "0000"
+                id_source = "vsp_fallback_0000"
+                if item.flags is None:
+                    item.flags = []
+                if "vsp_fallback_0000" not in item.flags:
+                    item.flags.append("vsp_fallback_0000")
             item.hunted_id = hunted_id
             item.id_source = id_source
             self._record_tried_id(item, hunted_id)
@@ -511,6 +518,11 @@ class AssignmentBatchRunner:
                     vsp_routing = classify_carrier("VSP")
                     item.routing = vsp_routing
                     vsp_id, vsp_id_src = hunt_member_id(item.patient, vsp_routing)
+                    if vsp_id is None and self.allow_submit:
+                        vsp_id = "0000"
+                        vsp_id_src = "vsp_fallback_0000"
+                        if "vsp_fallback_0000" not in item.flags:
+                            item.flags.append("vsp_fallback_0000")
                     if vsp_id is None:
                         item.final_result = evaluate_verification(
                             item.patient,
@@ -541,18 +553,54 @@ class AssignmentBatchRunner:
             except (SignInFailedError, WrongStoreLocationError):
                 raise
             except VcpMemberNotFoundError as exc:
-                item.raw_portal_text = str(exc) or self.vcp_backend.capture_raw_page_text()
-                item.final_result = evaluate_verification(
-                    item.patient,
-                    [],
-                    verification_date=self.verification_date,
-                    routing=item.routing,
-                    pre_flags=item.flags,
-                    raw_portal_text=item.raw_portal_text,
-                    primary_dob_four_digit_year=self.primary_dob_four_digit_year,
-                    tried_ids=item.tried_ids,
-                )
-                self._finalize_and_log_item(item)
+                last_nf_exc: Exception = exc
+                fallback_candidates: list[tuple[str, str]] = []
+                if item.hunted_id:
+                    trimmed = item.hunted_id.rstrip("0")
+                    if trimmed != item.hunted_id and len(trimmed) >= 6:
+                        fallback_candidates.append((trimmed, "trimmed_trailing_zeros"))
+                if not item.routing.is_vsp:
+                    fallback_candidates.append(("", "name_dob_fallback"))
+
+                recovered_sub: VcpSubmissionInfo | None = None
+                for cand_id, cand_src in fallback_candidates:
+                    if cand_id:
+                        self._record_tried_id(item, cand_id)
+                    retry_payload = self._build_submission_payload(
+                        item.patient, item.routing, cand_id, cand_src
+                    )
+                    try:
+                        recovered_sub = call_vcp_with_expiry_recovery(
+                            lambda pl=retry_payload: self.vcp_backend.submit_search(pl),
+                            f"submit_fallback_{cand_src}_{item.index}",
+                        )
+                        if cand_id:
+                            item.hunted_id = cand_id
+                            item.id_source = cand_src
+                        item.payload = retry_payload
+                        break
+                    except (SignInFailedError, WrongStoreLocationError):
+                        raise
+                    except (VcpMemberNotFoundError, PortalParseError) as fb_exc:
+                        last_nf_exc = fb_exc
+                        continue
+
+                if recovered_sub is not None:
+                    item.submission = recovered_sub
+                    to_poll.append(item)
+                else:
+                    item.raw_portal_text = str(last_nf_exc) or self.vcp_backend.capture_raw_page_text()
+                    item.final_result = evaluate_verification(
+                        item.patient,
+                        [],
+                        verification_date=self.verification_date,
+                        routing=item.routing,
+                        pre_flags=item.flags,
+                        raw_portal_text=item.raw_portal_text,
+                        primary_dob_four_digit_year=self.primary_dob_four_digit_year,
+                        tried_ids=item.tried_ids,
+                    )
+                    self._finalize_and_log_item(item)
             except VersantDownError as exc:
                 item.flags.append("versant_down")
                 item.raw_portal_text = str(exc) or self.vcp_backend.capture_raw_page_text()
@@ -1529,7 +1577,13 @@ class PlaywrightVcpBackend:
         # Fill Member ID (#insurance) or SSN last-4 (#lastSsn) + Not Available checkbox appropriately
         na_sel = getattr(self.selectors, "insurance_not_available_selector", "")
         na_loc = self._find_locator(na_sel) if na_sel else None
-        if len(payload.member_id_or_last4) == 4 and payload.member_id_or_last4.isdigit() and self.selectors.ssn_last4_selector:
+        if not payload.member_id_or_last4:
+            # Name + DOB fallback (e.g. non-VSP Spectera/UHC when ID returned No Member found)
+            if na_loc is not None and na_loc.count() > 0 and na_loc.first.is_visible() and na_loc.first.is_enabled():
+                na_loc.first.check()
+            self._fill_if_present(self.selectors.member_id_selector, "")
+            self._fill_if_present(self.selectors.ssn_last4_selector, payload.ssn_last4 or "")
+        elif len(payload.member_id_or_last4) == 4 and payload.member_id_or_last4.isdigit() and self.selectors.ssn_last4_selector:
             if na_loc is not None and na_loc.count() > 0 and na_loc.first.is_visible() and na_loc.first.is_enabled():
                 na_loc.first.check()
             else:
@@ -1539,7 +1593,12 @@ class PlaywrightVcpBackend:
             if na_loc is not None and na_loc.count() > 0 and na_loc.first.is_visible() and na_loc.first.is_enabled():
                 if na_loc.first.is_checked():
                     na_loc.first.uncheck()
-            self._fill_if_present(self.selectors.ssn_last4_selector, payload.ssn_last4 or "")
+            ssn_val = payload.ssn_last4 or ""
+            if not ssn_val and payload.canonical_carrier == "VSP":
+                m_tail4 = re.search(r"(\d{4})$", payload.member_id_or_last4 or "")
+                if m_tail4:
+                    ssn_val = m_tail4.group(1)
+            self._fill_if_present(self.selectors.ssn_last4_selector, ssn_val)
             self._fill_if_present(self.selectors.member_id_selector, payload.member_id_or_last4)
 
         if payload.is_dependent:

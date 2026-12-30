@@ -4,6 +4,12 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-29)
+- **VSP `0000` fallback tracking, tail-4 SSN fallback & not-found ID retries (`Assignment/`):**
+  - `Assignment/assignment_verifier/runner.py`:
+    - Added VSP full-ID `#lastSsn` tail-4 fallback in `submit_search()` (prevents VCP `"SSN must be populated"` error when TAB has a >4-digit VSP member ID and no separate SSN last 4).
+    - Added automatic `VcpMemberNotFoundError` retry chain in `run_batch()`: strips trailing zeroes (`len >= 6`, e.g. UHC/Spectera) and falls back to name/DOB (`#insuranceNotAvailable`) for non-VSP carriers.
+    - Live-verified `3/3` (`100%`) known eligible VSP patients pull up full benefits in VCP using `ID=0000`; wired `0000` fallback for VSP (and MetLife → VSP) when no real ID is found, tagged with `vsp_fallback_0000` in `flags` and `id_source_field` for ongoing hit-rate tracking (weekly Friday 9:00 AM report scheduled).
+  - Added synthetic test `test_vsp_missing_id_falls_back_to_0000_and_tracks_flag` in `Assignment/tests/test_runner_and_playwright_dom.py` (`12/12` `TestBatchRunnerAsyncAndGotchas` OK).
 - **Claims exam-only invoice guard & EOD automation consolidation (`Claims/`):**
   - Hardened `fetch_rev_invoice_details()` in `Claims/claims_workflow/runner.py` to detect all `92xxx`, `99xxx`, `76514`, `S0620`/`S0621`/`S05xx`, `V2xxx`, second exam codes, and Rev `MM/DD/YYYY <CODE>` line items so any invoice with codes besides a single `92004`/`92014` exam is held (`other_cpt_codes_hold`) and never submitted; documented in `Claims/SPEC.md` and added `test_fetch_rev_invoice_details_blocks_any_non_exam_code` in `Claims/tests/test_runner_and_playwright_dom.py` (`39/39` OK, zero warnings).
   - Consolidated the two EOD Claims scheduled automations into one `eod-claims-filing` sidecar (`EOD Claims (Filing + Payments)`, 7:00 PM Pacific Mon/Thu/Fri/Sat, `--reuse-conversation`, running `--mode file` then `--mode payments --max-provider-location 0` sequentially), removed `eod-claims-payments`, and archived the two auto-spawned sidebar chats.
