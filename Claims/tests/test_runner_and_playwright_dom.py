@@ -15,8 +15,10 @@ from claims_workflow.models import (
     EyeMedClaimRecord,
     FilingExtractRow,
     IgnoreEntry,
+    ProviderInfo,
     RevInvoice,
 )
+from claims_workflow.rules import build_filing_payload
 from claims_workflow.run_logger import RunLogger
 from claims_workflow.runner import (
     ClaimSubmissionError,
@@ -1598,6 +1600,67 @@ class TestPlaywrightLocalDomIntegration(unittest.TestCase):
                 self.assertEqual(detail.auth, "AUTH-SPEC-77")
                 self.assertEqual(detail.member_id, "SPEC-MEM-77")
                 self.assertEqual(detail.dob, date(1991, 2, 14))
+            finally:
+                backend.close()
+
+    def test_fetch_rev_invoice_details_blocks_any_non_exam_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rev_html = Path(tmp) / "rev_inv_multi.html"
+            rev_html.write_text(
+                """<html><body>
+                <div>Invoice 344000777</div>
+                <div>Gender: Female</div>
+                <table>
+                  <tr><td>12/29/2026 92014 COMP. OPHTH. SERVICE, EST PT $100.00</td></tr>
+                  <tr><td>12/29/2026 92015 Determination of Refractive State $35.00</td></tr>
+                  <tr><td>12/29/2026 V2520 Contact lens hydrophilic $120.00</td></tr>
+                  <tr><td>12/29/2026 OPTOS Retinal Photo $39.00</td></tr>
+                </table>
+                </body></html>""",
+                encoding="utf-8",
+            )
+            selectors = ClaimsPortalSelectors(
+                rev_url=rev_html.as_uri(),
+                confirmed_on_live_run=True,
+            )
+            backend = PlaywrightClaimsBackend(selectors=selectors, headless=True)
+            try:
+                backend._ensure_browser()
+                page = backend._context.new_page()
+                backend._rev_page = page
+                page.goto(rev_html.as_uri(), wait_until="domcontentloaded")
+                inv = RevInvoice(
+                    "344000777",
+                    "Doe, Jane",
+                    date(2026, 12, 29),
+                    "Pending",
+                    payer="VSP",
+                    missing_fields=["exam_code", "gender"],
+                )
+                details = backend.fetch_rev_invoice_details(inv)
+                self.assertEqual(details["exam_code"], "92014")
+                for expected in ("92015", "V2520", "OPTOS"):
+                    self.assertIn(expected, details["other_codes"])
+
+                inv.exam_code = details["exam_code"]
+                inv.other_codes = details["other_codes"]
+                inv.gender = details["gender"]
+                vcp = FilingExtractRow(
+                    patient_name="Doe, Jane",
+                    dos=date(2026, 12, 29),
+                    carrier="VSP",
+                    plan_name="VSP EXAM $45 ALLOW $10 CPY TARGET",
+                    plan_id="1840328",
+                    member_id="MEM-123",
+                    auth="1",
+                    dob=date(1990, 1, 1),
+                    dob_source="vcp",
+                    vcp_eligible=True,
+                )
+                payload, reasons = build_filing_payload(inv, None, vcp, provider=ProviderInfo())
+                self.assertIsNone(payload)
+                self.assertEqual(len(reasons), 1)
+                self.assertTrue(reasons[0].startswith("other_cpt_codes_hold:"))
             finally:
                 backend.close()
 

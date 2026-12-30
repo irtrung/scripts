@@ -3861,13 +3861,14 @@ class PlaywrightClaimsBackend:
         start = time.monotonic()
         time.sleep(0.75)
         txt = ""
-        cpt_pat = re.compile(r"\b(92004|92014|92250|9231[0-3]|99\d{3})\b")
+        cpt_pat = re.compile(r"\b(92\d{3}|99\d{3}|76514|S062[01]|S05\d{2}|V2\d{3})\b", re.IGNORECASE)
+        line_code_pat = re.compile(r"(?m)^\s*\d{2}/\d{2}/\d{4}\s+([A-Za-z0-9]{3,10})\b")
         while True:
             try:
                 txt = page.locator("body").inner_text()
             except Exception:
                 txt = ""
-            if cpt_pat.search(txt):
+            if cpt_pat.search(txt) or line_code_pat.search(txt):
                 break
             elapsed = time.monotonic() - start
             if invoice.invoice_number and invoice.invoice_number in txt and elapsed >= 2.0:
@@ -3878,10 +3879,16 @@ class PlaywrightClaimsBackend:
         exam_code = ""
         other_codes: list[str] = []
         for m in cpt_pat.finditer(txt):
-            code = m.group(1)
+            code = m.group(1).upper()
             if code in ("92004", "92014") and not exam_code:
                 exam_code = code
-            elif code not in ("92004", "92014") and code not in other_codes:
+            elif code != exam_code and code not in other_codes:
+                other_codes.append(code)
+        for m in line_code_pat.finditer(txt):
+            code = m.group(1).upper()
+            if code in ("92004", "92014") and not exam_code:
+                exam_code = code
+            elif code != exam_code and code not in other_codes:
                 other_codes.append(code)
         gender = ""
         m_gen = re.search(r"\b(?:Gender|Sex)\s*[:\n]\s*(Female|Male)\b", txt, re.IGNORECASE)
@@ -4051,73 +4058,102 @@ class PlaywrightClaimsBackend:
         if page.locator(live_grid_sel).count() > 0:
             remaining = {inv.invoice_number for inv, _amt in items}
             viewport = page.locator(f"{live_grid_sel} .ag-body-viewport").first
+            seen_ids: set[str] = set()
+            last_diag: dict[str, int] = {}
             if viewport.count() > 0:
                 stalled_passes = 0
-                for pnum in range(1, 7):
+                for pnum in range(1, 5):
                     if not remaining:
                         break
                     before_remaining = len(remaining)
                     viewport.evaluate("el => { el.scrollTop = 0; }")
-                    time.sleep(0.25)
+                    time.sleep(0.2)
                     pos = 0
-                    for _ in range(400):
+                    for _ in range(2000):
                         viewport.evaluate(f"el => {{ el.scrollTop = {pos}; }}")
-                        time.sleep(0.15)
-                        for inv_num in list(remaining):
-                            state = page.evaluate(
-                                """([g, id]) => {
-                                    const row = document.querySelector(`${g} .ag-row[row-id='${id}']`);
-                                    if (!row) return {found: false};
-                                    const sel = (row.getAttribute('aria-selected') || '').toLowerCase() === 'true';
-                                    if (sel) return {found: true, sel: true, inView: true};
-                                    const vp = document.querySelector(`${g} .ag-body-viewport`);
-                                    if (!vp) return {found: true, sel: false, inView: true};
-                                    const rRect = row.getBoundingClientRect();
-                                    const vpRect = vp.getBoundingClientRect();
-                                    const inView = rRect.top >= vpRect.top - 1 && rRect.bottom <= vpRect.bottom + 1;
-                                    return {found: true, sel: false, inView};
-                                }""",
-                                [live_grid_sel, inv_num],
-                            )
+                        time.sleep(0.12)
+                        states = page.evaluate(
+                            """([g, ids]) => ids.map(id => {
+                                const rows = Array.from(document.querySelectorAll(`${g} .ag-row[row-id='${id}']`));
+                                if (!rows.length) return {id, found: false, sel: false};
+                                const sel = rows.some(r => {
+                                    if ((r.getAttribute('aria-selected') || '').toLowerCase() === 'true') return true;
+                                    const cb = r.querySelector("input[type='checkbox']");
+                                    return !!(cb && cb.checked);
+                                });
+                                return {id, found: true, sel};
+                            })""",
+                            [live_grid_sel, list(remaining)],
+                        )
+                        clicked_any = False
+                        for state in states:
                             if not state["found"]:
                                 continue
+                            inv_num = state["id"]
+                            seen_ids.add(inv_num)
                             if state["sel"]:
                                 remaining.discard(inv_num)
                                 continue
-                            if not state["inView"]:
-                                continue
                             try:
-                                focused = bool(
-                                    page.evaluate(
-                                        """([g, id]) => {
-                                            const cb = document.querySelector(`${g} .ag-row[row-id='${id}'] input[type='checkbox']`);
-                                            if (!cb) return false;
-                                            cb.focus();
-                                            return document.activeElement === cb;
-                                        }""",
-                                        [live_grid_sel, inv_num],
-                                    )
+                                wrap_loc = page.locator(
+                                    f"{live_grid_sel} .ag-row[row-id='{inv_num}'] .ag-checkbox-input-wrapper"
                                 )
-                                if focused:
-                                    page.keyboard.press("Space")
-                                    time.sleep(0.15)
+                                cb_loc = page.locator(
+                                    f"{live_grid_sel} .ag-row[row-id='{inv_num}'] input[type='checkbox']"
+                                )
+                                target = wrap_loc.first if wrap_loc.count() > 0 else cb_loc.first
+                                target.scroll_into_view_if_needed(timeout=3000)
+                                clicked_any = True
+                                try:
+                                    target.click(timeout=3000)
+                                except Exception:
+                                    try:
+                                        target.click(force=True, timeout=3000)
+                                    except Exception:
+                                        page.evaluate(
+                                            """([g, id]) => {
+                                                const rows = Array.from(document.querySelectorAll(`${g} .ag-row[row-id='${id}']`));
+                                                for (const r of rows) {
+                                                    const cb = r.querySelector("input[type='checkbox']");
+                                                    if (cb) { cb.click(); return true; }
+                                                }
+                                                return false;
+                                            }""",
+                                            [live_grid_sel, inv_num],
+                                        )
+                                time.sleep(0.12)
                                 is_sel = page.evaluate(
                                     """([g, id]) => {
-                                        const row = document.querySelector(`${g} .ag-row[row-id='${id}']`);
-                                        return !!row && (row.getAttribute('aria-selected') || '').toLowerCase() === 'true';
+                                        const rows = Array.from(document.querySelectorAll(`${g} .ag-row[row-id='${id}']`));
+                                        return rows.some(r => {
+                                            if ((r.getAttribute('aria-selected') || '').toLowerCase() === 'true') return true;
+                                            const cb = r.querySelector("input[type='checkbox']");
+                                            return !!(cb && cb.checked);
+                                        });
                                     }""",
                                     [live_grid_sel, inv_num],
                                 )
                                 if not is_sel:
-                                    wrap = page.locator(
-                                        f"{live_grid_sel} .ag-row[row-id='{inv_num}'] .ag-checkbox-input-wrapper"
-                                    ).first
-                                    wrap.click(force=True, timeout=3000)
-                                    time.sleep(0.15)
+                                    page.evaluate(
+                                        """([g, id]) => {
+                                            const rows = Array.from(document.querySelectorAll(`${g} .ag-row[row-id='${id}']`));
+                                            for (const r of rows) {
+                                                const cb = r.querySelector("input[type='checkbox']");
+                                                if (cb) { cb.click(); return true; }
+                                            }
+                                            return false;
+                                        }""",
+                                        [live_grid_sel, inv_num],
+                                    )
+                                    time.sleep(0.12)
                                     is_sel = page.evaluate(
                                         """([g, id]) => {
-                                            const row = document.querySelector(`${g} .ag-row[row-id='${id}']`);
-                                            return !!row && (row.getAttribute('aria-selected') || '').toLowerCase() === 'true';
+                                            const rows = Array.from(document.querySelectorAll(`${g} .ag-row[row-id='${id}']`));
+                                            return rows.some(r => {
+                                                if ((r.getAttribute('aria-selected') || '').toLowerCase() === 'true') return true;
+                                                const cb = r.querySelector("input[type='checkbox']");
+                                                return !!(cb && cb.checked);
+                                            });
                                         }""",
                                         [live_grid_sel, inv_num],
                                     )
@@ -4129,15 +4165,21 @@ class PlaywrightClaimsBackend:
                                     f"pass={pnum} inv={inv_num}: {type(exc).__name__}",
                                     flush=True,
                                 )
+                        if clicked_any:
+                            viewport.evaluate(f"el => {{ el.scrollTop = {pos}; }}")
                         if not remaining:
                             break
                         metrics = viewport.evaluate(
                             "el => ({sh: el.scrollHeight, ch: el.clientHeight})"
                         )
-                        max_top = max(0, int(metrics["sh"]) - int(metrics["ch"]))
+                        sh = int(metrics["sh"])
+                        ch = int(metrics["ch"])
+                        max_top = max(0, sh - ch)
+                        last_diag = {"sh": sh, "ch": ch, "max_top": max_top, "last_pos": pos}
                         if pos >= max_top:
                             break
-                        pos = min(max_top, pos + 80)
+                        step = max(60, int(ch * 0.4))
+                        pos = min(max_top, pos + step)
                     print(
                         f"[rev-payments-grid] payer={payer} pass={pnum} "
                         f"selected={len(items) - len(remaining)}/{len(items)} missing={len(remaining)}",
@@ -4153,6 +4195,7 @@ class PlaywrightClaimsBackend:
                 for inv_num in list(remaining):
                     row = page.locator(f"{live_grid_sel} .ag-row[row-id='{inv_num}']")
                     if row.count() > 0:
+                        seen_ids.add(inv_num)
                         if (row.first.get_attribute("aria-selected") or "").lower() != "true":
                             row.first.locator(".ag-checkbox-input-wrapper").first.click(timeout=5000)
                             time.sleep(0.15)
@@ -4164,6 +4207,16 @@ class PlaywrightClaimsBackend:
                 )
 
             if remaining:
+                row_count = page.locator(f"{live_grid_sel} .ag-row").count()
+                print(
+                    f"[rev-payments-grid] diagnostic payer={payer} "
+                    f"sh={last_diag.get('sh')} ch={last_diag.get('ch')} "
+                    f"max_top={last_diag.get('max_top')} last_pos={last_diag.get('last_pos')} "
+                    f"visible_rows={row_count} "
+                    f"seen_missing={sorted(remaining & seen_ids)[:10]} "
+                    f"never_seen={sorted(remaining - seen_ids)[:10]}",
+                    flush=True,
+                )
                 raise RuntimeError(
                     f"Rev payment grid missing {len(remaining)} invoice(s): {sorted(remaining)[:10]}"
                 )

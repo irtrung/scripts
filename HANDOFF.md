@@ -4,6 +4,9 @@
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
 
 ## Completed (Office PC, 2026-12-29)
+- **Claims exam-only invoice guard & EOD automation consolidation (`Claims/`):**
+  - Hardened `fetch_rev_invoice_details()` in `Claims/claims_workflow/runner.py` to detect all `92xxx`, `99xxx`, `76514`, `S0620`/`S0621`/`S05xx`, `V2xxx`, second exam codes, and Rev `MM/DD/YYYY <CODE>` line items so any invoice with codes besides a single `92004`/`92014` exam is held (`other_cpt_codes_hold`) and never submitted; documented in `Claims/SPEC.md` and added `test_fetch_rev_invoice_details_blocks_any_non_exam_code` in `Claims/tests/test_runner_and_playwright_dom.py` (`39/39` OK, zero warnings).
+  - Consolidated the two EOD Claims scheduled automations into one `eod-claims-filing` sidecar (`EOD Claims (Filing + Payments)`, 7:00 PM Pacific Mon/Thu/Fri/Sat, `--reuse-conversation`, running `--mode file` then `--mode payments --max-provider-location 0` sequentially), removed `eod-claims-payments`, and archived the two auto-spawned sidebar chats.
 - **VCP synchronous `"No Member found"` detection, transient poll retry & missing-row auto-resubmit (`Assignment/`):**
   - `Assignment/assignment_verifier/runner.py`: added `VcpMemberNotFoundError` and broadened post-submit checks in `submit_search()` (`.error`, `.alert`, `[id*='error' i]`, `[class*='error' i]`, `[id*='msg' i]`, `[class*='msg' i]`, and body text) to catch synchronous VCP `"No Member found matching this criteria."` rejections (e.g. UHC/Spectera) immediately as `status=not_found` (`Tried ID = ...` + `eyemed_check_before_text`) instead of polling 4 hours for a never-created row.
   - Added transient `refresh_submitted_requests()` timeout retry (`poll_refresh_error`) and 2-poll missing-row verification + single auto-resubmit (`vcp_resubmitted_missing_row`) in `run_batch()`.
