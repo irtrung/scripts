@@ -468,11 +468,16 @@ def format_appointment_note(
     return "\n".join(lines)
 
 
-def format_notes_column(patient: PatientInput, plans: list[PlanBenefit]) -> str:
+def format_notes_column(patient: PatientInput, plans: list[PlanBenefit]) -> str | None:
     """Format the TAB third-column Notes entry (§4.2, §4.4)."""
     initials = patient.initials
     if not plans:
-        return f"{initials} EM not found."
+        tab_ins = (patient.tab_insurer or "").strip().lower()
+        if any(k in tab_ins for k in ("eyemed", "eye med", "humana", "blue view", "anthem", "microsoft")) or bool(
+            re.search(r"\bem\b", tab_ins)
+        ):
+            return f"{initials} EM not found."
+        return None
 
     eligible_plans = [
         p for p in plans if p.exam.eligible and not p.plan_inactive

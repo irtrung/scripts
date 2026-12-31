@@ -916,6 +916,102 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             "12/29/26 EM not found. -A\n2D text 12/28 9:00 AM.",
         )
 
+    def test_not_found_notes_col_only_when_carrier_matches_listed_plan(self) -> None:
+        # EyeMed not_found with blank/other listed plan -> omit from N. Notes
+        inp_em_other = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-29",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            verification=VerificationRecord(
+                status="not_found",
+                carrier="EM",
+                appointment_note="12/29/26 EM not found. -D",
+                notes_column_note="JR EM not found.",
+                source="eyemed",
+            ),
+            tab_state=TabState(appointment_status="Confirmed", primary_insurance_name="Self Pay"),
+        )
+        p_em_other = build_note_plan(inp_em_other)
+        self.assertEqual(p_em_other.target_symptoms, "12/29/26 EM not found. -A")
+        self.assertIsNone(p_em_other.target_notes_column)
+
+        # EyeMed not_found with EyeMed listed -> keep in N. Notes
+        inp_em_listed = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-29",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            verification=VerificationRecord(
+                status="not_found",
+                carrier="EM",
+                appointment_note="12/29/26 EM not found. -D",
+                notes_column_note="JR EM not found.",
+                source="eyemed",
+            ),
+            tab_state=TabState(appointment_status="Confirmed", primary_insurance_name="EyeMed"),
+        )
+        self.assertEqual(build_note_plan(inp_em_listed).target_notes_column, "JR EM not found.")
+
+        # VSP not_found with blank listed plan -> omit from N. Notes
+        inp_vsp_blank = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-29",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            flags=PatientFlags(eyemed_checked=True),
+            verification=VerificationRecord(
+                status="not_found",
+                carrier="VSP",
+                appointment_note="12/29/26 VSP not found. -D",
+                notes_column_note="JR VSP not found.",
+                source="assignment",
+            ),
+            tab_state=TabState(appointment_status="Confirmed", primary_insurance_name=None),
+        )
+        self.assertIsNone(build_note_plan(inp_vsp_blank).target_notes_column)
+
+        # VSP not_found with VSP listed -> keep in N. Notes
+        inp_vsp_listed = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-29",
+            appointment_time="10:10 AM",
+            exam_type="NP",
+            flags=PatientFlags(eyemed_checked=True),
+            verification=VerificationRecord(
+                status="not_found",
+                carrier="VSP",
+                appointment_note="12/29/26 VSP not found. -D",
+                notes_column_note="JR VSP not found.",
+                source="assignment",
+            ),
+            tab_state=TabState(appointment_status="Confirmed", primary_insurance_name="VSP Choice"),
+        )
+        self.assertEqual(build_note_plan(inp_vsp_listed).target_notes_column, "JR VSP not found.")
+
+    def test_validator_rejects_materials_in_notes_column(self) -> None:
+        ok_rec = VerificationRecord(
+            status="eligible",
+            carrier="EM",
+            appointment_note="12/01/26 EM E10. Optos 0. CLE 40/90%. F150. SV20. CLS150. ID 55500112233. -D",
+            notes_column_note="JR EM 10. Optos 0. CLE 40/90%.",
+        )
+        self.assertEqual(validate_verification_notes(ok_rec)[0], [])
+
+        for bad_col in ("JR EM 10. F150.", "JR EM 10. SV20.", "JR EM 10. CLS150.", "JR EM 10. F/CLS150."):
+            bad_rec = VerificationRecord(
+                status="eligible",
+                carrier="EM",
+                appointment_note="12/01/26 EM E10. F150. SV20. CLS150. ID 55500112233. -D",
+                notes_column_note=bad_col,
+            )
+            errs, _ = validate_verification_notes(bad_rec)
+            self.assertTrue(any("exam-related copays only" in e for e in errs), bad_col)
+
 
 if __name__ == "__main__":
     unittest.main()

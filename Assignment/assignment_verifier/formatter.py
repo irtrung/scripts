@@ -322,6 +322,13 @@ def format_notes_column(
         return f"{initials} VSP need ID."
 
     if status == "not_found":
+        if routing.is_vsp or carrier_lbl == "VSP":
+            listed = " ".join(
+                p.strip() for p in (patient.primary_insurance_name, patient.carrier) if p and p.strip()
+            ).lower()
+            if "vsp" in listed or "eyefinity" in listed:
+                return f"{initials} VSP not found."
+            return None
         return f"{initials} {carrier_lbl} not found."
 
     if status not in {"eligible", "not_eligible"} or not plans:
@@ -339,6 +346,12 @@ def format_notes_column(
         is_vsp_chosen = routing.is_vsp or chosen.plan_name.strip().upper().startswith("VSP")
         if is_vsp_chosen:
             return f"{initials} VSP {tail}"
+        is_davis_chosen = (
+            carrier_lbl.strip().lower() == "davis"
+            or "davis" in chosen.plan_name.strip().lower()
+        )
+        if is_davis_chosen:
+            return f"{initials} Davis {tail}"
         chosen_lbl = normalize_assignment_plan_name(chosen.plan_name, routing)
         return _trim_plan_for_notes_col(initials, chosen_lbl, tail, max_len=50)
 

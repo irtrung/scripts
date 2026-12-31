@@ -213,7 +213,7 @@ Exam not eligible, dated:
 
 Not found:
   Appointment: MM/DD/YY VSP not found. Tried ID = <id1>, <id2>. -D   (or "<PLAN> not found. Tried ID = ... -D" when IDs were tried)
-  Notes col:   <INITIALS> VSP not found.
+  Notes col:   <INITIALS> VSP not found.   (only when VSP is the listed TAB plan; omitted otherwise)
 ```
 
 ### 4.3 Status mapping

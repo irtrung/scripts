@@ -916,11 +916,21 @@ class TestSpecExamplesAndFormatting(unittest.TestCase):
         for f in ("missing_cle", "missing_frame", "missing_sv", "missing_cls"):
             self.assertIn(f, res_inc.flags)
 
-        # 3. Blank TAB insurer + not_found flags blank_tab_insurer_check_other_carriers
+        # 3. Blank TAB insurer + not_found flags blank_tab_insurer_check_other_carriers and omits N. Notes
         p_blank = PatientInput(first_name="Sam", last_name="Lee", dob=date(1992, 1, 1), tab_insurer=None)
         res_nf = evaluate_verification(p_blank, [], verification_date=VERIF_DATE)
         self.assertEqual(res_nf.status, "not_found")
         self.assertIn("blank_tab_insurer_check_other_carriers", res_nf.flags)
+        self.assertIsNone(res_nf.notes_column_note)
+
+        # 4. Self Pay + not_found omits N. Notes; listed EyeMed + not_found keeps '<initials> EM not found.'
+        p_self = PatientInput(first_name="Sam", last_name="Lee", dob=date(1992, 1, 1), tab_insurer="Self Pay")
+        self.assertIsNone(evaluate_verification(p_self, [], verification_date=VERIF_DATE).notes_column_note)
+        p_em = PatientInput(first_name="Sam", last_name="Lee", dob=date(1992, 1, 1), tab_insurer="EyeMed")
+        self.assertEqual(
+            evaluate_verification(p_em, [], verification_date=VERIF_DATE).notes_column_note,
+            "SL EM not found.",
+        )
 
 
 if __name__ == "__main__":

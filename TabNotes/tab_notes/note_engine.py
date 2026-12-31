@@ -236,6 +236,8 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
             errors.append("notes_column_note contains all-caps prose (§2.1)")
         if BARE_OR_INCOMPLETE_CLE_RE.search(col_note):
             errors.append("notes_column_note has bare/incomplete CLE token (Rule 1)")
+        if re.search(r"\b(?:F/CLS\d+|F\d+|SV\d+|CLS\d+)\b", col_note, re.IGNORECASE):
+            errors.append("notes_column_note must contain exam-related copays only (no F/SV/CLS materials)")
         is_em_col = bool(
             (verif.carrier or "").strip().upper() in {"EM", "EYEMED"}
             or re.match(r"^(?:\[DIF\]\s+)?[A-Z]{2,4}\s+EM\b", col_note, re.IGNORECASE)
@@ -302,6 +304,18 @@ def hunt_vsp_member_id(tab: TabState) -> str | None:
             return m.group(1)
 
     return None
+
+
+def _tab_listed_plan_is_em(tab: TabState) -> bool:
+    low = (tab.primary_insurance_name or "").strip().lower()
+    return any(
+        k in low for k in ("eyemed", "eye med", "humana", "blue view", "anthem", "microsoft")
+    ) or bool(re.search(r"\bem\b", low))
+
+
+def _tab_listed_plan_is_vsp(tab: TabState) -> bool:
+    low = (tab.primary_insurance_name or "").strip().lower()
+    return "vsp" in low or "eyefinity" in low
 
 
 def _is_vsp_plan(tab: TabState, verif: VerificationRecord | None) -> bool:
@@ -771,6 +785,17 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
                 and not _is_oop_confirmed(tab, flags)
             ):
                 base_col_note = f"{inp.initials} OOP unconfirmed"
+            elif (
+                verif.source == "eyemed"
+                or (verif.carrier or "").strip().upper() in {"EM", "EYEMED"}
+                or re.search(r"\bEM\s+not\s+found\b", base_col_note or "", re.IGNORECASE)
+            ):
+                base_col_note = base_col_note if _tab_listed_plan_is_em(tab) else None
+            elif (
+                (verif.carrier or "").strip().upper().startswith("VSP")
+                or re.search(r"\bVSP\s+not\s+found\b", base_col_note or "", re.IGNORECASE)
+            ):
+                base_col_note = base_col_note if _tab_listed_plan_is_vsp(tab) else None
 
     # 7d. No verification record: check VSP Need ID (§2.2.9, §3.7, §3.8) vs Leave Alone (§2.2.12)
     else:

@@ -189,7 +189,7 @@ Exam not eligible, dated:
 
 Not found:
   Appointment: MM/DD/YY EM not found. -D
-  Notes col:   <INITIALS> EM not found.
+  Notes col:   <INITIALS> EM not found.   (only when EyeMed is the listed TAB plan; omitted otherwise)
 
 Materials only (exam not covered):
   Appointment: MM/DD/YY EM materials only. F<allowance>. SV<copay>. CLS<allowance>. ID <member ID>. -D

@@ -1,7 +1,13 @@
 # Cross-Machine Handoff
 
-- **Date:** 2026-12-29
+- **Date:** 2026-12-30
 - **Last updated from:** Office Windows PC (`C:\Users\irtru\OneDrive\Desktop\Scripts`)
+
+## Completed (Office PC, 2026-12-30)
+- **Notes-column (`N. Notes`) listed-plan `not found` & exam-only copays guards (`Eyemed/`, `Assignment/`, `TabNotes/`):**
+  - `Eyemed/eyemed_verifier/formatter.py`, `Assignment/assignment_verifier/formatter.py`, `Eyemed/SPEC.md`, and `Assignment/SPEC.md`: `<INITIALS> EM not found.` / `<INITIALS> VSP not found.` are written to `N. Notes` only when EyeMed / VSP is the listed TAB plan; omitted otherwise (appointment text-box notes unchanged; Dec 28 `OOP unconfirmed` rule preserved).
+  - `TabNotes/tab_notes/note_engine.py`: enforces the same listed-plan check for `EM not found.` / `VSP not found.` in `N. Notes` (leaving `base_col_note=None` untouched when no `N. Notes` text is supplied), and rejects any materials tokens (`F<n>`, `SV<n>`, `CLS<n>`, `F/CLS<n>`) in `notes_column_note`.
+  - **Tests verified:** `Eyemed` **38/38 OK**, `Assignment` **52/52 OK**, `TabNotes` **45/45 OK**.
 
 ## Completed (Office PC, 2026-12-29)
 - **Unspecified-carrier insured patients routed to VSP (`schedule_watcher.py`):**

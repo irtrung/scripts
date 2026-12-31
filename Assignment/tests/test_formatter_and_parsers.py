@@ -664,7 +664,7 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
         assert cls_ben is not None
         self.assertEqual(cls_ben.allowance, 180)
 
-        # 4. Full assignment plan name + flat CLE 60 in both appointment_note and notes_column_note
+        # 4. Full assignment plan name in appointment_note, short "Davis" in notes_column_note
         p_davis = PatientInput(first_name="Sam", last_name="Kerr", dob=date(1988, 6, 1), carrier="Davis", member_id="555111222")
         cle_60 = parse_vcp_cle_benefit("$60 allowance")
         plan_davis = PlanBenefit(
@@ -684,10 +684,11 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
             res_davis.appointment_note,
             "12/01/26 2HX AFLAC DAVIS CL 180 E0. CLE 60. F200. SV0. CLS180. ID 555111222. Auth 998877. -D",
         )
-        self.assertEqual(res_davis.notes_column_note, "SK 2HX AFLAC DAVIS CL 180 0. CLE 60.")
+        self.assertEqual(res_davis.notes_column_note, "SK Davis 0. CLE 60.")
         self.assertEqual(res_davis.flags, [])
 
         # 5. Missing CLE on non-VSP assignment plan flags missing_cle + assignment_lookup_needed
+        p_fep = PatientInput(first_name="Sam", last_name="Kerr", dob=date(1988, 6, 1), carrier="FEP", member_id="555111223")
         plan_no_cle = PlanBenefit(
             plan_name="FEP BLUE CROSS BLUE SHIELD FEH HIGH CL 150",
             member_id="555111223",
@@ -700,12 +701,23 @@ class TestIdHuntAndEdgeCaseRules(unittest.TestCase):
             verified_via="VCP",
             vcp_patient_dob=date(1988, 6, 1),
         )
-        res_nc = evaluate_verification(p_davis, [plan_no_cle], verification_date=VERIF_DATE)
+        res_nc = evaluate_verification(p_fep, [plan_no_cle], verification_date=VERIF_DATE)
         self.assertIn("missing_cle", res_nc.flags)
         self.assertIn("assignment_lookup_needed", res_nc.flags)
         self.assertIn("missing_sv", res_nc.flags)
         self.assertTrue((res_nc.notes_column_note or "").startswith("SK FEP BLUE CROSS BLUE SHIELD"))
         self.assertLessEqual(len(res_nc.notes_column_note or ""), 50)
+
+        # 6. VSP not_found writes '<initials> VSP not found.' in N. Notes ONLY when VSP is the listed TAB plan
+        p_vsp_listed = PatientInput(first_name="Sam", last_name="Lee", dob=date(1992, 1, 1), carrier="VSP", primary_insurance_name="VSP Choice", member_id="1234")
+        self.assertEqual(
+            evaluate_verification(p_vsp_listed, [], verification_date=VERIF_DATE, pre_flags=["eyefinity_checked"], tried_ids=["1234"]).notes_column_note,
+            "SL VSP not found.",
+        )
+        p_blank_vsp = PatientInput(first_name="Sam", last_name="Lee", dob=date(1992, 1, 1), carrier=None, primary_insurance_name=None, member_id="1234")
+        self.assertIsNone(
+            evaluate_verification(p_blank_vsp, [], verification_date=VERIF_DATE, pre_flags=["eyefinity_checked"], tried_ids=["1234"]).notes_column_note
+        )
 
 
 if __name__ == "__main__":
