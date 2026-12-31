@@ -1469,15 +1469,34 @@ class PlaywrightVcpBackend:
 
         # Select carrier (wait for AJAX options on live VCP, then click Select2 UI or native <select>)
         if self.selectors.carrier_select_selector:
-            sel = self._find_locator(self.selectors.carrier_select_selector).first
-            opt_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 10.0)
-            while time.monotonic() < opt_deadline:
-                try:
-                    if sel.locator("option").count() > 1:
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.2)
+            def _wait_for_carrier_combo() -> Any:
+                loc = self._find_locator(self.selectors.carrier_select_selector)
+                opt_deadline = time.monotonic() + min(self.settle_timeout_ms / 1000.0, 10.0)
+                while time.monotonic() < opt_deadline:
+                    try:
+                        if loc.count() > 0 and loc.first.locator("option").count() > 1:
+                            return loc.first
+                    except Exception:
+                        pass
+                    time.sleep(0.2)
+                return loc.first if loc.count() > 0 else None
+
+            sel = _wait_for_carrier_combo()
+            if sel is None:
+                # Session kick or stuck on another VCP tab: re-verify session and reload Search page once
+                self._check_session_valid()
+                if "luxotticavisioncareportal.com" in (getattr(self.page, "url", "") or "").lower():
+                    self.page.goto(
+                        "https://luxotticavisioncareportal.com/luxvisioncare/membersearch.emvc",
+                        wait_until="domcontentloaded",
+                    )
+                    self._wait_for_settle()
+                    self._check_session_valid()
+                    sel = _wait_for_carrier_combo()
+                if sel is None:
+                    raise SessionExpiredError(
+                        f"VCP carrier dropdown ({self.selectors.carrier_select_selector}) not present on page."
+                    )
 
             options_txt = sel.inner_text()
             if (
@@ -1528,7 +1547,9 @@ class PlaywrightVcpBackend:
                             matched_opt["value"],
                         )
             else:
-                sel.select_option(label=target_opt)
+                raise PortalParseError(
+                    f"Carrier option {target_opt!r} not found in VCP carrier dropdown."
+                )
             self._wait_for_settle()
             # Give VCP's carrier-change JS a brief moment to toggle dependent/Employer/SSN fields
             if not sel.is_visible():

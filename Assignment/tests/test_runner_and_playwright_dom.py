@@ -1467,6 +1467,51 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
                     browser.close()
         self.assertFalse(ef_res.found)
 
+    def test_vcp_carrier_combo_missing_and_unlisted_option_fail_fast(self) -> None:
+        """Missing #carrierCombo raises SessionExpiredError; unlisted option raises PortalParseError (no 30s hang)."""
+        from dataclasses import replace
+        from playwright.sync_api import sync_playwright
+        from assignment_verifier.runner import PortalParseError, SessionExpiredError, VcpSubmissionPayload
+        from assignment_verifier.selectors import DEFAULT_VCP_SELECTORS
+
+        payload = VcpSubmissionPayload(
+            canonical_carrier="VSP",
+            vcp_carrier_option="VSP",
+            subscriber_first_name="Jordan",
+            subscriber_last_name="Ellis",
+            subscriber_dob=date(1988, 6, 14),
+            patient_first_name="Jordan",
+            patient_last_name="Ellis",
+            patient_dob=date(1988, 6, 14),
+            is_dependent=False,
+            member_id_or_last4="1234",
+            id_source_field="member_id",
+            span_start=date(2026, 12, 30),
+            span_end=date(2026, 12, 30),
+            subscriber_employer="work",
+        )
+        sel = replace(DEFAULT_VCP_SELECTORS, new_request_nav_selector="")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page()
+            try:
+                backend = PlaywrightVcpBackend(page, selectors=sel, settle_timeout_ms=300)
+                # 1. Missing #carrierCombo -> SessionExpiredError
+                page.set_content("<!doctype html><html><body><div>No search form</div></body></html>")
+                with self.assertRaises(SessionExpiredError):
+                    backend.submit_search(payload)
+
+                # 2. #carrierCombo present without requested option -> PortalParseError
+                page.set_content(
+                    '<!doctype html><html><body><select id="carrierCombo">'
+                    '<option value="">Select</option><option value="1">Davis Vision</option>'
+                    '</select></body></html>'
+                )
+                with self.assertRaises(PortalParseError):
+                    backend.submit_search(payload)
+            finally:
+                browser.close()
+
     def test_playwright_eyefinity_full_id_two_step_and_plan_summary_popup(self) -> None:
         """Live Eyefinity flow: #member-search-full-id vs last4, two-step patient-selection, about:blank Plan Summary popup."""
         from dataclasses import replace
