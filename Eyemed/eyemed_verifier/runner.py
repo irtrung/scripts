@@ -484,6 +484,25 @@ class PlaywrightEyeMedBackend:
         body_text = self.capture_raw_page_text()
         return self.operator_greeting.lower() in body_text.lower()
 
+    def _has_tab(self, selector: str) -> bool:
+        """Presence check for a tab selector (never clicks). Ignores display:none / hidden elements."""
+        if not selector:
+            return False
+        loc = self.page.locator(selector)
+        try:
+            cnt = loc.count()
+        except Exception:
+            return False
+        if cnt <= 0:
+            return False
+        for i in range(cnt):
+            try:
+                if loc.nth(i).is_visible():
+                    return True
+            except Exception:
+                return True
+        return False
+
     def _any_visible(self, selector: str) -> bool:
         if not selector:
             return False
@@ -1298,14 +1317,8 @@ class PlaywrightEyeMedBackend:
                     rt.first.click()
                     self._wait_for_settle()
 
-        medical_present = bool(
-            self.selectors.medical_tab_selector
-            and self.page.locator(self.selectors.medical_tab_selector).count() > 0
-        )
-        addl_purchase_present = bool(
-            self.selectors.additional_purchase_tab_selector
-            and self.page.locator(self.selectors.additional_purchase_tab_selector).count() > 0
-        )
+        medical_present = self._has_tab(self.selectors.medical_tab_selector)
+        addl_purchase_present = self._has_tab(self.selectors.additional_purchase_tab_selector)
 
         if self.selectors.info_table_selector and (
             self._any_visible(self.selectors.service_elig_table_selector)
@@ -1314,6 +1327,11 @@ class PlaywrightEyeMedBackend:
             info_map = self._extract_info_table()
             elig_rows = self._extract_service_elig_rows()
             benefits_rows, declining_rows = self._extract_member_benefits_tables()
+            # Re-check tabs after benefits table finishes rendering (catches async tab injection)
+            medical_present = medical_present or self._has_tab(self.selectors.medical_tab_selector)
+            addl_purchase_present = addl_purchase_present or self._has_tab(
+                self.selectors.additional_purchase_tab_selector
+            )
             try:
                 plan = parse_eyemed_detail_tables(
                     info_map,

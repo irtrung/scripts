@@ -1172,6 +1172,71 @@ class TestMultiTokenPermutationSearch(unittest.TestCase):
             runner.run_batch([patient])
         self.assertEqual(attempts, 1)
 
+    def test_medical_tab_detection_hardened_selectors_and_hidden_guard(self) -> None:
+        from playwright.sync_api import sync_playwright
+        from eyemed_verifier.formatter import evaluate_verification
+        from eyemed_verifier.runner import PlaywrightEyeMedBackend
+        from eyemed_verifier.selectors import DEFAULT_LIVE_SELECTORS
+
+        def _build_html(tab_html: str) -> str:
+            return f"""<!doctype html><html><body>
+            <h1>Member Details</h1>
+            <ul class="ui-tabs-nav">
+              <li role="tab" class="ui-tabs-active" aria-selected="true"><a class="ui-tabs-anchor">Routine</a></li>
+              {tab_html}
+            </ul>
+            <table class="info-table">
+              <tr><td>Member Name:</td><td>Roe, Jane</td><td>Member ID:</td><td>55512345601</td></tr>
+              <tr><td>Plan Name:</td><td>Acme Insight</td><td>Status:</td><td>Active</td></tr>
+            </table>
+            <table id="facetsElig">
+              <tr><th>Service</th><th>Eligible</th><th>Next Eligible</th></tr>
+              <tr><td>Exam</td><td>Yes</td><td></td></tr>
+            </table>
+            <table class="member-benefits-table">
+              <tr><th>Service</th><th>In-Network</th></tr>
+              <tr><td>Exam</td><td>$10 copay</td></tr>
+              <tr><td>Frames</td><td>$150 allowance</td></tr>
+              <tr><td>Single Vision</td><td>$20 copay</td></tr>
+              <tr><td>Conventional Contact Lenses</td><td>$150 allowance</td></tr>
+            </table>
+            </body></html>"""
+
+        patient = PatientInput(first_name="Jane", last_name="Roe", dob=date(1985, 4, 12))
+        row = SearchRowSummary(
+            row_index=0,
+            first_name="Jane",
+            last_name="Roe",
+            member_id="55512345601",
+            dob=date(1985, 4, 12),
+            plan_name="Acme Insight",
+            already_on_detail=True,
+        )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                backend = PlaywrightEyeMedBackend(page, selectors=DEFAULT_LIVE_SELECTORS)
+
+                # 1. Non-role="tab" visible Medical anchor inside ul.ui-tabs-nav -> detected
+                page.set_content(_build_html('<li><a class="ui-tabs-anchor">Medical</a></li>'))
+                plan_vis = backend.extract_plan_from_row(row)
+                self.assertTrue(plan_vis.medical_tab_present)
+                res_vis = evaluate_verification(patient, [plan_vis], verification_date=VERIF_DATE)
+                self.assertIn("Medical (diabetic) exam covered.", res_vis.appointment_note or "")
+
+                # 2. Hidden display:none Medical tab -> NOT detected
+                page.set_content(
+                    _build_html('<li role="tab" style="display:none"><a class="ui-tabs-anchor">Medical</a></li>')
+                )
+                plan_hid = backend.extract_plan_from_row(row)
+                self.assertFalse(plan_hid.medical_tab_present)
+                res_hid = evaluate_verification(patient, [plan_hid], verification_date=VERIF_DATE)
+                self.assertNotIn("Medical (diabetic) exam covered.", res_hid.appointment_note or "")
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

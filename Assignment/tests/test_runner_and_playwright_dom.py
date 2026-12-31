@@ -1423,6 +1423,50 @@ class TestPlaywrightMockPortalsEndToEnd(unittest.TestCase):
             self.assertIsNone(spec_plans[0].contacts)
             self.assertEqual(nf_plans, [])
 
+    def test_playwright_eyefinity_disabled_search_button_returns_not_found(self) -> None:
+        """If #member-search-search-button stays disabled, return found=False without hanging 30s."""
+        from dataclasses import replace
+        from playwright.sync_api import sync_playwright
+        from assignment_verifier.selectors import DEFAULT_EYEFINITY_SELECTORS
+
+        html = """<!doctype html><html><body>
+  <input id="member-search-first-name" type="text">
+  <input id="member-search-last-name" type="text">
+  <input id="member-search-dob" type="text">
+  <input id="member-search-full-id" type="text">
+  <input id="member-search-last-four" type="text">
+  <input id="member-search-dos" type="text">
+  <button id="member-search-search-button" type="submit" disabled>Search</button>
+</body></html>"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "ef_disabled.html"
+            html_path.write_text(html, encoding="utf-8")
+            sel = replace(
+                DEFAULT_EYEFINITY_SELECTORS,
+                confirmed_on_live_run=True,
+                member_search_url=html_path.as_uri(),
+            )
+            req = EyefinitySearchRequest(
+                subscriber_first_name="Jordan",
+                subscriber_last_name="Ellis",
+                subscriber_dob=date(1988, 6, 14),
+                subscriber_ssn_last4=None,
+                subscriber_member_id="0000",
+                patient_first_name="Jordan",
+                patient_last_name="Ellis",
+                patient_dob=date(1988, 6, 14),
+                dos=date(2026, 12, 30),
+            )
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True)
+                page = browser.new_page()
+                try:
+                    backend = PlaywrightEyefinityBackend(page, selectors=sel)
+                    ef_res = backend.lookup_exam_by_subscriber(req)
+                finally:
+                    browser.close()
+        self.assertFalse(ef_res.found)
+
     def test_playwright_eyefinity_full_id_two_step_and_plan_summary_popup(self) -> None:
         """Live Eyefinity flow: #member-search-full-id vs last4, two-step patient-selection, about:blank Plan Summary popup."""
         from dataclasses import replace

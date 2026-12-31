@@ -336,6 +336,48 @@ class TestBusinessRules(unittest.TestCase):
         )
         self.assertIsNone(res_non_vsp["extract_row"])
 
+    def test_parse_tab_plan_note_spectera_7p(self) -> None:
+        provider = ProviderInfo()
+        res_7p = parse_tab_plan_note(
+            "Spectera 7P. ID 444555666. Auth 118160999.",
+            patient_name="Doe, Jane",
+            dos=date(2026, 12, 28),
+            dob=date(1985, 4, 12),
+            carrier_hint="Spectera",
+        )
+        row_7p = res_7p["extract_row"]
+        self.assertIsNotNone(row_7p)
+        self.assertEqual(row_7p.plan_id, "1814130")
+        self.assertEqual(row_7p.plan_name, "SPECTERA 7P")
+        self.assertFalse(row_7p.benefits_unclear)
+        self.assertEqual(row_7p.auth, "118160999")
+        self.assertTrue(row_7p.vcp_eligible)
+
+        inv = RevInvoice(
+            "344001000",
+            "Doe, Jane",
+            date(2026, 12, 28),
+            "Pending",
+            payer="Spectera",
+            exam_code="92004",
+            gender="Female",
+        )
+        payload, flags = build_filing_payload(inv, None, row_7p, provider=provider)
+        self.assertIsNotNone(payload)
+        self.assertEqual(flags, [])
+        self.assertEqual(payload["group_id"], "1814130")
+        self.assertEqual(payload["auth"], "118160999")
+
+        # Spectera 7P without Auth still MUST NOT invent Auth "1"
+        res_7p_no_auth = parse_tab_plan_note(
+            "Spectera 7P. ID 444555666.",
+            patient_name="Doe, Jane",
+            dos=date(2026, 12, 28),
+            dob=date(1985, 4, 12),
+            carrier_hint="Spectera",
+        )
+        self.assertIsNone(res_7p_no_auth["extract_row"])
+
     def test_select_rev_invoice_strict_dos_and_exam_tiebreaker(self) -> None:
         inv_a = RevInvoice("100", "Doe, Jane", date(2026, 11, 20), "Pending", exam_code="92004")
         inv_b = RevInvoice("101", "Doe, Jane", date(2026, 11, 20), "Pending", exam_code="92014")

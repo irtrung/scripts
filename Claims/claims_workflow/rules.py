@@ -405,6 +405,10 @@ VSP_EXAM_GROUP_MAP: dict[tuple[int, int], tuple[str, str]] = {
     (50, 25): ("1840207", "VSP EXAM $50 ALLOW $25 CPY TARGET"),
 }
 
+SPECTERA_GROUP_MAP: dict[str, tuple[str, str]] = {
+    "7P": ("1814130", "SPECTERA 7P"),
+}
+
 
 def parse_tab_plan_note(
     note_text: str,
@@ -481,12 +485,32 @@ def parse_tab_plan_note(
             )
     elif member_id and auth:
         carrier_label = (carrier_hint or "").strip() or "Assignment"
+        plan_name = carrier_label
+        plan_id = ""
+        benefits_unclear = True
+        if "spectera" in combined_carrier:
+            matched_code = ""
+            for code in SPECTERA_GROUP_MAP:
+                if re.search(rf"\b{re.escape(code)}\b", text, re.IGNORECASE):
+                    matched_code = code
+                    break
+            if matched_code:
+                plan_id, plan_name = SPECTERA_GROUP_MAP[matched_code]
+                benefits_unclear = False
+            else:
+                m_spec = re.search(
+                    r"\bspectera\s+([0-9][A-Za-z]|[A-Za-z][0-9])\b",
+                    text,
+                    re.IGNORECASE,
+                )
+                if m_spec:
+                    plan_name = f"SPECTERA {m_spec.group(1).upper()}"
         extract_row = FilingExtractRow(
             patient_name=patient_name,
             dos=dos,
             carrier=carrier_label,
-            plan_name=carrier_label,
-            plan_id="",
+            plan_name=plan_name,
+            plan_id=plan_id,
             member_id=member_id,
             auth=auth,
             dob=dob,
@@ -494,7 +518,7 @@ def parse_tab_plan_note(
             subscriber_name=subscriber_name,
             is_dependent=is_dependent,
             vcp_eligible=True,
-            benefits_unclear=True,
+            benefits_unclear=benefits_unclear,
         )
 
     return {

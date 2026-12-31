@@ -2819,6 +2819,21 @@ class PlaywrightEyefinityBackend:
         except Exception:
             pass
 
+        # Wait briefly for Angular form validation to enable Search; if still disabled, return clean miss
+        enable_deadline = time.monotonic() + 1.0
+        while time.monotonic() < enable_deadline:
+            try:
+                if search_btn.is_enabled():
+                    break
+            except Exception:
+                break
+            time.sleep(0.1)
+        try:
+            if not search_btn.is_enabled():
+                return EyefinityExamResult(found=False)
+        except Exception:
+            pass
+
         search_btn.click()
         self.page.wait_for_load_state("domcontentloaded")
 

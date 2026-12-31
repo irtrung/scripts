@@ -85,7 +85,13 @@ class PortalSelectors:
     detail_container_selector: str = "h1:has-text('Member Details'), table.member-benefits-table"
     routine_tab_selector: str = "li[role='tab']:has-text('Routine')"
     # DO NOT click Medical or Additional Purchase tabs (§2.3) — presence check only!
-    medical_tab_selector: str = "li[role='tab']:has-text('Medical')"
+    medical_tab_selector: str = (
+        "li[role='tab']:has-text('Medical'), "
+        "a[role='tab']:has-text('Medical'), "
+        "ul.ui-tabs-nav li:has-text('Medical'), "
+        "a.ui-tabs-anchor:has-text('Medical'), "
+        "button[role='tab']:has-text('Medical')"
+    )
     additional_purchase_tab_selector: str = "li[role='tab']:has-text('Additional Purchase')"
     back_to_results_selector: str = ""
 
