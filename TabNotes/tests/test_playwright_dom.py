@@ -430,7 +430,7 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 self.assertTrue(r1.actions.dif_sent.text)
                 self.assertTrue(page.evaluate("window.__difEmail"))
                 self.assertTrue(page.evaluate("window.__difText"))
-                self.assertEqual(r1.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
+                self.assertEqual(r1.notes_column_after, "[DIF] JR EM 10. CLE 40/90%. -A")
                 self.assertEqual(
                     page.locator("#notes-col .notes-slot[data-notes-time='10:10 AM']").get_attribute("data-notes-body"),
                     "",
@@ -447,14 +447,14 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 self.assertEqual(r2.status, "save_fallback")
                 self.assertEqual(r2.actions.save_fallback, "notes_column")
                 self.assertTrue(r2.read_back_verified)
-                self.assertEqual(r2.notes_column_after, "[DIF] SB EM 20. CLE 40/90%.")
+                self.assertEqual(r2.notes_column_after, "[DIF] SB EM 20. CLE 40/90%. -A")
                 self.assertEqual(
                     page.locator("#notes-col .notes-slot[data-notes-time='10:30 AM']").inner_text().strip(),
                     "OTHER PATIENT NOTE",
                 )
                 self.assertEqual(
                     page.locator("#notes-col .notes-slot[data-notes-time='10:40 AM']").inner_text().strip(),
-                    "[DIF] SB EM 20. CLE 40/90%.",
+                    "[DIF] SB EM 20. CLE 40/90%. -A",
                 )
                 self.assertEqual(
                     page.locator("#notes-col .notes-slot[data-notes-time='10:40 AM']").get_attribute("data-notes-body"),
@@ -514,8 +514,8 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 # Patient 1: written in N. Notes row 10:10 AM via (e) link and read back cleanly
                 self.assertEqual(results[0].status, "done")
                 self.assertTrue(results[0].read_back_verified)
-                self.assertEqual(results[0].notes_column_after, "JR EM 10. CLE 40/90%.")
-                self.assertEqual(backend.read_notes_column("10:10 AM"), "JR EM 10. CLE 40/90%.")
+                self.assertEqual(results[0].notes_column_after, "JR EM 10. CLE 40/90%. -A")
+                self.assertEqual(backend.read_notes_column("10:10 AM"), "JR EM 10. CLE 40/90%. -A")
 
                 # Also verify rowspan=2 visual-column lookup at 10:20 AM N. Notes (cell index 2 in DOM, visual col 3)
                 ok_1020, rb_1020 = backend.write_notes_column(p1, "JR 1020 TEST", "10:20 AM")
@@ -527,9 +527,9 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 # Patient 2: 10:30 AM N. Notes occupied by OTHER PATIENT NOTE -> §3.4 fallback wrote to 10:40 AM!
                 self.assertEqual(results[1].status, "done")
                 self.assertTrue(results[1].read_back_verified)
-                self.assertEqual(results[1].notes_column_after, "PN EM 0. CLE 40/90%.")
+                self.assertEqual(results[1].notes_column_after, "PN EM 0. CLE 40/90%. -A")
                 self.assertEqual(backend.read_notes_column("10:30 AM"), "OTHER PATIENT NOTE")
-                self.assertEqual(backend.read_notes_column("10:40 AM"), "PN EM 0. CLE 40/90%.")
+                self.assertEqual(backend.read_notes_column("10:40 AM"), "PN EM 0. CLE 40/90%. -A")
             finally:
                 browser.close()
 
@@ -1050,7 +1050,7 @@ class TestPlaywrightTabDOM(unittest.TestCase):
                 self.assertEqual(r_ok.status, "done")
                 self.assertEqual(r_ok.appointment_time, "10:10 AM")
                 self.assertEqual(unique_flat.exam_type, "NP")
-                self.assertEqual(r_ok.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
+                self.assertEqual(r_ok.notes_column_after, "[DIF] JR EM 10. CLE 40/90%. -A")
 
                 self.assertEqual(r_amb.status, "needs_review")
                 self.assertTrue(any("Ambiguous" in w for w in r_amb.warnings))

@@ -7,7 +7,12 @@
 - **Notes-column (`N. Notes`) listed-plan `not found` & exam-only copays guards (`Eyemed/`, `Assignment/`, `TabNotes/`):**
   - `Eyemed/eyemed_verifier/formatter.py`, `Assignment/assignment_verifier/formatter.py`, `Eyemed/SPEC.md`, and `Assignment/SPEC.md`: `<INITIALS> EM not found.` / `<INITIALS> VSP not found.` are written to `N. Notes` only when EyeMed / VSP is the listed TAB plan; omitted otherwise (appointment text-box notes unchanged; Dec 28 `OOP unconfirmed` rule preserved).
   - `TabNotes/tab_notes/note_engine.py`: enforces the same listed-plan check for `EM not found.` / `VSP not found.` in `N. Notes` (leaving `base_col_note=None` untouched when no `N. Notes` text is supplied), and rejects any materials tokens (`F<n>`, `SV<n>`, `CLS<n>`, `F/CLS<n>`) in `notes_column_note`.
-  - **Tests verified:** `Eyemed` **38/38 OK**, `Assignment` **52/52 OK**, `TabNotes` **45/45 OK**.
+  - **Tests verified:** `Eyemed` **38/38 OK**, `Assignment` **52/52 OK**, `TabNotes` **45/45 OK** (updated to **47/47 OK** below).
+- **`TabNotes` `N. Notes` `-A` sign-off, obsolete-note cleanup & bottom-box texting strip (`TabNotes/`):**
+  - `TabNotes/tab_notes/note_engine.py` & `TabNotes/SPEC.md`: appends ` -A` to Antigravity-written `N. Notes` entries (normalizing incoming trailing `-D`, removing validator rejection of `-A`/`-D` in `notes_column_note`, and stripping trailing `-[AD]` for `identical_muse_note` comparison).
+  - `TabNotes/tab_notes/note_engine.py`: added `OBSOLETE_INS_NOT_FOUND_RE` and per-box `replace_old` (`sym_replace_old` / `pat_replace_old`) so obsolete `not found` / `need ID` / `missing info` lines are deleted from both `Symptoms` and `Patient Notes` when a plan is later found.
+  - `TabNotes/tab_notes/note_engine.py`: added `BOTTOM_BOX_TEXTING_LINE_RE` and `strip_all_texting_lines=True` / `strip_unverified_texts=True` on `Patient Notes` so notes about texting patients live only in the top `Symptoms` box.
+  - **Tests verified:** `TabNotes` **47/47 OK** (`tests/test_note_engine.py`, `tests/test_playwright_dom.py`).
 
 ## Completed (Office PC, 2026-12-29)
 - **Unspecified-carrier insured patients routed to VSP (`schedule_watcher.py`):**

@@ -36,7 +36,7 @@ class TestSpecExamples(unittest.TestCase):
         self.assertTrue(plan.should_edit_tab)
         self.assertEqual(plan.target_symptoms, expected_box)
         self.assertEqual(plan.target_patient_notes, expected_box)
-        self.assertEqual(plan.target_notes_column, "[DIF] JR EM 10. CLE 40/90%.")
+        self.assertEqual(plan.target_notes_column, "[DIF] JR EM 10. CLE 40/90%. -A")
         self.assertEqual(plan.target_insurance_status, "Approved")
         self.assertEqual(plan.target_will_use_insurance, "Yes")
         self.assertTrue(plan.set_text_pref)
@@ -53,7 +53,7 @@ class TestSpecExamples(unittest.TestCase):
         self.assertEqual(plan.target_symptoms, expected_box)
         self.assertEqual(plan.target_patient_notes, expected_box)
         self.assertNotIn("40/10%", plan.target_symptoms or "")
-        self.assertEqual(plan.target_notes_column, "PN EM 0. CLE 40/90%.")
+        self.assertEqual(plan.target_notes_column, "PN EM 0. CLE 40/90%. -A")
         self.assertEqual(plan.target_insurance_status, "Approved")
 
     def test_example_3_vsp_no_id_anywhere(self) -> None:
@@ -62,7 +62,7 @@ class TestSpecExamples(unittest.TestCase):
         self.assertTrue(plan.should_edit_tab)
         self.assertEqual(plan.target_symptoms, "12/01/26 VSP need ID. -A")
         self.assertEqual(plan.target_patient_notes, "12/01/26 VSP need ID. -A")
-        self.assertEqual(plan.target_notes_column, "MW VSP need ID.")
+        self.assertEqual(plan.target_notes_column, "MW VSP need ID. -A")
         self.assertIsNone(plan.target_insurance_status)
 
     def test_example_4_same_day_patient_cancel_saturday(self) -> None:
@@ -139,7 +139,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertTrue(plan.should_edit_tab)
         self.assertEqual(plan.target_symptoms, "12/02/26 EM not found. -A")
         self.assertEqual(plan.target_patient_notes, "12/02/26 EM not found. -A")
-        self.assertEqual(plan.target_notes_column, "SC OOP unconfirmed")
+        self.assertEqual(plan.target_notes_column, "SC OOP unconfirmed -A")
 
         # Case 2: verification status == not_found
         inp2 = TabNoteInput(
@@ -161,7 +161,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertTrue(plan2.should_edit_tab)
         self.assertEqual(plan2.target_symptoms, "12/02/26 EM not found. -A")
         self.assertEqual(plan2.target_patient_notes, "12/02/26 EM not found. -A")
-        self.assertEqual(plan2.target_notes_column, "SC OOP unconfirmed")
+        self.assertEqual(plan2.target_notes_column, "SC OOP unconfirmed -A")
 
     def test_oop_confirmed_by_staff_dated_note(self) -> None:
         inp = TabNoteInput(
@@ -177,7 +177,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertTrue(plan.should_edit_tab)
         self.assertEqual(plan.target_will_use_insurance, "No")
         self.assertTrue((plan.target_symptoms or "").startswith("12/01/26 OOP. -A"))
-        self.assertEqual(plan.target_notes_column, "SC OOP")
+        self.assertEqual(plan.target_notes_column, "SC OOP -A")
 
     def test_medi_cal_writes_only_medi_cal_and_no_notes_col(self) -> None:
         inp = TabNoteInput(
@@ -321,7 +321,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             notes_column_note="JR EM 10. -D",
         )
         errors, _ = validate_verification_notes(bad)
-        self.assertGreaterEqual(len(errors), 3)
+        self.assertGreaterEqual(len(errors), 2)
 
     def test_unknown_appointment_status_requires_review(self) -> None:
         inp = TabNoteInput(
@@ -400,7 +400,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             out.symptoms_after,
             "12/01/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -A",
         )
-        self.assertEqual(out.notes_column_after, "[DIF] JR EM 10. CLE 40/90%.")
+        self.assertEqual(out.notes_column_after, "[DIF] JR EM 10. CLE 40/90%. -A")
         self.assertEqual(out.actions.status_set, "Approved")
         self.assertEqual(out.actions.will_use_insurance_set, "Yes")
 
@@ -451,7 +451,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertNotIn("Out-of-state", plan.target_patient_notes or "")
         self.assertNotIn("Out-of-state", plan.target_notes_column or "")
         self.assertNotIn("Check DOB", plan.target_notes_column or "")
-        self.assertEqual(plan.target_notes_column, "[DIF] JR EM 10. Optos 25. CLE 40/90%.")
+        self.assertEqual(plan.target_notes_column, "[DIF] JR EM 10. Optos 25. CLE 40/90%. -A")
 
     def test_check_dob_copay_appends_notes_column_only_when_explicit(self) -> None:
         inp = TabNoteInput(
@@ -472,7 +472,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         )
         plan = build_note_plan(inp)
         self.assertEqual(plan.flags, ["check_dob_copay"])
-        self.assertEqual(plan.target_notes_column, "JR EM 10. CLE 40/90%. Check DOB, copay.")
+        self.assertEqual(plan.target_notes_column, "JR EM 10. CLE 40/90%. Check DOB, copay. -A")
 
     def test_lee_goes_in_notes_column_only_never_appointment_note(self) -> None:
         inp = TabNoteInput(
@@ -494,7 +494,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         plan = build_note_plan(inp)
         self.assertNotIn("LEE", plan.target_symptoms or "")
         self.assertNotIn("LEE", plan.target_patient_notes or "")
-        self.assertEqual(plan.target_notes_column, "JK EM not eligible. LEE May 2026.")
+        self.assertEqual(plan.target_notes_column, "JK EM not eligible. LEE May 2026. -A")
 
     def test_already_approved_skip_still_emits_alert_phrases(self) -> None:
         inp = TabNoteInput(
@@ -668,16 +668,16 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             "Together: Jordan Reyes, Alex Reyes. -A\n"
             "Ins text 12/1 9:30 AM.",
         )
-        self.assertEqual(plan.target_notes_column, "JR EM 10. CLE 40/90%. | InsT 12/1 9:30 AM")
+        self.assertEqual(plan.target_notes_column, "JR EM 10. CLE 40/90%. | InsT 12/1 9:30 AM -A")
 
-    def test_validator_rejects_dash_a_in_notes_column(self) -> None:
-        bad = VerificationRecord(
+    def test_validator_allows_dash_a_in_notes_column(self) -> None:
+        ok = VerificationRecord(
             status="eligible",
             appointment_note="12/01/26 EM E10. -A",
             notes_column_note="JR EM 10. -A",
         )
-        errors, _ = validate_verification_notes(bad)
-        self.assertTrue(any("-A" in e for e in errors))
+        errors, _ = validate_verification_notes(ok)
+        self.assertEqual(errors, [])
 
     def test_identical_muse_dash_d_note_skips_overwrite(self) -> None:
         muse_line = "12/14/26 EM E10. CLE 40/90%. F150. SV10. CLS150. ID 55500112233. -D"
@@ -736,7 +736,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         self.assertIsNone(plan_partial.target_symptoms)
         self.assertIsNone(plan_partial.target_patient_notes)
         self.assertEqual(plan_partial.target_insurance_status, "Approved")
-        self.assertEqual(plan_partial.target_notes_column, "JR EM 10. CLE 40/90%.")
+        self.assertEqual(plan_partial.target_notes_column, "JR EM 10. CLE 40/90%. -A")
 
         # Case C: Different Muse -D note (copay changed) -> replaces with -A
         diff_muse = TabNoteInput(
@@ -913,7 +913,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
         )
         self.assertEqual(
             plan_jam.target_patient_notes,
-            "12/29/26 EM not found. -A\n2D text 12/28 9:00 AM.",
+            "12/29/26 EM not found. -A",
         )
 
     def test_not_found_notes_col_only_when_carrier_matches_listed_plan(self) -> None:
@@ -953,7 +953,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             ),
             tab_state=TabState(appointment_status="Confirmed", primary_insurance_name="EyeMed"),
         )
-        self.assertEqual(build_note_plan(inp_em_listed).target_notes_column, "JR EM not found.")
+        self.assertEqual(build_note_plan(inp_em_listed).target_notes_column, "JR EM not found. -A")
 
         # VSP not_found with blank listed plan -> omit from N. Notes
         inp_vsp_blank = TabNoteInput(
@@ -991,7 +991,7 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             ),
             tab_state=TabState(appointment_status="Confirmed", primary_insurance_name="VSP Choice"),
         )
-        self.assertEqual(build_note_plan(inp_vsp_listed).target_notes_column, "JR VSP not found.")
+        self.assertEqual(build_note_plan(inp_vsp_listed).target_notes_column, "JR VSP not found. -A")
 
     def test_validator_rejects_materials_in_notes_column(self) -> None:
         ok_rec = VerificationRecord(
@@ -1011,6 +1011,79 @@ class TestEdgeCasesAndRules(unittest.TestCase):
             )
             errs, _ = validate_verification_notes(bad_rec)
             self.assertTrue(any("exam-related copays only" in e for e in errs), bad_col)
+
+    def test_found_plan_deletes_obsolete_missing_info_and_not_found_lines_in_both_boxes(self) -> None:
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-31",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=VerificationRecord(
+                status="eligible",
+                carrier="VSP",
+                appointment_note="12/31/26 VSP E10/45. F70. SV30. CLS105. ID 1234. -D",
+                notes_column_note="JR VSP 10.",
+                tab_status="Approved",
+            ),
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                symptoms_text=(
+                    "12/29/26 EM not found. -D\n"
+                    "VSP missing info.\n"
+                    "Left mess 12/29/26"
+                ),
+                patient_notes_text=(
+                    "12/29/26 VSP need last 4 SSN. -A\n"
+                    "12/28/26 VSP not found. Tried ID = 9999. -D\n"
+                    "Visa 4111-1111-1111-1111 exp 01/29"
+                ),
+            ),
+        )
+        plan = build_note_plan(inp)
+        self.assertTrue(plan.old_note_removed)
+        self.assertEqual(
+            plan.target_symptoms,
+            "12/31/26 VSP E10/45. F70. SV30. CLS105. ID 1234. -A\nLeft mess 12/29/26",
+        )
+        self.assertEqual(
+            plan.target_patient_notes,
+            "12/31/26 VSP E10/45. F70. SV30. CLS105. ID 1234. -A\nVisa 4111-1111-1111-1111 exp 01/29",
+        )
+        self.assertEqual(plan.target_notes_column, "JR VSP 10. -A")
+
+    def test_bottom_box_strips_all_texting_notes_top_box_keeps_them(self) -> None:
+        inp = TabNoteInput(
+            patient="Reyes, Jordan",
+            dob="1988-04-12",
+            appointment_date="2026-12-31",
+            appointment_time="10:10 AM",
+            exam_type="EP",
+            verification=VerificationRecord(
+                status="eligible",
+                carrier="EM",
+                appointment_note="12/31/26 EM E10. CLE 40/90%. F150. SV20. CLS150. ID 55500112233. -D",
+                notes_column_note="JR EM 10. CLE 40/90%.",
+                tab_status="Approved",
+            ),
+            flags=PatientFlags(
+                texts_sent=[TextSentRecord(code="2DT", date="12/29", time="9:00 AM")],
+            ),
+            tab_state=TabState(
+                appointment_status="Confirmed",
+                symptoms_text="",
+                patient_notes_text=(
+                    "2D text 12/29 9:00 AM.\n"
+                    "12/29/26 texted pt about reschedule\n"
+                    "Personal note kept"
+                ),
+            ),
+        )
+        plan = build_note_plan(inp)
+        self.assertIn("2D text 12/29 9:00 AM.", plan.target_symptoms or "")
+        self.assertNotIn("2D text", plan.target_patient_notes or "")
+        self.assertNotIn("texted pt", plan.target_patient_notes or "")
+        self.assertIn("Personal note kept", plan.target_patient_notes or "")
 
 
 if __name__ == "__main__":

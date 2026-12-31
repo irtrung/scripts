@@ -39,9 +39,20 @@ DATED_BENEFITS_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 NEED_ID_LINE_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2}\s+\S+\s+need ID\.?\s*-[AD]\s*$", re.IGNORECASE)
+OBSOLETE_INS_NOT_FOUND_RE = re.compile(
+    r"^(?:\d{1,2}/\d{1,2}/\d{2,4}\s+)?"
+    r"(?:[A-Za-z0-9/& -]+?\s+)?"
+    r"(?:need\s+(?:id|last\s*4(?:\s*ssn)?|ssn|member\s*id)|not\s+found|missing\s+(?:ins(?:urance)?\s+)?(?:info|id|information))"
+    r"(?:\s*[.,;:]|\s+Tried\s+ID\b|\s+-[AD]|\s*$)",
+    re.IGNORECASE,
+)
 TOGETHER_LINE_RE = re.compile(r"^Together:\s+.*-[AD]\s*$", re.IGNORECASE)
 TEXT_SENT_SYMPTOMS_LINE_RE = re.compile(
     r"^(?:(?:2D|1/2D|SD|Ins)\s+text\s+[^.]+\.\s*)+$", re.IGNORECASE
+)
+BOTTOM_BOX_TEXTING_LINE_RE = re.compile(
+    r"^(?:\d{1,2}/\d{1,2}(?:/\d{2,4})?\s+)?(?:(?:2D|1/2D|SD|Ins)\s+text\b.*|text(?:ed|\s+sent)\s+(?:pt|patient)\b.*)$",
+    re.IGNORECASE,
 )
 NOTES_COL_TEXT_FRAGMENT_RE = re.compile(
     r"\s*\|\s*(?:(?:2DT|1/2DT|SDT|InsT)\b.*)$", re.IGNORECASE
@@ -230,8 +241,6 @@ def validate_verification_notes(verif: VerificationRecord) -> tuple[list[str], l
     if col_note:
         if not is_ascii(col_note):
             errors.append("notes_column_note contains non-ASCII characters (§2.1)")
-        if "-A" in col_note or "-D" in col_note:
-            errors.append("notes_column_note must never contain '-A' or '-D' (§2.1)")
         if has_disallowed_all_caps(col_note):
             errors.append("notes_column_note contains all-caps prose (§2.1)")
         if BARE_OR_INCOMPLETE_CLE_RE.search(col_note):
@@ -497,10 +506,12 @@ def _apply_note_lifecycle(
     *,
     replace_existing_dated: bool,
     remove_need_id: bool,
+    remove_obsolete_missing: bool = False,
     together_line: str | None = None,
     texts_symptoms_line: str | None = None,
     with_fragment: str | None = None,
     strip_unverified_texts: bool = False,
+    strip_all_texting_lines: bool = False,
     rev_duplicate: bool = False,
 ) -> tuple[str, bool, bool]:
     """Build updated Symptoms or Patient Notes text while preserving unrelated lines (§2.3, §3.16).
@@ -519,12 +530,20 @@ def _apply_note_lifecycle(
         if remove_need_id and NEED_ID_LINE_RE.match(cleaned):
             removed_old = True
             continue
+        if remove_obsolete_missing and OBSOLETE_INS_NOT_FOUND_RE.search(cleaned):
+            removed_old = True
+            continue
         if replace_existing_dated and DATED_BENEFITS_LINE_RE.match(cleaned):
             replaced_old = True
             continue
         if together_line is not None and TOGETHER_LINE_RE.match(cleaned):
             continue
         if (texts_symptoms_line is not None or strip_unverified_texts) and TEXT_SENT_SYMPTOMS_LINE_RE.match(cleaned):
+            continue
+        if strip_all_texting_lines and (
+            TEXT_SENT_SYMPTOMS_LINE_RE.match(cleaned)
+            or BOTTOM_BOX_TEXTING_LINE_RE.match(cleaned)
+        ):
             continue
         if with_fragment is not None and WITH_FRAGMENT_RE.search(cleaned):
             cleaned = WITH_FRAGMENT_RE.sub("", cleaned).strip()
@@ -881,6 +900,9 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
             col = f"{col}{format_texts_notes_column(flags.texts_sent)}"
         if (tab.intake_forms or "").strip().lower() == "completed" and not col.startswith("[DIF]"):
             col = f"[DIF] {col}"
+        col = _normalize_signoff_to_a(col)
+        if not col.endswith("-A"):
+            col = f"{col} -A"
         if len(col) > NOTES_COLUMN_CAP:
             plan.warnings.append(
                 f"Final notes_column_note is {len(col)} chars (TAB cap {NOTES_COLUMN_CAP}): {col!r}"
@@ -912,14 +934,19 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
 
     # 11. Compose Symptoms & Patient Notes via lifecycle rules (§2.3)
     all_top_lines = base_appt_lines + extra_both_lines
-    replace_old = bool(flags.is_recheck or (is_benefits_update and _already_has_practice_note(tab.symptoms_text)))
+    sym_replace_old = bool(flags.is_recheck or (is_benefits_update and _already_has_practice_note(tab.symptoms_text)))
+    pat_replace_old = bool(flags.is_recheck or (is_benefits_update and _already_has_practice_note(tab.patient_notes_text)))
     remove_need_id = is_benefits_update and not is_need_id_case
+    is_ins_found = bool(
+        verif is not None and verif.status in {"eligible", "not_eligible", "materials_only"}
+    )
 
     sym_text, sym_replaced, sym_removed = _apply_note_lifecycle(
         tab.symptoms_text,
         all_top_lines,
-        replace_existing_dated=replace_old,
+        replace_existing_dated=sym_replace_old,
         remove_need_id=remove_need_id,
+        remove_obsolete_missing=is_ins_found,
         together_line=together_line,
         texts_symptoms_line=texts_sym_line,
         with_fragment=with_frag,  # §2.2.18: With goes in Symptoms, NEVER Patient Notes
@@ -932,12 +959,14 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
     pat_text, pat_replaced, pat_removed = _apply_note_lifecycle(
         tab.patient_notes_text,
         pat_top_lines,
-        replace_existing_dated=replace_old,
+        replace_existing_dated=pat_replace_old,
         remove_need_id=remove_need_id,
+        remove_obsolete_missing=is_ins_found,
         together_line=together_line,
         texts_symptoms_line=None,  # §2.2.19: text-sent line goes in Symptoms only
         with_fragment=None,  # §2.2.18: With NEVER goes in Patient Notes
-        strip_unverified_texts=False,
+        strip_unverified_texts=True,
+        strip_all_texting_lines=True,  # Bottom box never keeps notes about texting patients
         rev_duplicate=flags.rev_duplicate,
     )
 
@@ -1004,7 +1033,8 @@ def build_note_plan(inp: TabNoteInput, live_tab: TabState | None = None) -> Note
     # 15. Skip completely when TAB already has an identical Muse (-D) note and nothing else needs updating
     if sym_matches_muse and pat_matches_muse:
         notes_col_matches = (plan.target_notes_column is None) or (
-            (tab.notes_column_text or "").strip() == plan.target_notes_column.strip()
+            re.sub(r"\s*-[AD]\s*$", "", (tab.notes_column_text or "").strip())
+            == re.sub(r"\s*-[AD]\s*$", "", plan.target_notes_column.strip())
         )
         ins_status_matches = (not plan.target_insurance_status) or (
             (tab.insurance_status or "").strip().lower()
